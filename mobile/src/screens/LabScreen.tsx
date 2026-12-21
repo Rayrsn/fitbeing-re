@@ -1,35 +1,35 @@
 import React, { useState } from "react";
-import { ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
+import { StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
 import * as Haptics from "expo-haptics";
 import { BleLogEntry } from "../ble/creekBle";
-import { hexToBytes } from "../protocol/creekProto";
+import { SubScreenShell } from "../components/UiKit";
 import { COLORS } from "../theme";
 
 interface LabScreenProps {
   logs: BleLogEntry[];
   simMode: boolean;
-  accentColor: string;
   onToggleSim: () => void;
   onRunRaw: (cmdId: number, payloadHex: string) => void;
   onClearLogs: () => void;
+  onBack: () => void;
 }
 
 const PRESETS: { label: string; cmd: number; hex: string }[] = [
-  { label: "INFO", cmd: 0x0001, hex: "" },
-  { label: "SCREEN", cmd: 0x0009, hex: "0801" },
-  { label: "SPORTS", cmd: 0x0015, hex: "" },
-  { label: "DIALS", cmd: 0x0016, hex: "" },
-  { label: "TABLE", cmd: 0x001e, hex: "" },
+  { label: "Info", cmd: 0x0001, hex: "" },
+  { label: "Screen", cmd: 0x0009, hex: "0801" },
+  { label: "Sports", cmd: 0x0015, hex: "" },
+  { label: "Dials", cmd: 0x0016, hex: "" },
+  { label: "Table", cmd: 0x001e, hex: "" },
   { label: "MTU", cmd: 0x0022, hex: "0801" },
 ];
 
 export function LabScreen({
   logs,
   simMode,
-  accentColor,
   onToggleSim,
   onRunRaw,
   onClearLogs,
+  onBack,
 }: LabScreenProps) {
   const [cmdInput, setCmdInput] = useState("0x0001");
   const [hexInput, setHexInput] = useState("");
@@ -42,42 +42,24 @@ export function LabScreen({
   };
 
   return (
-    <ScrollView
-      style={styles.root}
-      contentContainerStyle={styles.content}
-      showsVerticalScrollIndicator={false}
-    >
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.eyebrow}>RAW PROTOCOL CONSOLE</Text>
-          <Text style={styles.title}>
-            BLE <Text style={{ color: accentColor }}>LAB</Text>
-          </Text>
-        </View>
-        <TouchableOpacity
-          onPress={() => {
-            Haptics.selectionAsync().catch(() => {});
-            onToggleSim();
-          }}
-          style={[
-            styles.modeBadge,
-            { borderColor: simMode ? COLORS.amber : COLORS.mint },
-          ]}
-        >
-          <Text style={{ color: simMode ? COLORS.amber : COLORS.mint, fontSize: 10, fontWeight: "800" }}>
+    <SubScreenShell
+      title="Developer BLE Lab"
+      onBack={onBack}
+      right={
+        <TouchableOpacity onPress={onToggleSim} style={styles.modePill}>
+          <Text style={{ color: simMode ? COLORS.amber : COLORS.green, fontSize: 11, fontWeight: "700" }}>
             {simMode ? "SIM" : "LIVE"}
           </Text>
         </TouchableOpacity>
-      </View>
-
-      {/* Preset Commands */}
+      }
+    >
       <View style={styles.presetGrid}>
         {PRESETS.map((p) => (
           <TouchableOpacity
             key={p.label}
-            activeOpacity={0.78}
+            activeOpacity={0.75}
             onPress={() => {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+              Haptics.selectionAsync().catch(() => {});
               onRunRaw(p.cmd, p.hex);
             }}
             style={styles.presetChip}
@@ -88,49 +70,40 @@ export function LabScreen({
         ))}
       </View>
 
-      {/* Custom Frame Sender */}
       <View style={styles.sender}>
         <TextInput
           value={cmdInput}
           onChangeText={setCmdInput}
           placeholder="0x0009"
-          placeholderTextColor={COLORS.muted}
+          placeholderTextColor={COLORS.inkMuted}
           style={[styles.input, { flex: 0.9 }]}
         />
         <TextInput
           value={hexInput}
           onChangeText={setHexInput}
           placeholder="payload hex (e.g. 0801)"
-          placeholderTextColor={COLORS.muted}
+          placeholderTextColor={COLORS.inkMuted}
           style={[styles.input, { flex: 1.8 }]}
         />
-        <TouchableOpacity
-          onPress={sendCustom}
-          style={[styles.sendBtn, { backgroundColor: accentColor }]}
-        >
-          <Text style={styles.sendText}>TX</Text>
+        <TouchableOpacity onPress={sendCustom} style={styles.sendBtn}>
+          <Text style={styles.sendText}>Send</Text>
         </TouchableOpacity>
       </View>
 
-      {/* Live Frame Log */}
       <View style={styles.logHeader}>
-        <Text style={styles.sectionTitle}>FRAME STREAM ({logs.length})</Text>
+        <Text style={styles.sectionTitle}>Frame Stream ({logs.length})</Text>
         <TouchableOpacity onPress={onClearLogs}>
-          <Text style={styles.clearText}>CLEAR</Text>
+          <Text style={styles.clearText}>Clear</Text>
         </TouchableOpacity>
       </View>
 
       <View style={styles.logCard}>
         {logs.length === 0 ? (
-          <Text style={styles.empty}>Tap any command above to inspect TX/RX frames & CRC-16.</Text>
+          <Text style={styles.empty}>Tap any command above to inspect TX/RX frames and CRC-16.</Text>
         ) : (
           logs.slice(0, 30).map((entry) => {
             const dirColor =
-              entry.dir === "TX"
-                ? COLORS.cyan
-                : entry.dir === "RX"
-                ? COLORS.mint
-                : COLORS.amber;
+              entry.dir === "TX" ? COLORS.blue : entry.dir === "RX" ? COLORS.green : COLORS.amber;
             return (
               <View key={entry.id} style={styles.logRow}>
                 <View style={styles.logMeta}>
@@ -138,12 +111,7 @@ export function LabScreen({
                   <Text style={styles.cmdText}>{entry.cmdHex}</Text>
                   <Text style={styles.tsText}>{entry.ts}</Text>
                   {entry.crcValid !== null ? (
-                    <Text
-                      style={[
-                        styles.crcText,
-                        { color: entry.crcValid ? COLORS.mint : COLORS.danger },
-                      ]}
-                    >
+                    <Text style={{ color: entry.crcValid ? COLORS.green : COLORS.red, fontSize: 10, fontWeight: "700" }}>
                       {entry.crcValid ? "CRC ✓" : "CRC ✗"}
                     </Text>
                   ) : null}
@@ -159,61 +127,54 @@ export function LabScreen({
           })
         )}
       </View>
-    </ScrollView>
+    </SubScreenShell>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "transparent" },
-  content: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 118 },
-  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 16 },
-  eyebrow: { color: COLORS.muted, fontSize: 10, fontWeight: "700", letterSpacing: 2.2 },
-  title: { color: COLORS.ink, fontSize: 26, fontWeight: "900", letterSpacing: 1 },
-  modeBadge: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 999, borderWidth: 1 },
+  modePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: COLORS.card,
+  },
   presetGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 12 },
   presetChip: {
     width: "31%",
-    paddingVertical: 10,
+    paddingVertical: 11,
     borderRadius: 14,
-    borderWidth: 1,
-    borderColor: COLORS.hairline,
-    backgroundColor: COLORS.glass,
+    backgroundColor: COLORS.card,
     alignItems: "center",
   },
-  presetLabel: { color: COLORS.ink, fontSize: 11, fontWeight: "800", letterSpacing: 1.2 },
-  presetHex: { color: COLORS.muted, fontSize: 10, marginTop: 2 },
-  sender: { flexDirection: "row", gap: 8, marginBottom: 16 },
+  presetLabel: { color: COLORS.ink, fontSize: 13, fontWeight: "600" },
+  presetHex: { color: COLORS.inkMuted, fontSize: 11, marginTop: 2, fontFamily: "monospace" },
+  sender: { flexDirection: "row", gap: 8, marginBottom: 18 },
   input: {
-    backgroundColor: COLORS.glass,
-    borderWidth: 1,
-    borderColor: COLORS.hairline,
+    backgroundColor: COLORS.card,
     borderRadius: 12,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 11,
     color: COLORS.ink,
     fontSize: 12,
     fontFamily: "monospace",
   },
-  sendBtn: { paddingHorizontal: 18, borderRadius: 12, justifyContent: "center" },
-  sendText: { color: COLORS.void, fontSize: 12, fontWeight: "900", letterSpacing: 1.2 },
-  logHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 8 },
-  sectionTitle: { color: COLORS.muted, fontSize: 10, fontWeight: "800", letterSpacing: 1.8 },
-  clearText: { color: COLORS.coral, fontSize: 10, fontWeight: "800", letterSpacing: 1.4 },
-  logCard: {
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: COLORS.hairline,
-    backgroundColor: COLORS.surface,
-    padding: 12,
-    gap: 10,
+  sendBtn: {
+    backgroundColor: "#F5F7FA",
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    justifyContent: "center",
   },
-  empty: { color: COLORS.muted, fontSize: 12, textAlign: "center", paddingVertical: 18 },
-  logRow: { borderBottomWidth: 1, borderBottomColor: COLORS.hairline, paddingBottom: 10 },
+  sendText: { color: "#090A0C", fontSize: 13, fontWeight: "600" },
+  logHeader: { flexDirection: "row", justifyContent: "space-between", marginBottom: 8, paddingHorizontal: 4 },
+  sectionTitle: { color: COLORS.inkSecondary, fontSize: 13, fontWeight: "500" },
+  clearText: { color: COLORS.red, fontSize: 13, fontWeight: "500" },
+  logCard: { backgroundColor: COLORS.card, borderRadius: 18, padding: 12, gap: 10 },
+  empty: { color: COLORS.inkMuted, fontSize: 13, textAlign: "center", paddingVertical: 18 },
+  logRow: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: COLORS.hairline, paddingBottom: 10 },
   logMeta: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 4 },
-  dirBadge: { fontSize: 10, fontWeight: "900", letterSpacing: 1 },
-  cmdText: { color: COLORS.ink, fontSize: 11, fontWeight: "800", fontFamily: "monospace" },
-  tsText: { color: COLORS.muted, fontSize: 10, marginLeft: "auto" },
-  crcText: { fontSize: 10, fontWeight: "800" },
-  hexLine: { color: COLORS.muted, fontSize: 10, fontFamily: "monospace", marginBottom: 3 },
-  decodedLine: { color: COLORS.inkSoft, fontSize: 11, fontFamily: "monospace" },
+  dirBadge: { fontSize: 11, fontWeight: "700" },
+  cmdText: { color: COLORS.ink, fontSize: 11, fontWeight: "600", fontFamily: "monospace" },
+  tsText: { color: COLORS.inkMuted, fontSize: 10, marginLeft: "auto" },
+  hexLine: { color: COLORS.inkMuted, fontSize: 10, fontFamily: "monospace", marginBottom: 3 },
+  decodedLine: { color: COLORS.inkSecondary, fontSize: 11, fontFamily: "monospace" },
 });

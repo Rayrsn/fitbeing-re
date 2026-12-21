@@ -1,0 +1,690 @@
+import React, { useState } from "react";
+import {
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from "react-native";
+import Slider from "@react-native-community/slider";
+import { Ionicons } from "@expo/vector-icons";
+import * as Haptics from "expo-haptics";
+import {
+  SettingsGroup,
+  SettingsRow,
+  SubScreenShell,
+  WatchFaceThumb,
+} from "../components/UiKit";
+import {
+  ScreenSettings,
+  UserGoals,
+  WatchDialInfo,
+} from "../protocol/creekProto";
+import { COLORS, DIAL_PALETTES, WATCH_DEFAULTS } from "../theme";
+
+// ── Display & Brightness (matching real FitBeing recording) ───────────────────
+
+const DURATIONS = [7, 10, 15, 25, 30, 45, 60];
+
+export function DisplayScreen({
+  screen,
+  onApply,
+  onBack,
+}: {
+  screen: ScreenSettings;
+  onApply: (next: ScreenSettings) => void;
+  onBack: () => void;
+}) {
+  const [draft, setDraft] = useState<ScreenSettings>(screen);
+  const [nightShift, setNightShift] = useState(true);
+
+  const commit = (next: ScreenSettings) => {
+    setDraft(next);
+    onApply(next);
+  };
+
+  return (
+    <SubScreenShell title="Display & Brightness" onBack={onBack}>
+      <SettingsGroup>
+        <View style={styles.sliderRow}>
+          <Ionicons name="sunny-outline" size={18} color={COLORS.inkSecondary} />
+          <Slider
+            style={styles.slider}
+            minimumValue={5}
+            maximumValue={100}
+            step={1}
+            value={draft.level}
+            onValueChange={(v) => setDraft((p) => ({ ...p, level: Math.round(v) }))}
+            onSlidingComplete={(v) => commit({ ...draft, level: Math.round(v) })}
+            minimumTrackTintColor="#FFFFFF"
+            maximumTrackTintColor="#333742"
+            thumbTintColor="#FFFFFF"
+          />
+          <Ionicons name="sunny" size={20} color="#FFFFFF" />
+        </View>
+      </SettingsGroup>
+
+      <SettingsGroup>
+        <SettingsRow
+          title="Always-on Display"
+          switchValue={draft.aodSwitch}
+          onSwitchChange={(v) => commit({ ...draft, aodSwitch: v })}
+        />
+        <SettingsRow
+          title="Night Shift"
+          subtitle="19:00 – 08:00 auto dim"
+          switchValue={nightShift}
+          onSwitchChange={setNightShift}
+        />
+        <SettingsRow
+          title="Wake on Wrist Raise"
+          switchValue={draft.raiseWrist}
+          onSwitchChange={(v) => commit({ ...draft, raiseWrist: v })}
+          isLast
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="Screen-on Duration">
+        {DURATIONS.map((sec, idx) => {
+          const selected = draft.showInterval === sec;
+          return (
+            <SettingsRow
+              key={sec}
+              title={`${sec}s`}
+              isLast={idx === DURATIONS.length - 1}
+              onPress={() => commit({ ...draft, showInterval: sec })}
+              rightElement={
+                selected ? (
+                  <Ionicons name="checkmark" size={20} color={COLORS.green} />
+                ) : null
+              }
+            />
+          );
+        })}
+      </SettingsGroup>
+    </SubScreenShell>
+  );
+}
+
+// ── Notifications & Music Transfer ────────────────────────────────────────────
+
+const APP_LIST = [
+  { id: "sms", name: "SMS", icon: "chatbubble" as const, bg: "#22C55E" },
+  { id: "email", name: "E-mail", icon: "mail" as const, bg: "#3B82F6" },
+  { id: "calendar", name: "Calendar", icon: "calendar" as const, bg: "#E5E7EB" },
+  { id: "call", name: "Missed call", icon: "call" as const, bg: "#22C55E" },
+  { id: "fitbeing", name: "FitBeing", icon: "fitness" as const, bg: "#4B5563" },
+  { id: "x", name: "X", icon: "logo-twitter" as const, bg: "#1F2937" },
+  { id: "instagram", name: "Instagram", icon: "logo-instagram" as const, bg: "#EC4899" },
+  { id: "whatsapp", name: "WhatsApp", icon: "logo-whatsapp" as const, bg: "#16A34A" },
+  { id: "other", name: "Other Apps", icon: "notifications" as const, bg: "#2563EB" },
+];
+
+export function NotificationsScreen({
+  onSendTest,
+  onBack,
+}: {
+  onSendTest: () => void;
+  onBack: () => void;
+}) {
+  const [master, setMaster] = useState(true);
+  const [direct, setDirect] = useState(false);
+  const [apps, setApps] = useState<Record<string, boolean>>({
+    sms: true,
+    email: true,
+    calendar: true,
+    call: true,
+    fitbeing: true,
+    x: true,
+    instagram: true,
+    whatsapp: true,
+    other: false,
+  });
+
+  return (
+    <SubScreenShell title="Notification and Music Transfer" onBack={onBack}>
+      <SettingsGroup
+        footer="Uses verified Creek 0x0113 payload (remindType = 14) matching the official FitBeing app."
+      >
+        <SettingsRow
+          title="Synchronize Mobile Notifications"
+          switchValue={master}
+          onSwitchChange={setMaster}
+        />
+        <SettingsRow
+          title="Read Message Directly"
+          subtitle="Show full incoming message body"
+          switchValue={direct}
+          onSwitchChange={setDirect}
+          isLast
+        />
+      </SettingsGroup>
+
+      <SettingsGroup>
+        {APP_LIST.slice(0, 4).map((app, idx) => (
+          <SettingsRow
+            key={app.id}
+            icon={app.icon}
+            iconBg={app.bg}
+            title={app.name}
+            switchValue={apps[app.id]}
+            onSwitchChange={(v) => setApps((p) => ({ ...p, [app.id]: v }))}
+            isLast={idx === 3}
+          />
+        ))}
+      </SettingsGroup>
+
+      <SettingsGroup>
+        {APP_LIST.slice(4).map((app, idx, arr) => (
+          <SettingsRow
+            key={app.id}
+            icon={app.icon}
+            iconBg={app.bg}
+            title={app.name}
+            switchValue={apps[app.id]}
+            onSwitchChange={(v) => setApps((p) => ({ ...p, [app.id]: v }))}
+            isLast={idx === arr.length - 1}
+          />
+        ))}
+      </SettingsGroup>
+
+      <TouchableOpacity
+        activeOpacity={0.82}
+        onPress={() => {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+          onSendTest();
+        }}
+        style={styles.whitePillBtn}
+      >
+        <Text style={styles.whitePillText}>Send Test Notification</Text>
+      </TouchableOpacity>
+    </SubScreenShell>
+  );
+}
+
+// ── Focus (Scheduled DND + Sleep) ─────────────────────────────────────────────
+
+export function FocusScreen({
+  onApplyDnd,
+  onBack,
+}: {
+  onApplyDnd: (enabled: boolean) => void;
+  onBack: () => void;
+}) {
+  const [dnd, setDnd] = useState(true);
+  const [sleep, setSleep] = useState(false);
+
+  return (
+    <SubScreenShell title="Focus" onBack={onBack}>
+      <SettingsGroup>
+        <SettingsRow
+          icon="notifications-off"
+          iconBg="#A78BFA"
+          title="Scheduled Do Not Disturb"
+          subtitle="23:00 – 07:00 daily"
+          switchValue={dnd}
+          onSwitchChange={(v) => {
+            setDnd(v);
+            onApplyDnd(v);
+          }}
+        />
+        <SettingsRow
+          icon="bed"
+          iconBg="#8B5CF6"
+          title="Sleep"
+          subtitle="Dim screen & silence alerts"
+          switchValue={sleep}
+          onSwitchChange={setSleep}
+          isLast
+        />
+      </SettingsGroup>
+    </SubScreenShell>
+  );
+}
+
+// ── Alarms (Empty State + List + Add) ─────────────────────────────────────────
+
+interface AlarmItem {
+  id: number;
+  hour: number;
+  minute: number;
+  enabled: boolean;
+}
+
+export function AlarmsScreen({
+  onSetAlarm,
+  onBack,
+}: {
+  onSetAlarm: (opts: { alarmId: number; hour: number; minute: number; enabled: boolean }) => void;
+  onBack: () => void;
+}) {
+  const [alarms, setAlarms] = useState<AlarmItem[]>([]);
+  const pad = (n: number) => String(n).padStart(2, "0");
+
+  const addAlarm = () => {
+    const next: AlarmItem = { id: alarms.length + 1, hour: 7, minute: 30, enabled: true };
+    setAlarms((p) => [...p, next]);
+    onSetAlarm({ alarmId: next.id, hour: next.hour, minute: next.minute, enabled: true });
+  };
+
+  return (
+    <SubScreenShell title="Alarms" onBack={onBack}>
+      {alarms.length === 0 ? (
+        <View style={styles.emptyWrap}>
+          <View style={styles.emptyIconCircle}>
+            <Ionicons name="alarm" size={64} color="#5B6170" />
+          </View>
+          <Text style={styles.emptyHeading}>Alarm not set</Text>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+              addAlarm();
+            }}
+            style={[styles.whitePillBtn, { width: "100%", marginTop: 48 }]}
+          >
+            <Text style={styles.whitePillText}>Add an Alarm</Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <>
+          <SettingsGroup>
+            {alarms.map((a, idx) => (
+              <SettingsRow
+                key={a.id}
+                title={`${pad(a.hour)}:${pad(a.minute)}`}
+                subtitle="Mon–Fri · Vibrate"
+                switchValue={a.enabled}
+                onSwitchChange={(v) => {
+                  setAlarms((p) => p.map((x) => (x.id === a.id ? { ...x, enabled: v } : x)));
+                  onSetAlarm({ alarmId: a.id, hour: a.hour, minute: a.minute, enabled: v });
+                }}
+                isLast={idx === alarms.length - 1}
+              />
+            ))}
+          </SettingsGroup>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            onPress={addAlarm}
+            style={styles.whitePillBtn}
+          >
+            <Text style={styles.whitePillText}>Add an Alarm</Text>
+          </TouchableOpacity>
+        </>
+      )}
+    </SubScreenShell>
+  );
+}
+
+// ── Weather ───────────────────────────────────────────────────────────────────
+
+export function WeatherScreen({
+  lastSynced,
+  onSyncWeather,
+  onBack,
+}: {
+  lastSynced: string;
+  onSyncWeather: (city: string) => void;
+  onBack: () => void;
+}) {
+  const [city, setCity] = useState("Local");
+
+  return (
+    <SubScreenShell title="Weather" onBack={onBack}>
+      <Text style={styles.helperText}>
+        Each update can sync the next 6 hours of weather to the watch.
+      </Text>
+      <SettingsGroup>
+        <SettingsRow
+          title="Sync Weather to Watch"
+          subtitle={lastSynced}
+          onPress={() => onSyncWeather(city)}
+          isLast
+          rightElement={<Ionicons name="refresh" size={20} color={COLORS.inkSecondary} />}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="Locations">
+        <SettingsRow
+          icon="location"
+          iconBg={COLORS.grayIcon}
+          title={city || "Unknown"}
+          subtitle="22°C · Sunny · Authorized"
+          isLast
+        />
+      </SettingsGroup>
+
+      <View style={styles.inputRow}>
+        <TextInput
+          value={city}
+          onChangeText={setCity}
+          placeholder="City name"
+          placeholderTextColor={COLORS.inkMuted}
+          style={styles.cityInput}
+        />
+      </View>
+
+      <TouchableOpacity
+        activeOpacity={0.85}
+        onPress={() => {
+          Haptics.selectionAsync().catch(() => {});
+          onSyncWeather(city || "Local");
+        }}
+        style={styles.whitePillBtn}
+      >
+        <Text style={styles.whitePillText}>Sync City Weather</Text>
+      </TouchableOpacity>
+    </SubScreenShell>
+  );
+}
+
+// ── Face Gallery ──────────────────────────────────────────────────────────────
+
+export function FacesGalleryScreen({
+  dials,
+  activeDial,
+  onSelectDial,
+  onBack,
+}: {
+  dials: WatchDialInfo[];
+  activeDial: string;
+  onSelectDial: (name: string) => void;
+  onBack: () => void;
+}) {
+  return (
+    <SubScreenShell title="Face Gallery" onBack={onBack}>
+      <Text style={styles.sectionHeading}>Photo Watch Face</Text>
+      <View style={styles.photoRow}>
+        <View style={styles.addPhotoCircle}>
+          <Ionicons name="camera-outline" size={32} color={COLORS.ink} />
+          <Text style={styles.addPhotoText}>Add Photos</Text>
+        </View>
+        <Text style={styles.photoDesc}>
+          Select 3 photos as your watch face, and they will automatically rotate for you.
+        </Text>
+      </View>
+
+      <Text style={styles.sectionHeading}>Installed Faces ({dials.length}/12)</Text>
+      <View style={styles.faceGrid}>
+        {dials.map((d) => {
+          const meta = DIAL_PALETTES[d.name];
+          return (
+            <View key={d.name} style={styles.faceGridItem}>
+              <WatchFaceThumb
+                name={d.name}
+                size={98}
+                active={d.name === activeDial}
+                onPress={() => onSelectDial(d.name)}
+              />
+              <Text style={styles.faceGridLabel} numberOfLines={1}>
+                {meta?.label ?? d.name.replace(".bin", "")}
+              </Text>
+            </View>
+          );
+        })}
+      </View>
+    </SubScreenShell>
+  );
+}
+
+// ── General / About / Developer Lab ──────────────────────────────────────────
+
+export function GeneralScreen({
+  watchName,
+  onRenameWatch,
+  onSyncTime,
+  onOpenLab,
+  onBack,
+}: {
+  watchName: string;
+  onRenameWatch: (name: string) => void;
+  onSyncTime: () => void;
+  onOpenLab: () => void;
+  onBack: () => void;
+}) {
+  const [name, setName] = useState(watchName);
+
+  return (
+    <SubScreenShell title="About" onBack={onBack}>
+      <View style={styles.nameCard}>
+        <TextInput
+          value={name}
+          onChangeText={setName}
+          onEndEditing={() => name.trim() && onRenameWatch(name.trim())}
+          style={styles.nameInput}
+          placeholder="Watch name"
+          placeholderTextColor={COLORS.inkMuted}
+        />
+        <Ionicons name="pencil" size={18} color={COLORS.inkSecondary} />
+      </View>
+
+      <SettingsGroup>
+        <SettingsRow title="Model No." rightText={String(WATCH_DEFAULTS.deviceId)} />
+        <SettingsRow title="Bluetooth" rightText={WATCH_DEFAULTS.mac} />
+        <SettingsRow title="Serial Number" rightText={WATCH_DEFAULTS.serial} />
+        <SettingsRow title="Version" rightText={WATCH_DEFAULTS.osVersion} isLast />
+      </SettingsGroup>
+
+      <SettingsGroup title="System & Tools">
+        <SettingsRow
+          icon="time-outline"
+          iconBg={COLORS.blue}
+          title="Sync Date & Time"
+          subtitle="Command 0x0002"
+          showChevron
+          onPress={onSyncTime}
+        />
+        <SettingsRow
+          icon="terminal-outline"
+          iconBg={COLORS.grayIcon}
+          title="Developer BLE Lab"
+          subtitle="Raw Creek frames & CRC-16 log"
+          showChevron
+          isLast
+          onPress={onOpenLab}
+        />
+      </SettingsGroup>
+    </SubScreenShell>
+  );
+}
+
+// ── Health Data Measurements ──────────────────────────────────────────────────
+
+export function HealthScreen({
+  goals,
+  onRefreshGoals,
+  onBack,
+}: {
+  goals: UserGoals;
+  onRefreshGoals: () => void;
+  onBack: () => void;
+}) {
+  const [hr, setHr] = useState(true);
+  const [stress, setStress] = useState(true);
+  const [spo2, setSpo2] = useState(false);
+
+  return (
+    <SubScreenShell
+      title="Health Data Measurements"
+      onBack={onBack}
+      right={
+        <TouchableOpacity onPress={onRefreshGoals}>
+          <Ionicons name="refresh" size={20} color={COLORS.ink} />
+        </TouchableOpacity>
+      }
+    >
+      <SettingsGroup title="Daily Goals (0x0003)">
+        <SettingsRow title="Steps" rightText={goals.steps.toLocaleString()} />
+        <SettingsRow title="Active Calories" rightText={`${goals.calories} kcal`} />
+        <SettingsRow title="Distance" rightText={`${(goals.distanceM / 1000).toFixed(1)} km`} />
+        <SettingsRow title="Sleep Target" rightText={`${goals.sleepHours} hrs`} isLast />
+      </SettingsGroup>
+
+      <SettingsGroup title="Continuous Monitoring">
+        <SettingsRow
+          icon="heart"
+          iconBg={COLORS.red}
+          title="Heart Rate"
+          subtitle="Measure every 5 minutes"
+          switchValue={hr}
+          onSwitchChange={setHr}
+        />
+        <SettingsRow
+          icon="pulse"
+          iconBg={COLORS.cyan}
+          title="Stress"
+          switchValue={stress}
+          onSwitchChange={setStress}
+        />
+        <SettingsRow
+          icon="water"
+          iconBg={COLORS.blue}
+          title="Blood Oxygen (SpO₂)"
+          switchValue={spo2}
+          onSwitchChange={setSpo2}
+          isLast
+        />
+      </SettingsGroup>
+    </SubScreenShell>
+  );
+}
+
+// ── Compact Info Sub-Pages ────────────────────────────────────────────────────
+
+export function SimpleInfoScreen({
+  title,
+  items,
+  onBack,
+}: {
+  title: string;
+  items: { label: string; value?: string; icon?: React.ComponentProps<typeof Ionicons>["name"]; bg?: string }[];
+  onBack: () => void;
+}) {
+  return (
+    <SubScreenShell title={title} onBack={onBack}>
+      <SettingsGroup>
+        {items.map((it, idx) => (
+          <SettingsRow
+            key={it.label}
+            icon={it.icon}
+            iconBg={it.bg ?? COLORS.grayIcon}
+            title={it.label}
+            rightText={it.value}
+            isLast={idx === items.length - 1}
+          />
+        ))}
+      </SettingsGroup>
+    </SubScreenShell>
+  );
+}
+
+const styles = StyleSheet.create({
+  sliderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    gap: 10,
+  },
+  slider: { flex: 1, height: 32 },
+  helperText: {
+    color: COLORS.inkSecondary,
+    fontSize: 13,
+    lineHeight: 19,
+    marginBottom: 14,
+    paddingHorizontal: 6,
+  },
+  whitePillBtn: {
+    backgroundColor: "#F5F7FA",
+    borderRadius: 999,
+    paddingVertical: 15,
+    alignItems: "center",
+    marginTop: 10,
+  },
+  whitePillText: {
+    color: "#090A0C",
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  emptyWrap: {
+    alignItems: "center",
+    paddingTop: 90,
+    paddingHorizontal: 12,
+  },
+  emptyIconCircle: {
+    width: 112,
+    height: 112,
+    borderRadius: 56,
+    backgroundColor: COLORS.card,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 18,
+  },
+  emptyHeading: {
+    color: COLORS.ink,
+    fontSize: 19,
+    fontWeight: "600",
+  },
+  inputRow: { marginBottom: 12 },
+  cityInput: {
+    backgroundColor: COLORS.card,
+    borderRadius: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    color: COLORS.ink,
+    fontSize: 15,
+  },
+  sectionHeading: {
+    color: COLORS.ink,
+    fontSize: 16,
+    fontWeight: "600",
+    marginBottom: 12,
+    marginTop: 4,
+  },
+  photoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 16,
+    marginBottom: 24,
+  },
+  addPhotoCircle: {
+    width: 108,
+    height: 108,
+    borderRadius: 54,
+    backgroundColor: COLORS.card,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  addPhotoText: { color: COLORS.ink, fontSize: 11, fontWeight: "600" },
+  photoDesc: {
+    color: COLORS.inkSecondary,
+    fontSize: 13,
+    lineHeight: 19,
+    flex: 1,
+  },
+  faceGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    rowGap: 20,
+  },
+  faceGridItem: { width: "31%", alignItems: "center", gap: 6 },
+  faceGridLabel: { color: COLORS.inkSecondary, fontSize: 12, fontWeight: "500" },
+  nameCard: {
+    backgroundColor: COLORS.card,
+    borderRadius: 18,
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 16,
+  },
+  nameInput: {
+    flex: 1,
+    color: COLORS.ink,
+    fontSize: 16,
+    fontWeight: "500",
+    paddingVertical: 10,
+  },
+});

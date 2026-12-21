@@ -3,6 +3,8 @@
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
+    "@expo/vector-icons": "^15.0.2",
+    "@react-native-community/slider": "5.2.1",
     "@types/three": "^0.187.0",
     "buffer": "^6.0.3",
     "expo": "~58.1.4",

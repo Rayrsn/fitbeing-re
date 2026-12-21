@@ -6,8 +6,7 @@ import * as THREE from "three";
 
 interface WatchScene3DProps {
   accentColor: string;
-  wireframeMode: boolean;
-  explodedMode: boolean;
+  explodedMode?: boolean;
   pulseTrigger: number;
   height?: number;
 }
@@ -36,48 +35,40 @@ function makeRenderer(gl: ExpoWebGLRenderingContext) {
   return { renderer, width, height };
 }
 
+/**
+ * Studio-lit anodized dark titanium Btalk 3 GPS hero watch.
+ * Drag to inspect from any angle, tap for a subtle haptic pulse, toggle exploded view.
+ */
 export function WatchScene3D({
   accentColor,
-  wireframeMode,
-  explodedMode,
+  explodedMode = false,
   pulseTrigger,
-  height = 350,
+  height = 285,
 }: WatchScene3DProps) {
-  const stateRef = useRef({
-    rotX: 0.34,
-    rotY: -0.45,
-    velX: 0.002,
-    velY: 0.008,
+  const stRef = useRef({
+    rotX: 0.16,
+    rotY: -0.28,
+    velX: 0,
+    velY: 0,
     dragging: false,
     lastX: 0,
     lastY: 0,
-    pulse: 0,
     explode: 0,
     targetExplode: 0,
-    wireframe: false,
+    pulse: 0,
     accent: accentColor,
   });
 
   const lastPulseRef = useRef(pulseTrigger);
   const rafRef = useRef<number | null>(null);
   const accentMatsRef = useRef<THREE.MeshStandardMaterial[]>([]);
-  const allMatsRef = useRef<THREE.Material[]>([]);
 
   useEffect(() => {
-    stateRef.current.targetExplode = explodedMode ? 1 : 0;
+    stRef.current.targetExplode = explodedMode ? 1 : 0;
   }, [explodedMode]);
 
   useEffect(() => {
-    stateRef.current.wireframe = wireframeMode;
-    for (const mat of allMatsRef.current) {
-      if ("wireframe" in mat) {
-        (mat as THREE.MeshStandardMaterial).wireframe = wireframeMode;
-      }
-    }
-  }, [wireframeMode]);
-
-  useEffect(() => {
-    stateRef.current.accent = accentColor;
+    stRef.current.accent = accentColor;
     const c = new THREE.Color(accentColor);
     for (const mat of accentMatsRef.current) {
       mat.color.copy(c);
@@ -88,8 +79,8 @@ export function WatchScene3D({
   useEffect(() => {
     if (pulseTrigger !== lastPulseRef.current) {
       lastPulseRef.current = pulseTrigger;
-      stateRef.current.pulse = 1.0;
-      stateRef.current.velY += 0.14;
+      stRef.current.pulse = 1;
+      stRef.current.velY += 0.08;
     }
   }, [pulseTrigger]);
 
@@ -104,26 +95,25 @@ export function WatchScene3D({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderGrant: (evt) => {
-        stateRef.current.dragging = true;
-        stateRef.current.lastX = evt.nativeEvent.pageX;
-        stateRef.current.lastY = evt.nativeEvent.pageY;
+        stRef.current.dragging = true;
+        stRef.current.lastX = evt.nativeEvent.pageX;
+        stRef.current.lastY = evt.nativeEvent.pageY;
       },
       onPanResponderMove: (evt) => {
-        const dx = evt.nativeEvent.pageX - stateRef.current.lastX;
-        const dy = evt.nativeEvent.pageY - stateRef.current.lastY;
-        stateRef.current.lastX = evt.nativeEvent.pageX;
-        stateRef.current.lastY = evt.nativeEvent.pageY;
-        stateRef.current.rotY += dx * 0.012;
-        stateRef.current.rotX = Math.max(-1.3, Math.min(1.3, stateRef.current.rotX + dy * 0.01));
-        stateRef.current.velY = dx * 0.004;
-        stateRef.current.velX = dy * 0.003;
+        const dx = evt.nativeEvent.pageX - stRef.current.lastX;
+        const dy = evt.nativeEvent.pageY - stRef.current.lastY;
+        stRef.current.lastX = evt.nativeEvent.pageX;
+        stRef.current.lastY = evt.nativeEvent.pageY;
+        stRef.current.rotY += dx * 0.011;
+        stRef.current.rotX = Math.max(-1.2, Math.min(1.2, stRef.current.rotX + dy * 0.01));
+        stRef.current.velY = dx * 0.003;
+        stRef.current.velX = dy * 0.0025;
       },
       onPanResponderRelease: (_evt, gesture) => {
-        stateRef.current.dragging = false;
+        stRef.current.dragging = false;
         if (Math.abs(gesture.dx) < 5 && Math.abs(gesture.dy) < 5) {
-          stateRef.current.pulse = 1.0;
-          stateRef.current.velY += 0.11;
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+          stRef.current.pulse = 1;
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
         }
       },
     })
@@ -132,264 +122,226 @@ export function WatchScene3D({
   const onContextCreate = (gl: ExpoWebGLRenderingContext) => {
     const { renderer, width, height: bufH } = makeRenderer(gl);
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(36, width / bufH, 0.1, 100);
-    camera.position.set(0, 0.15, 6.2);
+    const camera = new THREE.PerspectiveCamera(32, width / bufH, 0.1, 100);
+    camera.position.set(0, 0.05, 6.2);
 
-    // Studio three-point + rim lighting
-    const ambient = new THREE.AmbientLight(0x8899bb, 0.9);
-    scene.add(ambient);
+    // Clean industrial product photography lighting
+    scene.add(new THREE.AmbientLight(0xd8e0f0, 0.65));
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
-    keyLight.position.set(4, 5, 6);
-    scene.add(keyLight);
+    const key = new THREE.DirectionalLight(0xffffff, 2.8);
+    key.position.set(3.5, 4.5, 6);
+    scene.add(key);
 
-    const rimLight = new THREE.PointLight(new THREE.Color(stateRef.current.accent), 5.0, 18);
-    rimLight.position.set(-3.5, 2.2, 3.0);
-    scene.add(rimLight);
+    const softFill = new THREE.DirectionalLight(0x9fb4d8, 1.15);
+    softFill.position.set(-4, -1, 3.5);
+    scene.add(softFill);
 
-    const backLight = new THREE.PointLight(0x6c63ff, 3.5, 16);
-    backLight.position.set(3.2, -2.5, -2.5);
-    scene.add(backLight);
+    const topRim = new THREE.PointLight(0xffffff, 4.5, 16);
+    topRim.position.set(0, 4.2, -1.8);
+    scene.add(topRim);
 
-    const accentMats: THREE.MeshStandardMaterial[] = [];
-    const allMats: THREE.Material[] = [];
-
-    const titaniumMat = new THREE.MeshStandardMaterial({
-      color: 0x262a33,
-      metalness: 0.92,
-      roughness: 0.22,
+    const brushedTitanium = new THREE.MeshStandardMaterial({
+      color: 0x3b4049,
+      metalness: 0.94,
+      roughness: 0.24,
     });
-    const darkMetalMat = new THREE.MeshStandardMaterial({
-      color: 0x11141a,
-      metalness: 0.85,
-      roughness: 0.35,
+    const darkChassis = new THREE.MeshStandardMaterial({
+      color: 0x171a20,
+      metalness: 0.88,
+      roughness: 0.32,
     });
     const strapMat = new THREE.MeshStandardMaterial({
-      color: 0x0e1015,
-      metalness: 0.1,
-      roughness: 0.82,
+      color: 0x111317,
+      metalness: 0.08,
+      roughness: 0.86,
     });
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x05070c,
-      metalness: 0.95,
-      roughness: 0.08,
-      transparent: true,
-      opacity: 0.88,
+    const sapphireMat = new THREE.MeshStandardMaterial({
+      color: 0x050608,
+      metalness: 0.9,
+      roughness: 0.07,
     });
-    const accentColorObj = new THREE.Color(stateRef.current.accent);
-    const accentMat = new THREE.MeshStandardMaterial({
-      color: accentColorObj,
-      emissive: accentColorObj,
-      emissiveIntensity: 0.9,
-      metalness: 0.4,
+    const redAccent = new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      metalness: 0.65,
+      roughness: 0.28,
+    });
+    const silverHand = new THREE.MeshStandardMaterial({
+      color: 0xe8ecf2,
+      metalness: 0.85,
       roughness: 0.2,
     });
-    const tickMat = new THREE.MeshStandardMaterial({
-      color: 0xf4f6fa,
-      emissive: 0xffffff,
-      emissiveIntensity: 0.35,
-      metalness: 0.3,
-      roughness: 0.3,
+    const accentColorObj = new THREE.Color(stRef.current.accent);
+    const dialAccentMat = new THREE.MeshStandardMaterial({
+      color: accentColorObj,
+      emissive: accentColorObj,
+      emissiveIntensity: 0.65,
+      metalness: 0.35,
+      roughness: 0.2,
     });
-    accentMats.push(accentMat);
-    allMats.push(titaniumMat, darkMetalMat, strapMat, glassMat, accentMat, tickMat);
+    accentMatsRef.current = [dialAccentMat];
 
-    const watchGroup = new THREE.Group();
-    scene.add(watchGroup);
+    const watch = new THREE.Group();
+    scene.add(watch);
 
-    // Core titanium case
-    const caseMesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.18, 1.12, 0.38, 64),
-      titaniumMat
+    // Anodized case body
+    const caseBody = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.16, 1.1, 0.36, 64),
+      darkChassis
     );
-    caseMesh.rotation.x = Math.PI / 2;
-    watchGroup.add(caseMesh);
+    caseBody.rotation.x = Math.PI / 2;
+    watch.add(caseBody);
 
-    // Rear sensor dome
+    // Rear ceramic + optical sensor cluster
     const backLayer = new THREE.Group();
-    const sensorRing = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.62, 0.56, 0.12, 32),
-      darkMetalMat
+    const sensorBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.64, 0.56, 0.1, 36),
+      brushedTitanium
     );
-    sensorRing.rotation.x = Math.PI / 2;
-    sensorRing.position.z = -0.22;
-    const sensorLed = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.16, 0.16, 0.04, 16),
-      accentMat
+    sensorBase.rotation.x = Math.PI / 2;
+    sensorBase.position.z = -0.21;
+    const sensorWindow = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.32, 0.32, 0.04, 28),
+      sapphireMat
     );
-    sensorLed.rotation.x = Math.PI / 2;
-    sensorLed.position.z = -0.29;
-    backLayer.add(sensorRing, sensorLed);
-    watchGroup.add(backLayer);
+    sensorWindow.rotation.x = Math.PI / 2;
+    sensorWindow.position.z = -0.265;
+    backLayer.add(sensorBase, sensorWindow);
+    watch.add(backLayer);
 
-    // Chamfered bezel
+    // Brushed chamfered bezel
     const bezelLayer = new THREE.Group();
-    const bezel = new THREE.Mesh(new THREE.TorusGeometry(1.14, 0.085, 24, 64), titaniumMat);
-    bezel.position.z = 0.19;
-    const accentRing = new THREE.Mesh(new THREE.TorusGeometry(1.0, 0.018, 16, 64), accentMat);
-    accentRing.position.z = 0.21;
-    bezelLayer.add(bezel, accentRing);
-    watchGroup.add(bezelLayer);
+    const bezelOuter = new THREE.Mesh(
+      new THREE.TorusGeometry(1.11, 0.075, 28, 72),
+      brushedTitanium
+    );
+    bezelOuter.position.z = 0.185;
+    const bezelInnerLip = new THREE.Mesh(
+      new THREE.TorusGeometry(1.03, 0.022, 16, 72),
+      darkChassis
+    );
+    bezelInnerLip.position.z = 0.215;
+    bezelLayer.add(bezelOuter, bezelInnerLip);
+    watch.add(bezelLayer);
 
-    // Dial / obsidian display + ticks + live hands
+    // Sapphire dial + understated luxury indices + hands
     const dialLayer = new THREE.Group();
-    const face = new THREE.Mesh(new THREE.CircleGeometry(1.04, 64), glassMat);
-    face.position.z = 0.18;
+    const face = new THREE.Mesh(new THREE.CircleGeometry(1.02, 64), sapphireMat);
+    face.position.z = 0.175;
     dialLayer.add(face);
 
-    const innerRing = new THREE.Mesh(new THREE.TorusGeometry(0.76, 0.008, 12, 64), tickMat);
-    innerRing.position.z = 0.195;
-    dialLayer.add(innerRing);
+    const dialTrack = new THREE.Mesh(
+      new THREE.TorusGeometry(0.92, 0.009, 10, 72),
+      dialAccentMat
+    );
+    dialTrack.position.z = 0.19;
+    dialLayer.add(dialTrack);
 
     for (let i = 0; i < 12; i++) {
       const ang = (i / 12) * Math.PI * 2;
-      const isMajor = i % 3 === 0;
+      const major = i % 3 === 0;
       const tick = new THREE.Mesh(
-        new THREE.BoxGeometry(isMajor ? 0.055 : 0.025, isMajor ? 0.18 : 0.1, 0.02),
-        isMajor ? accentMat : tickMat
+        new THREE.BoxGeometry(major ? 0.042 : 0.02, major ? 0.14 : 0.075, 0.014),
+        major ? silverHand : brushedTitanium
       );
-      tick.position.set(Math.sin(ang) * 0.88, Math.cos(ang) * 0.88, 0.2);
+      tick.position.set(Math.sin(ang) * 0.82, Math.cos(ang) * 0.82, 0.195);
       tick.rotation.z = -ang;
       dialLayer.add(tick);
     }
 
     const hourPivot = new THREE.Group();
-    hourPivot.position.z = 0.22;
-    const hourHand = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.46, 0.02), tickMat);
-    hourHand.position.y = 0.21;
+    hourPivot.position.z = 0.21;
+    const hourHand = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.44, 0.018), silverHand);
+    hourHand.position.y = 0.19;
     hourPivot.add(hourHand);
 
     const minPivot = new THREE.Group();
-    minPivot.position.z = 0.235;
-    const minHand = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.72, 0.02), tickMat);
-    minHand.position.y = 0.34;
+    minPivot.position.z = 0.225;
+    const minHand = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.68, 0.018), silverHand);
+    minHand.position.y = 0.31;
     minPivot.add(minHand);
 
     const secPivot = new THREE.Group();
-    secPivot.position.z = 0.25;
-    const secHand = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.84, 0.016), accentMat);
-    secHand.position.y = 0.32;
+    secPivot.position.z = 0.24;
+    const secHand = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.78, 0.012), dialAccentMat);
+    secHand.position.y = 0.29;
     secPivot.add(secHand);
 
-    const centerPin = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.05, 24), accentMat);
-    centerPin.rotation.x = Math.PI / 2;
-    centerPin.position.z = 0.255;
+    const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.04, 24), brushedTitanium);
+    pin.rotation.x = Math.PI / 2;
+    pin.position.z = 0.248;
 
-    dialLayer.add(hourPivot, minPivot, secPivot, centerPin);
-    watchGroup.add(dialLayer);
+    dialLayer.add(hourPivot, minPivot, secPivot, pin);
+    watch.add(dialLayer);
 
-    // Crown & side pusher
+    // Knurled crown + red-striped lower pusher (matching real Btalk 3 GPS hardware)
     const crownLayer = new THREE.Group();
-    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.14, 24), titaniumMat);
+    const crown = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.155, 0.155, 0.13, 28),
+      brushedTitanium
+    );
     crown.rotation.z = Math.PI / 2;
-    crown.position.set(1.24, 0.26, 0);
-    const crownCap = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.15, 24), accentMat);
-    crownCap.rotation.z = Math.PI / 2;
-    crownCap.position.set(1.25, 0.26, 0);
-    const pusher = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.26, 0.12), darkMetalMat);
-    pusher.position.set(1.2, -0.34, 0);
-    crownLayer.add(crown, crownCap, pusher);
-    watchGroup.add(crownLayer);
+    crown.position.set(1.22, 0.28, 0);
 
-    // Sculpted lugs + strap segments
+    const pusher = new THREE.Mesh(
+      new THREE.BoxGeometry(0.11, 0.28, 0.11),
+      darkChassis
+    );
+    pusher.position.set(1.17, -0.32, 0);
+
+    const pusherLine = new THREE.Mesh(
+      new THREE.BoxGeometry(0.115, 0.045, 0.115),
+      redAccent
+    );
+    pusherLine.position.set(1.17, -0.32, 0);
+    crownLayer.add(crown, pusher, pusherLine);
+    watch.add(crownLayer);
+
+    // Curved matte lugs + ribbed strap
     const strapLayer = new THREE.Group();
     for (const sign of [1, -1]) {
-      const seg1 = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.56, 0.16), strapMat);
+      const lugL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.44, 0.24), brushedTitanium);
+      lugL.position.set(-0.56, sign * 1.15, -0.06);
+      const lugR = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.44, 0.24), brushedTitanium);
+      lugR.position.set(0.56, sign * 1.15, -0.06);
+
+      const seg1 = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.56, 0.15), strapMat);
       seg1.position.set(0, sign * 1.38, -0.14);
       seg1.rotation.x = sign * 0.22;
-      const seg2 = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.58, 0.14), strapMat);
+
+      const seg2 = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.58, 0.13), strapMat);
       seg2.position.set(0, sign * 1.84, -0.34);
       seg2.rotation.x = sign * 0.48;
-      strapLayer.add(seg1, seg2);
+
+      strapLayer.add(lugL, lugR, seg1, seg2);
     }
-    watchGroup.add(strapLayer);
-
-    // Orbital telemetry satellites (fun, interactive!)
-    const orbitGroup = new THREE.Group();
-    const gpsSat = new THREE.Mesh(new THREE.IcosahedronGeometry(0.14, 0), accentMat);
-    gpsSat.position.set(2.0, 0.65, 0.25);
-    const hrSat = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.035, 12, 24), tickMat);
-    hrSat.position.set(-1.9, -0.75, 0.35);
-    const orbitRing = new THREE.Mesh(
-      new THREE.TorusGeometry(1.95, 0.008, 12, 96),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.14 })
-    );
-    orbitRing.rotation.x = Math.PI * 0.38;
-    orbitRing.rotation.y = Math.PI * 0.14;
-    orbitGroup.add(gpsSat, hrSat, orbitRing);
-    scene.add(orbitGroup);
-
-    // Shockwave ring on tap / pulse
-    const pulseMat = new THREE.MeshBasicMaterial({
-      color: accentColorObj,
-      transparent: true,
-      opacity: 0,
-      side: THREE.DoubleSide,
-    });
-    const pulseRing = new THREE.Mesh(new THREE.RingGeometry(1.05, 1.16, 64), pulseMat);
-    pulseRing.position.z = 0.28;
-    watchGroup.add(pulseRing);
-
-    // Floating dust particles
-    const starCount = 90;
-    const starPositions = new Float32Array(starCount * 3);
-    for (let i = 0; i < starCount; i++) {
-      starPositions[i * 3] = (Math.random() - 0.5) * 9;
-      starPositions[i * 3 + 1] = (Math.random() - 0.5) * 7;
-      starPositions[i * 3 + 2] = (Math.random() - 0.5) * 5 - 1.5;
-    }
-    const starGeo = new THREE.BufferGeometry();
-    starGeo.setAttribute("position", new THREE.BufferAttribute(starPositions, 3));
-    const stars = new THREE.Points(
-      starGeo,
-      new THREE.PointsMaterial({ color: 0xffffff, size: 0.04, transparent: true, opacity: 0.55 })
-    );
-    scene.add(stars);
-
-    accentMatsRef.current = accentMats;
-    allMatsRef.current = allMats;
+    watch.add(strapLayer);
 
     const animate = () => {
       rafRef.current = requestAnimationFrame(animate);
-      const st = stateRef.current;
-
-      // Sync rim & pulse light colors
-      const targetColor = new THREE.Color(st.accent);
-      rimLight.color.lerp(targetColor, 0.1);
-      pulseMat.color.lerp(targetColor, 0.15);
+      const st = stRef.current;
 
       if (!st.dragging) {
         st.rotY += st.velY;
         st.rotX += st.velX;
-        st.velY *= 0.96;
-        st.velX *= 0.94;
-        if (Math.abs(st.velY) < 0.0025) st.velY = 0.0032;
-        st.rotX += (0.28 - st.rotX) * 0.015;
+        st.velY *= 0.92;
+        st.velX *= 0.92;
+        // Subtle editorial breath sway around hero angle
+        const t = Date.now() * 0.00055;
+        st.rotY += (Math.sin(t) * 0.24 - 0.12 - st.rotY) * 0.01;
+        st.rotX += (0.14 + Math.cos(t * 0.8) * 0.06 - st.rotX) * 0.012;
       }
 
-      const t = Date.now() * 0.001;
-      watchGroup.rotation.set(st.rotX, st.rotY, 0);
-      watchGroup.position.y = Math.sin(t * 1.4) * 0.09;
-
-      // Smooth exploded-view animation
       st.explode += (st.targetExplode - st.explode) * 0.1;
-      bezelLayer.position.z = st.explode * 0.65;
-      dialLayer.position.z = st.explode * 0.32;
-      backLayer.position.z = -st.explode * 0.55;
-      crownLayer.position.x = st.explode * 0.5;
-      strapLayer.scale.setScalar(1 + st.explode * 0.08);
+      bezelLayer.position.z = st.explode * 0.6;
+      dialLayer.position.z = st.explode * 0.28;
+      backLayer.position.z = -st.explode * 0.52;
+      crownLayer.position.x = st.explode * 0.45;
+      strapLayer.scale.setScalar(1 + st.explode * 0.07);
 
-      // Shockwave pulse
-      if (st.pulse > 0.01) {
-        st.pulse *= 0.92;
-        const sc = 1 + (1 - st.pulse) * 1.65;
-        pulseRing.scale.setScalar(sc);
-        pulseMat.opacity = st.pulse * 0.85;
-      } else {
-        pulseMat.opacity = 0;
-      }
+      st.pulse *= 0.9;
+      watch.scale.setScalar(1 + st.pulse * 0.045);
+      watch.rotation.set(st.rotX, st.rotY, 0);
 
-      // Live clock hands
       const now = new Date();
       const s = now.getSeconds() + now.getMilliseconds() / 1000;
       const m = now.getMinutes() + s / 60;
@@ -397,14 +349,6 @@ export function WatchScene3D({
       secPivot.rotation.z = -(s / 60) * Math.PI * 2;
       minPivot.rotation.z = -(m / 60) * Math.PI * 2;
       hourPivot.rotation.z = -(h / 12) * Math.PI * 2;
-
-      // Orbit satellites
-      orbitGroup.rotation.y = t * 0.35;
-      orbitGroup.rotation.z = Math.sin(t * 0.4) * 0.18;
-      gpsSat.rotation.x += 0.03;
-      gpsSat.rotation.y += 0.02;
-      hrSat.rotation.y -= 0.04;
-      stars.rotation.y = t * 0.03;
 
       renderer.render(scene, camera);
       gl.endFrameEXP();
@@ -420,11 +364,6 @@ export function WatchScene3D({
 }
 
 const styles = StyleSheet.create({
-  container: {
-    width: "100%",
-    overflow: "hidden",
-  },
-  gl: {
-    flex: 1,
-  },
+  container: { width: "100%", overflow: "hidden" },
+  gl: { flex: 1 },
 });

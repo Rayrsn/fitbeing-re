@@ -15,14 +15,12 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
 | [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
 
-## Mobile App (`LEOPARD // OS`)
+## Mobile App (`Btalk 3 GPS` Companion)
 
-Interactive 3D React Native (Expo + TypeScript + `three` / `expo-gl`) Android companion app in [mobile/](mobile/) with real BLE control (`react-native-ble-plx`) and a built-in Sim Mode fallback:
+Luxury monochrome dark React Native (Expo + TypeScript + `three` / `expo-gl` + `@expo/vector-icons`) Android companion app in [mobile/](mobile/) with real BLE control (`react-native-ble-plx`) and a built-in Sim Mode fallback:
 
-- **STUDIO:** Procedural 3D Btalk 3 GPS watch (drag to orbit, tap for pulse, **EXPLODE** / **WIRE** / **PULSE** modes), live telemetry bento grid, and `SYNC TIME` / `FIND` / `READ` actions.
-- **CONTROL:** Horizontal carousel of all 7 installed watch faces (re-themes the 3D watch dynamically and sends `0x0016`), brightness/timeout/wrist-raise/AOD controls (`0x0009`), test notification (`0x0113`), and weather push (`0x0012`).
-- **VITALS:** Interactive 3D concentric biometric/goal rings (drag to orbit, tap to pulse), live `0x0003` daily goals (`STEPS`, `CALORIES`, `DISTANCE`, `SLEEP`), Alarm setter (`0x0007`), and Do Not Disturb schedule (`0x0008`).
-- **LAB:** Raw Creek BLE frame console with presets, custom hex TX, CRC-16 badges, and decoded protobuf JSON.
+- **Device Hub:** Seamless studio-lit interactive 3D anodized titanium watch hero (drag to inspect, tap to pulse, Explode toggle), `My Faces` circular watch-face previews, `Face Gallery`, `AGPS Update`, and clean grouped settings rows.
+- **Drill-Down Sub-Screens:** `Display & Brightness` (continuous slider, AOD, Night Shift, Wake on Wrist Raise, exact `7s–60s` picker), `Notification & Music Transfer` (per-app toggles + verified `0x0113` test alert), `Focus` (DND/Sleep), `Alarms`, `Weather`, `Health Data Measurements` (`0x0003` goals), `General / About` (`Model 4058`, `Kriki OS V1.0.4`), and `Developer BLE Lab`.
 
 ```bash
 cd mobile

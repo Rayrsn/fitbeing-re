@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
+import { BackHandler, StyleSheet } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import * as Haptics from "expo-haptics";
 import {
   BleLogEntry,
   SIM_DEVICE_INFO,
@@ -13,24 +12,30 @@ import {
   creekBle,
 } from "./src/ble/creekBle";
 import { ConnectModal } from "./src/components/ConnectModal";
-import { DeviceInfo, ScreenSettings, UserGoals, hexToBytes } from "./src/protocol/creekProto";
-import { ControlScreen } from "./src/screens/ControlScreen";
+import {
+  DeviceInfo,
+  ScreenSettings,
+  UserGoals,
+  hexToBytes,
+} from "./src/protocol/creekProto";
+import { DeviceHubScreen, RouteKey } from "./src/screens/DeviceHubScreen";
 import { LabScreen } from "./src/screens/LabScreen";
-import { StudioScreen } from "./src/screens/StudioScreen";
-import { VitalsScreen } from "./src/screens/VitalsScreen";
+import {
+  AlarmsScreen,
+  DisplayScreen,
+  FacesGalleryScreen,
+  FocusScreen,
+  GeneralScreen,
+  HealthScreen,
+  NotificationsScreen,
+  SimpleInfoScreen,
+  WeatherScreen,
+} from "./src/screens/SubScreens";
 import { COLORS, DIAL_PALETTES, WATCH_DEFAULTS } from "./src/theme";
 
-type TabKey = "studio" | "control" | "vitals" | "lab";
-
-const TABS: { key: TabKey; label: string }[] = [
-  { key: "studio", label: "STUDIO" },
-  { key: "control", label: "CONTROL" },
-  { key: "vitals", label: "VITALS" },
-  { key: "lab", label: "LAB" },
-];
-
 function MainApp() {
-  const [tab, setTab] = useState<TabKey>("studio");
+  const [route, setRoute] = useState<RouteKey>("hub");
+  const [watchName, setWatchName] = useState(WATCH_DEFAULTS.name);
   const [connected, setConnected] = useState(false);
   const [simMode, setSimMode] = useState(true);
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo>(SIM_DEVICE_INFO);
@@ -38,51 +43,73 @@ function MainApp() {
   const [activeDial, setActiveDial] = useState(WATCH_DEFAULTS.activeDial);
   const [screen, setScreen] = useState<ScreenSettings>(SIM_SCREEN);
   const [goals, setGoals] = useState<UserGoals>(SIM_GOALS);
-  const [mtu, setMtu] = useState(WATCH_DEFAULTS.mtu);
   const [exploded, setExploded] = useState(false);
-  const [wireframe, setWireframe] = useState(false);
   const [pulseTrigger, setPulseTrigger] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
+  const [agpsUpdatedText, setAgpsUpdatedText] = useState("Ready · UC6228CI");
+  const [weatherSyncedText, setWeatherSyncedText] = useState("Tap to sync");
   const [logs, setLogs] = useState<BleLogEntry[]>([]);
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectStatus, setConnectStatus] = useState("");
   const [scanned, setScanned] = useState<ScannedDevice[]>([]);
 
-  const accentColor = DIAL_PALETTES[activeDial]?.accent ?? COLORS.mint;
+  const accentColor = DIAL_PALETTES[activeDial]?.accent ?? COLORS.lime;
 
   useEffect(() => {
-    const unsub = creekBle.onLog((entry) => {
+    return creekBle.onLog((entry) => {
       setLogs((prev) => [entry, ...prev].slice(0, 60));
     });
-    return unsub;
   }, []);
+
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (connectOpen) {
+        creekBle.stopScan();
+        setConnectOpen(false);
+        return true;
+      }
+      if (route === "lab") {
+        setRoute("general");
+        return true;
+      }
+      if (route !== "hub") {
+        setRoute("hub");
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [route, connectOpen]);
 
   const flash = (msg: string) => {
     setStatusMsg(msg);
     setTimeout(() => setStatusMsg((cur) => (cur === msg ? "" : cur)), 3200);
   };
 
-  const afterConnected = async () => {
-    setConnected(true);
-    setSimMode(false);
-    setPulseTrigger((n) => n + 1);
-    setConnectOpen(false);
-    creekBle.stopScan();
-    flash("Connected live to Btalk 3 GPS");
-    const [info, d, s, g, m] = await Promise.all([
+  const refreshAll = async (silent = false) => {
+    const [info, d, s, g] = await Promise.all([
       creekBle.getDeviceInfo(),
       creekBle.getDials(),
       creekBle.getScreen(),
       creekBle.getUserGoals(),
-      creekBle.getMtu(),
     ]);
     setDeviceInfo(info);
     setDials(d.dials);
     if (d.active) setActiveDial(d.active);
     setScreen(s);
     setGoals(g);
-    setMtu(m);
+    setPulseTrigger((n) => n + 1);
+    if (!silent) flash(connected ? "Synced with watch" : "Simulated telemetry refreshed");
+  };
+
+  const afterConnected = async () => {
+    setConnected(true);
+    setSimMode(false);
+    setConnectOpen(false);
+    creekBle.stopScan();
+    flash("Connected to watch");
+    await refreshAll(true);
   };
 
   const startRadar = () => {
@@ -91,7 +118,7 @@ function MainApp() {
     creekBle.scanDevices((list) => setScanned(list));
   };
 
-  const handleToggleConnect = () => {
+  const handleOpenConnect = () => {
     setConnectStatus(connected ? "Connected live to watch" : "");
     setConnectOpen(true);
     if (!connected) startRadar();
@@ -110,7 +137,7 @@ function MainApp() {
     if (ok) {
       await afterConnected();
     } else {
-      setConnectStatus("Not found yet. Pick from Nearby Devices below or close FitBeing.");
+      setConnectStatus("Watch not found yet. Pick it below or close FitBeing.");
       startRadar();
     }
   };
@@ -131,86 +158,8 @@ function MainApp() {
     await creekBle.disconnect();
     setConnected(false);
     setSimMode(true);
-    setConnectStatus("Disconnected · SIM mode active");
-    flash("Disconnected · SIM mode active");
-  };
-
-  const handleRefresh = async () => {
-    const [info, d, s, g, m] = await Promise.all([
-      creekBle.getDeviceInfo(),
-      creekBle.getDials(),
-      creekBle.getScreen(),
-      creekBle.getUserGoals(),
-      creekBle.getMtu(),
-    ]);
-    setDeviceInfo(info);
-    setDials(d.dials);
-    if (d.active) setActiveDial(d.active);
-    setScreen(s);
-    setGoals(g);
-    setMtu(m);
-    setPulseTrigger((n) => n + 1);
-    flash(connected ? "Live telemetry refreshed" : "SIM telemetry refreshed");
-  };
-
-  const handleRefreshGoals = async () => {
-    const g = await creekBle.getUserGoals();
-    setGoals(g);
-    setPulseTrigger((n) => n + 1);
-    flash(connected ? "Goals synced (0x0003)" : "SIM: goals refreshed");
-  };
-
-  const handleSetAlarm = async (opts: { hour: number; minute: number; enabled: boolean }) => {
-    await creekBle.setAlarm(opts);
-    setPulseTrigger((n) => n + 1);
-    flash("Alarm sent (0x0007)");
-  };
-
-  const handleSetDisturb = async (opts: {
-    enabled: boolean;
-    startHour: number;
-    startMinute: number;
-    endHour: number;
-    endMinute: number;
-  }) => {
-    await creekBle.setDisturb(opts);
-    setPulseTrigger((n) => n + 1);
-    flash("DND schedule applied (0x0008)");
-  };
-
-  const handleSyncTime = async () => {
-    await creekBle.syncTime();
-    setPulseTrigger((n) => n + 1);
-    flash(connected ? "Time synced to watch" : "SIM: time sync frame logged");
-  };
-
-  const handleFindWatch = async () => {
-    await creekBle.findWatch();
-    setPulseTrigger((n) => n + 1);
-    flash(connected ? "Find watch pulse sent" : "SIM: find-watch pulse logged");
-  };
-
-  const handleSelectDial = async (name: string) => {
-    setActiveDial(name);
-    await creekBle.setDial(name);
-    setPulseTrigger((n) => n + 1);
-    flash(`Dial → ${DIAL_PALETTES[name]?.label ?? name}`);
-  };
-
-  const handleApplyScreen = async (next: ScreenSettings) => {
-    setScreen(next);
-    await creekBle.setScreen(next);
-    flash("Screen settings applied (0x0009)");
-  };
-
-  const handleSendNotify = async () => {
-    await creekBle.sendTestNotification("LEOPARD // OS", "Connected from Android 3D app");
-    flash("Test notification sent (0x0113)");
-  };
-
-  const handlePushWeather = async () => {
-    await creekBle.pushWeather(22, 26, 16, "Local");
-    flash("Weather pushed (0x0012)");
+    setConnectStatus("Disconnected · Sim Mode active");
+    flash("Disconnected");
   };
 
   const handleToggleSim = () => {
@@ -220,75 +169,246 @@ function MainApp() {
     if (next) setConnected(false);
   };
 
+  const handleSelectDial = async (name: string) => {
+    setActiveDial(name);
+    await creekBle.setDial(name);
+    setPulseTrigger((n) => n + 1);
+    flash(`Watch face → ${DIAL_PALETTES[name]?.label ?? name}`);
+  };
+
+  const handleApplyScreen = async (next: ScreenSettings) => {
+    setScreen(next);
+    await creekBle.setScreen(next);
+    flash("Display settings updated");
+  };
+
+  const handleSyncTime = async () => {
+    await creekBle.syncTime();
+    setPulseTrigger((n) => n + 1);
+    flash(connected ? "Time synced" : "Sim: time sync sent");
+  };
+
+  const handleFindWatch = async () => {
+    await creekBle.findWatch();
+    setPulseTrigger((n) => n + 1);
+    flash(connected ? "Ringing watch…" : "Sim: find watch sent");
+  };
+
+  const handleUpdateAgps = () => {
+    const now = new Date();
+    setAgpsUpdatedText(now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    flash("AGPS check triggered (UC6228CI)");
+  };
+
+  const handleSyncWeather = async (city: string) => {
+    await creekBle.pushWeather(22, 26, 16, city);
+    setWeatherSyncedText(new Date().toLocaleString());
+    flash(`Weather synced for ${city}`);
+  };
+
+  const handleSendTestNotify = async () => {
+    await creekBle.sendTestNotification(watchName, "Connected cleanly (remindType 14)");
+    flash("Test notification sent");
+  };
+
+  const handleSetAlarm = async (opts: {
+    alarmId: number;
+    hour: number;
+    minute: number;
+    enabled: boolean;
+  }) => {
+    await creekBle.setAlarm(opts);
+    flash("Alarm updated (0x0007)");
+  };
+
+  const handleApplyDnd = async (enabled: boolean) => {
+    await creekBle.setDisturb({
+      enabled,
+      startHour: 23,
+      startMinute: 0,
+      endHour: 7,
+      endMinute: 0,
+    });
+    flash(enabled ? "Scheduled DND enabled" : "Scheduled DND disabled");
+  };
+
   const handleRunRaw = async (cmdId: number, payloadHex: string) => {
     await creekBle.sendRaw(cmdId, payloadHex ? hexToBytes(payloadHex) : new Uint8Array(0));
   };
 
   return (
-    <SafeAreaView style={styles.root} edges={["top"]}>
+    <SafeAreaView style={styles.root} edges={["top", "bottom"]}>
       <StatusBar style="light" />
-      <View style={styles.body}>
-        {tab === "studio" && (
-          <StudioScreen
-            accentColor={accentColor}
-            activeDial={activeDial}
-            deviceInfo={deviceInfo}
-            mtu={mtu}
-            connected={connected}
-            simMode={simMode}
-            exploded={exploded}
-            wireframe={wireframe}
-            pulseTrigger={pulseTrigger}
-            onToggleConnect={handleToggleConnect}
-            onToggleExplode={() => setExploded((v) => !v)}
-            onToggleWire={() => setWireframe((v) => !v)}
-            onPulse={() => setPulseTrigger((n) => n + 1)}
-            onSyncTime={handleSyncTime}
-            onFindWatch={handleFindWatch}
-            onRefresh={handleRefresh}
-            statusMsg={statusMsg}
-          />
-        )}
-        {tab === "control" && (
-          <ControlScreen
-            dials={dials}
-            activeDial={activeDial}
-            accentColor={accentColor}
-            screen={screen}
-            onSelectDial={handleSelectDial}
-            onApplyScreen={handleApplyScreen}
-            onSendNotify={handleSendNotify}
-            onPushWeather={handlePushWeather}
-          />
-        )}
-        {tab === "vitals" && (
-          <VitalsScreen
-            goals={goals}
-            accentColor={accentColor}
-            pulseTrigger={pulseTrigger}
-            onRefreshGoals={handleRefreshGoals}
-            onSetAlarm={handleSetAlarm}
-            onSetDisturb={handleSetDisturb}
-          />
-        )}
-        {tab === "lab" && (
-          <LabScreen
-            logs={logs}
-            simMode={simMode}
-            accentColor={accentColor}
-            onToggleSim={handleToggleSim}
-            onRunRaw={handleRunRaw}
-            onClearLogs={() => setLogs([])}
-          />
-        )}
-      </View>
 
-      {/* Floating Glass Bottom Pill Dock */}
+      {route === "hub" && (
+        <DeviceHubScreen
+          watchName={watchName}
+          accentColor={accentColor}
+          deviceInfo={deviceInfo}
+          dials={dials}
+          activeDial={activeDial}
+          connected={connected}
+          simMode={simMode}
+          exploded={exploded}
+          pulseTrigger={pulseTrigger}
+          agpsUpdatedText={agpsUpdatedText}
+          statusMsg={statusMsg}
+          onNavigate={setRoute}
+          onOpenConnect={handleOpenConnect}
+          onSyncAll={() => refreshAll(false)}
+          onToggleExplode={() => setExploded((v) => !v)}
+          onSelectDial={handleSelectDial}
+          onUpdateAgps={handleUpdateAgps}
+          onFindWatch={handleFindWatch}
+        />
+      )}
+
+      {route === "faces" && (
+        <FacesGalleryScreen
+          dials={dials}
+          activeDial={activeDial}
+          onSelectDial={handleSelectDial}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "display" && (
+        <DisplayScreen
+          screen={screen}
+          onApply={handleApplyScreen}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "notifications" && (
+        <NotificationsScreen
+          onSendTest={handleSendTestNotify}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "focus" && (
+        <FocusScreen onApplyDnd={handleApplyDnd} onBack={() => setRoute("hub")} />
+      )}
+
+      {route === "alarms" && (
+        <AlarmsScreen onSetAlarm={handleSetAlarm} onBack={() => setRoute("hub")} />
+      )}
+
+      {route === "weather" && (
+        <WeatherScreen
+          lastSynced={weatherSyncedText}
+          onSyncWeather={handleSyncWeather}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "general" && (
+        <GeneralScreen
+          watchName={watchName}
+          onRenameWatch={setWatchName}
+          onSyncTime={handleSyncTime}
+          onOpenLab={() => setRoute("lab")}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "health" && (
+        <HealthScreen
+          goals={goals}
+          onRefreshGoals={async () => {
+            setGoals(await creekBle.getUserGoals());
+          }}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "reminders" && (
+        <SimpleInfoScreen
+          title="Reminders"
+          onBack={() => setRoute("hub")}
+          items={[
+            { label: "Stand Up Reminder", value: "0x000d", icon: "walk-outline", bg: COLORS.blue },
+            { label: "Drink Water", value: "0x000c", icon: "water-outline", bg: COLORS.cyan },
+            { label: "Medicine Reminder", value: "0x003e", icon: "medkit-outline", bg: COLORS.green },
+          ]}
+        />
+      )}
+
+      {route === "workouts" && (
+        <SimpleInfoScreen
+          title="Workouts"
+          onBack={() => setRoute("hub")}
+          items={[
+            { label: "Supported Sport Modes", value: "0x0015", icon: "barbell-outline", bg: COLORS.green },
+            { label: "GNSS Module", value: WATCH_DEFAULTS.gnss, icon: "navigate-outline", bg: COLORS.blue },
+            { label: "Display", value: WATCH_DEFAULTS.display, icon: "phone-portrait-outline", bg: COLORS.grayIcon },
+          ]}
+        />
+      )}
+
+      {route === "calling" && (
+        <SimpleInfoScreen
+          title="Bluetooth Calling"
+          onBack={() => setRoute("hub")}
+          items={[
+            { label: "Call Switch & Alerts", value: "0x0014", icon: "call-outline", bg: COLORS.green },
+            { label: "Frequent Contacts", value: "0x001c", icon: "people-outline", bg: COLORS.blue },
+            { label: "Emergency SOS", value: "0x001f", icon: "alert-circle-outline", bg: COLORS.red },
+          ]}
+        />
+      )}
+
+      {route === "worldclock" && (
+        <SimpleInfoScreen
+          title="World Clock"
+          onBack={() => setRoute("hub")}
+          items={[
+            { label: "Local Time", value: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), icon: "time-outline", bg: COLORS.amber },
+            { label: "World Clock Sync", value: "0x001b", icon: "globe-outline", bg: COLORS.blue },
+          ]}
+        />
+      )}
+
+      {route === "firmware" && (
+        <SimpleInfoScreen
+          title="Firmware Upgrade"
+          onBack={() => setRoute("hub")}
+          items={[
+            { label: "Current OS", value: WATCH_DEFAULTS.osVersion, icon: "hardware-chip-outline", bg: COLORS.grayIcon },
+            { label: "Model ID", value: String(WATCH_DEFAULTS.deviceId), icon: "hardware-chip-outline", bg: COLORS.grayIcon },
+            { label: "Cloud Check", value: "Use CLI / TUI", icon: "cloud-outline", bg: COLORS.blue },
+          ]}
+        />
+      )}
+
+      {route === "manual" && (
+        <SimpleInfoScreen
+          title="Product Manual"
+          onBack={() => setRoute("hub")}
+          items={[
+            { label: "Device", value: WATCH_DEFAULTS.name, icon: "book-outline", bg: COLORS.grayIcon },
+            { label: "Serial Number", value: WATCH_DEFAULTS.serial, icon: "barcode-outline", bg: COLORS.grayIcon },
+            { label: "Endpoint", value: "isExistInstructions", icon: "cloud-done-outline", bg: COLORS.green },
+          ]}
+        />
+      )}
+
+      {route === "lab" && (
+        <LabScreen
+          logs={logs}
+          simMode={simMode}
+          onToggleSim={handleToggleSim}
+          onRunRaw={handleRunRaw}
+          onClearLogs={() => setLogs([])}
+          onBack={() => setRoute("general")}
+        />
+      )}
+
       <ConnectModal
         visible={connectOpen}
         connected={connected}
         simMode={simMode}
-        accentColor={accentColor}
         busy={connectBusy}
         statusText={connectStatus}
         devices={scanned}
@@ -303,32 +423,6 @@ function MainApp() {
           creekBle.stopScan();
         }}
       />
-
-      <View style={styles.dockWrap} pointerEvents="box-none">
-        <View style={styles.dock}>
-          {TABS.map((t) => {
-            const active = tab === t.key;
-            return (
-              <TouchableOpacity
-                key={t.key}
-                activeOpacity={0.78}
-                onPress={() => {
-                  Haptics.selectionAsync().catch(() => {});
-                  setTab(t.key);
-                }}
-                style={[
-                  styles.dockItem,
-                  active && { backgroundColor: accentColor },
-                ]}
-              >
-                <Text style={[styles.dockLabel, active && styles.dockLabelActive]}>
-                  {t.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </View>
     </SafeAreaView>
   );
 }
@@ -342,38 +436,5 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: COLORS.void },
-  body: { flex: 1 },
-  dockWrap: {
-    position: "absolute",
-    left: 20,
-    right: 20,
-    bottom: 22,
-    alignItems: "center",
-  },
-  dock: {
-    flexDirection: "row",
-    width: "100%",
-    padding: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: COLORS.hairlineBright,
-    backgroundColor: "rgba(10, 12, 18, 0.88)",
-    gap: 4,
-  },
-  dockItem: {
-    flex: 1,
-    paddingVertical: 12,
-    borderRadius: 999,
-    alignItems: "center",
-  },
-  dockLabel: {
-    color: COLORS.muted,
-    fontSize: 10,
-    fontWeight: "900",
-    letterSpacing: 1.5,
-  },
-  dockLabelActive: {
-    color: COLORS.void,
-  },
+  root: { flex: 1, backgroundColor: COLORS.bg },
 });
