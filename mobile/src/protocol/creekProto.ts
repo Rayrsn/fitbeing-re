@@ -890,47 +890,88 @@ export interface QuickCardsState {
   max: number;
   min: number;
   cards: number[];
+  supportedCards?: number[];
+  statusCode?: number;
 }
 
-export function decodeQuickCards(payload: Uint8Array): QuickCardsState {
+const CARD_SUPPORT_FIELD_MAP: [number, number][] = [
+  [6, 0],   // Exercise
+  [7, 1],   // Weather
+  [8, 2],   // Suggest
+  [9, 3],   // Dial
+  [10, 4],  // Activity
+  [11, 5],  // Heart Rate
+  [12, 6],  // Sleep
+  [13, 7],  // Steps
+  [14, 8],  // SpO2
+  [15, 9],  // Menstruation
+  [16, 10], // Measurement
+  [17, 11], // Recent Workout
+  [18, 12], // HRV
+  [19, 13], // UV
+  [20, 14], // Astronomy
+];
+
+export function decodeQuickCards(payload: Uint8Array, statusCode = 0): QuickCardsState {
   const p = pbDecode(payload) ?? {};
   const max = typeof p[2]?.[0] === "number" ? p[2][0] : 8;
   const min = typeof p[3]?.[0] === "number" ? p[3][0] : 1;
   const cards: number[] = [];
   if (Array.isArray(p[5])) {
     for (const v of p[5]) {
-      if (typeof v === "number") cards.push(v);
+      if (v instanceof Uint8Array) {
+        cards.push(...decodePackedVarints(v));
+      } else if (typeof v === "number") {
+        cards.push(v);
+      }
     }
   }
-  return { max, min, cards };
+  const supportedCards: number[] = [];
+  for (const [fieldNum, cardId] of CARD_SUPPORT_FIELD_MAP) {
+    const raw = p[fieldNum]?.[0];
+    if (raw instanceof Uint8Array) {
+      const sub = pbDecode(raw) ?? {};
+      if (Boolean(sub[1]?.[0])) supportedCards.push(cardId);
+    }
+  }
+  return {
+    max,
+    min,
+    cards,
+    supportedCards: supportedCards.length > 0 ? supportedCards : undefined,
+    statusCode,
+  };
 }
 
 export function buildQuickCardsSetPayload(cards: number[]): Uint8Array {
+  // card.pb.dart uses BuilderInfo::pc (packed repeated enum) for field 2
+  const packed = concatBytes(cards.map((id) => pbEncodeVarint(id)));
   return concatBytes([
     pbFieldVarint(1, OPERATE_SET),
-    ...cards.map((id) => pbFieldVarint(2, id)),
+    pbFieldBytes(2, packed),
   ]);
 }
 
-// Button / Crown Long Press (0x0023) — hotKey.pb.dart
+// Button / Crown Long Press (0x0023) — hotKey.pb.dart (v1.0.6 supports 0..3)
 export const CROWN_LONG_PRESS_OPTIONS: { id: number; label: string }[] = [
   { id: 0, label: "None" },
   { id: 1, label: "SOS Emergency" },
   { id: 2, label: "Workout" },
   { id: 3, label: "Alexa / Voice" },
-  { id: 4, label: "Restart" },
 ];
 
 export interface ButtonCrownState {
   longType: number;
   pauseWorkout: boolean;
+  statusCode?: number;
 }
 
-export function decodeButtonCrown(payload: Uint8Array): ButtonCrownState {
+export function decodeButtonCrown(payload: Uint8Array, statusCode = 0): ButtonCrownState {
   const p = pbDecode(payload) ?? {};
   return {
     longType: typeof p[2]?.[0] === "number" ? p[2][0] : 0,
     pauseWorkout: Boolean(p[3]?.[0]),
+    statusCode,
   };
 }
 

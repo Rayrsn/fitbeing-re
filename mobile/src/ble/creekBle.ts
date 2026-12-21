@@ -808,22 +808,30 @@ export class CreekBleService {
 
   // ── v1.0.6 Compiled Protocol Modules ────────────────────────────────────────
 
+  private assertAckOk(frame: CreekFrame | null, label: string): void {
+    if (frame && frame.reserved.length >= 3 && frame.reserved[2] !== 0) {
+      throw new Error(`${label} rejected by watch (code ${frame.reserved[2]})`);
+    }
+  }
+
   async getQuickCards(): Promise<QuickCardsState> {
     const frame = await this.sendRaw(CMD_QUICK_CARD, buildInquirePayload());
-    return frame ? decodeQuickCards(frame.payload) : SIM_QUICK_CARDS;
+    return frame ? decodeQuickCards(frame.payload, frame.reserved[2] ?? 0) : SIM_QUICK_CARDS;
   }
 
   async setQuickCards(cards: number[]): Promise<void> {
-    await this.sendRaw(CMD_QUICK_CARD, buildQuickCardsSetPayload(cards));
+    const frame = await this.sendRaw(CMD_QUICK_CARD, buildQuickCardsSetPayload(cards));
+    this.assertAckOk(frame, "Quick Cards (0x001a)");
   }
 
   async getButtonCrown(): Promise<ButtonCrownState> {
     const frame = await this.sendRaw(CMD_BUTTON_CROWN, buildInquirePayload());
-    return frame ? decodeButtonCrown(frame.payload) : SIM_BUTTON_CROWN;
+    return frame ? decodeButtonCrown(frame.payload, frame.reserved[2] ?? 0) : SIM_BUTTON_CROWN;
   }
 
   async setButtonCrown(state: ButtonCrownState): Promise<void> {
-    await this.sendRaw(CMD_BUTTON_CROWN, buildButtonCrownSetPayload(state));
+    const frame = await this.sendRaw(CMD_BUTTON_CROWN, buildButtonCrownSetPayload(state));
+    this.assertAckOk(frame, "Crown & Button (0x0023)");
   }
 
   async getFocusMode(): Promise<FocusModeState> {
@@ -832,7 +840,8 @@ export class CreekBleService {
   }
 
   async setFocusMode(state: FocusModeState): Promise<void> {
-    await this.sendRaw(CMD_FOCUS_MODE, buildFocusModeSetPayload(state));
+    const frame = await this.sendRaw(CMD_FOCUS_MODE, buildFocusModeSetPayload(state));
+    this.assertAckOk(frame, "Focus Mode (0x0025)");
   }
 
   async getStandingRemind(): Promise<StandingRemindState> {
@@ -841,7 +850,8 @@ export class CreekBleService {
   }
 
   async setStandingRemind(state: StandingRemindState): Promise<void> {
-    await this.sendRaw(CMD_STANDING, buildStandingRemindSetPayload(state));
+    const frame = await this.sendRaw(CMD_STANDING, buildStandingRemindSetPayload(state));
+    this.assertAckOk(frame, "Stand-Up Reminder (0x000d)");
   }
 
   async getWorldTime(): Promise<WorldTimeState> {
@@ -850,7 +860,8 @@ export class CreekBleService {
   }
 
   async setWorldTime(items: WorldTimeItem[]): Promise<void> {
-    await this.sendRaw(CMD_WORLD_TIME, buildWorldTimeSetPayload(items));
+    const frame = await this.sendRaw(CMD_WORLD_TIME, buildWorldTimeSetPayload(items));
+    this.assertAckOk(frame, "World Clock (0x001b)");
   }
 
   async getWatchLanguage(): Promise<WatchLanguageState> {
@@ -859,7 +870,8 @@ export class CreekBleService {
   }
 
   async setWatchLanguage(langId: number): Promise<void> {
-    await this.sendRaw(CMD_LANGUAGE, buildWatchLanguageSetPayload(langId));
+    const frame = await this.sendRaw(CMD_LANGUAGE, buildWatchLanguageSetPayload(langId));
+    this.assertAckOk(frame, "Watch Language (0x0004)");
   }
 
   async getContacts(): Promise<ContactsState> {
@@ -868,7 +880,8 @@ export class CreekBleService {
   }
 
   async setContacts(items: ContactItem[]): Promise<void> {
-    await this.sendRaw(CMD_CONTACTS, buildContactsSetPayload(items));
+    const frame = await this.sendRaw(CMD_CONTACTS, buildContactsSetPayload(items));
+    this.assertAckOk(frame, "Frequent Contacts (0x001c)");
   }
 
   async getSosContacts(): Promise<ContactsState> {
@@ -877,7 +890,8 @@ export class CreekBleService {
   }
 
   async setSosContacts(items: ContactItem[]): Promise<void> {
-    await this.sendRaw(CMD_CONTACTS_SOS, buildContactsSetPayload(items));
+    const frame = await this.sendRaw(CMD_CONTACTS_SOS, buildContactsSetPayload(items));
+    this.assertAckOk(frame, "SOS Contacts (0x001f)");
   }
 
   async getMenstruation(): Promise<MenstruationState> {
@@ -886,7 +900,8 @@ export class CreekBleService {
   }
 
   async setMenstruation(state: MenstruationState): Promise<void> {
-    await this.sendRaw(CMD_MENSTRUAL, buildMenstruationSetPayload(state));
+    const frame = await this.sendRaw(CMD_MENSTRUAL, buildMenstruationSetPayload(state));
+    this.assertAckOk(frame, "Cycle Tracking (0x000f)");
   }
 
   private waitForUploadAck(op: number, timeoutMs: number): Promise<Uint8Array | null> {

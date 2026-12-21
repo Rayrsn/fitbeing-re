@@ -81,9 +81,10 @@ export function QuickCardsScreen({
     if (!cards.includes(id)) setCards([...cards, id]);
   };
 
-  const availableIds = Object.keys(QUICK_CARD_NAMES)
-    .map(Number)
-    .filter((id) => !cards.includes(id));
+  const poolIds = state.supportedCards?.length
+    ? state.supportedCards
+    : Object.keys(QUICK_CARD_NAMES).map(Number);
+  const availableIds = poolIds.filter((id) => !cards.includes(id));
 
   const save = async () => {
     setSaving(true);
@@ -102,7 +103,11 @@ export function QuickCardsScreen({
     <SubScreenShell title="Quick Cards" onBack={onBack}>
       <SettingsGroup
         title={`Active Swipe Cards (${cards.length}/${state.max})`}
-        footer="Compiled into Btalk 3 GPS v1.0.6 (protocol_quick_card.c). Reorder or hide swipe widgets."
+        footer={
+          state.statusCode
+            ? `Watch returned status code ${state.statusCode} on 0x001a inquire.`
+            : "Uses packed enum encoding (0x001a) verified from card.pb.dart."
+        }
       >
         {cards.map((id, idx) => (
           <SettingsRow
@@ -204,7 +209,11 @@ export function ButtonCrownScreen({
     <SubScreenShell title="Crown & Button" onBack={onBack}>
       <SettingsGroup
         title="2-Second Long Press Action"
-        footer="Compiled into v1.0.6 (protocol_button_crown.c)."
+        footer={
+          state.statusCode
+            ? `Watch returned status code ${state.statusCode} on 0x0023 inquire.`
+            : "v1.0.6 supports None, SOS, Workout, and Alexa / Voice (0x0023)."
+        }
       >
         {CROWN_LONG_PRESS_OPTIONS.map((opt, idx) => (
           <SettingsRow
