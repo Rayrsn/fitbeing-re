@@ -47,20 +47,22 @@ Offset  Size  Field
 | `0x0003` | 3 | `protocol_user_info` | 5 (64B) | 5 (62B) | `0` | `{op=1, personal_info={height_cm, weight_x100, sex, year, month, day}, preferences={...}, goal_setting={exercise_min, stand_h, cal, steps, dist_m, ...}}` |
 | `0x0005` | 5 | `protocol_bind_operate` / `reply` | 3 (4B) | 6 (0B/22B) | `0` | Handshake/bind status; RX returns MAC + device info bytes |
 | `0x000e` | 14 | `protocol_health_get_data_size` | 4 (0B/42B) | 4 (5B/16B) | `0` | Queries pending sync data counts for types `0, 1, 2, 3, 4, 5, 7` |
-| `0x000f` | 15 | Inquiry (lang/status) | 2 (0B) | 2 (4B) | `0` | RX `{2=1, 3=""}` |
-| `0x0010` | 16 | **`protocol_event_report`** (unsolicited) | 0 | 3 (4B) | `0` | `{1=eventId (3 = EVENT_ID_SYNC_DATA), 2=eventKey (0, 8, 9, 15 observed)}` |
-| `0x0011` | 17 | Notify/call switch or status | 7 (10B/22B) | 7 (0B) | `0` | TX `{2=2, 3=0, 4=0, 5=0, 6="", 7=""}` |
-| `0x0015` | 21 | **`protocol_function_table`** | 3 (0B) | 3 (97B) | `0` | Exact capability flags enabled on `Btalk 3 GPS` (see Section 3) |
-| `0x0016` | 22 | **`protocol_watch_dial_plate_inquire_reply`** | 5 (0B) | 5 (252B) | `0` | Installed watch faces + storage info (see Section 4) |
-| `0x001e` | 30 | **`protocol_exercise_func_support_reply`** / feature table | 3 (0B) | 3 (165B) | `0` | 32 sub-message entries with feature/version codes (`2048`, `3072`, `3328`, `3840`, `4608`, `4865`, `5888`, `6144`, `6656`, `6912`, `7168`, `7936`, `8960`, `9472`, `9728`, `9984`) |
-| `0x0022` | 34 | `protocol_mtu` | 3 (0B) | 3 (5B) | `0` | `{1=1, 2=244}` (244-byte max ATT payload) |
-| `0x0027` | 39 | Optional inquiry (unsupported) | 2 (0B) | 2 (0B) | **`1`** | Watch returns unsupported status |
-| `0x0030` | 48 | Optional inquiry (unsupported) | 4 (0B) | 4 (0B) | **`1`** | Watch returns unsupported status |
-| `0x0039` | 57 | Optional inquiry (unsupported) | 4 (0B) | 4 (0B) | **`1`** | Watch returns unsupported status |
-| `0x003f` | 63 | Optional inquiry (unsupported) | 4 (0B) | 4 (0B) | **`1`** | Watch returns unsupported status |
-| `0x010e` | 270 | Health Data Sync (`sync_head` / bulk) | 24 | 24 (2–547B) | `0` | Multi-fragment health record transfer |
-| `0x0113` | 275 | `protocol_message_notify_data` | 1 (69B) | 1 (0B) | `0` | Push notification: `{1=2, 2=0, 3=0, 4=app_type, 5=title, 6=body, 8=package_name}` |
-| `0x032a` | 810 | Optional inquiry (unsupported) | 5 (0B) | 5 (0B) | **`1`** | Watch returns unsupported status |
+| `0x000f` | 15 | `menstrual` | 2 (0B) | 2 (4B) | `0` | RX `{2=1, 3=""}` |
+| `0x0010` | 16 | **`update`** (`protocol_event_report`) | 0 | 3 (4B) | `0` | `{1=eventId (3 = EVENT_ID_SYNC_DATA), 2=eventKey (0, 8, 9, 15 observed)}` |
+| `0x0011` | 17 | `music` | 7 (10B/22B) | 7 (0B) | `0` | TX `{2=2, 3=0, 4=0, 5=0, 6="", 7=""}` |
+| `0x0015` | 21 | **`sportType`** (supported sports / adjust) | 3 (0B) | 3 (97B) | `0` | Exact sport/feature flags enabled on `Btalk 3 GPS` (see Section 3) |
+| `0x0016` | 22 | **`watchDial`** (`protocol_watch_dial_plate_inquire_reply`) | 5 (0B) | 5 (252B) | `0` | Installed watch faces + storage info (see Section 4) |
+| `0x001e` | 30 | **`table` / `appTable`** (`protocol_function_table`) | 3 (0B) | 3 (165B) | `0` | 32 sub-message entries with feature/version codes (`2048`, `3072`, `3328`, `3840`, `4608`, `4865`, `5888`, `6144`, `6656`, `6912`, `7168`, `7936`, `8960`, `9472`, `9728`, `9984`) |
+| `0x0022` | 34 | `mtu` | 3 (0B) | 3 (5B) | `0` | `{1=1, 2=244}` (244-byte max ATT payload) |
+| `0x0027` | 39 | `track` (unsupported) | 2 (0B) | 2 (0B) | **`1`** | Watch returns unsupported status |
+| `0x0030` | 48 | `waterAssistant` (unsupported) | 4 (0B) | 4 (0B) | **`1`** | Watch returns unsupported status |
+| `0x0039` | 57 | `cardioFitness` (unsupported) | 4 (0B) | 4 (0B) | **`1`** | Watch returns unsupported status |
+| `0x003f` | 63 | `trainingLoad` (unsupported) | 4 (0B) | 4 (0B) | **`1`** | Watch returns unsupported status |
+| `0x010e` | 270 | `health` (`sub=1`, bulk sync) | 24 | 24 (2–547B) | `0` | Multi-fragment health record transfer (`0x0100 \| 0x0e`) |
+| `0x0113` | 275 | `message` push (`protocol_message_notify_data`) | 1 (69B) | 1 (0B) | `0` | Push notification (`0x0100 \| 0x13`): `{1=2, 2=0, 3=0, 4=app_type, 5=title, 6=body, 8=package_name}` |
+| `0x032a` | 810 | `voice_assistant` (unsupported) | 5 (0B) | 5 (0B) | **`1`** | `0x0300 \| 0x2a`; watch returns unsupported status |
+
+See [cmd_id_table.md](cmd_id_table.md) for the complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter`.
 
 ---
 

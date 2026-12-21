@@ -13,6 +13,7 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/native_libs_and_channels.md](notes/native_libs_and_channels.md) | Roles and exports of Creek native `.so` libraries (incl. `libcreekActRes.so`, `libcreek_gnss_algorithm.so`, `libgojni.so`) and all Android `MethodChannel` / `EventChannel` bridges |
 | [notes/watch_endpoints.md](notes/watch_endpoints.md) | Live `Btalk 3 GPS` BLE GATT table, Classic BT/SPP profiles, all 262 categorized `protocol_*` endpoints, and watch-related Cloud HTTP APIs |
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
+| [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
 
 ## Helper Scripts
 
@@ -20,6 +21,7 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 |--------|---------|
 | [scripts/btalk_gatt_info.py](scripts/btalk_gatt_info.py) | Read-only BlueZ D-Bus GATT inspector for `Btalk 3 GPS` (`F4:4E:FD:A2:F2:6F`) |
 | [scripts/parse_creek_btsnoop.py](scripts/parse_creek_btsnoop.py) | Reassembles Creek BLE frames from `btsnoop_hci` captures, verifies RX CRC-16, and summarizes `cmd_id`s |
+| [scripts/check_firmware_update.py](scripts/check_firmware_update.py) | Queries FitBeing/Creek firmware upgrade endpoints (`/service-device/v1/upgrade` and `open.creekcould.com/v1/upgrade`) using the recovered `DeviceUpgradeRequestModel` schema |
 
 ## Quick Summary
 
