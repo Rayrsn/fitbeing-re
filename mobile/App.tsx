@@ -7,24 +7,25 @@ import {
   BleLogEntry,
   SIM_DEVICE_INFO,
   SIM_DIALS,
+  SIM_GOALS,
   SIM_SCREEN,
   ScannedDevice,
   creekBle,
 } from "./src/ble/creekBle";
 import { ConnectModal } from "./src/components/ConnectModal";
-import { DeviceInfo, ScreenSettings, hexToBytes } from "./src/protocol/creekProto";
+import { DeviceInfo, ScreenSettings, UserGoals, hexToBytes } from "./src/protocol/creekProto";
 import { ControlScreen } from "./src/screens/ControlScreen";
 import { LabScreen } from "./src/screens/LabScreen";
-import { OrbitScreen } from "./src/screens/OrbitScreen";
 import { StudioScreen } from "./src/screens/StudioScreen";
+import { VitalsScreen } from "./src/screens/VitalsScreen";
 import { COLORS, DIAL_PALETTES, WATCH_DEFAULTS } from "./src/theme";
 
-type TabKey = "studio" | "control" | "orbit" | "lab";
+type TabKey = "studio" | "control" | "vitals" | "lab";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "studio", label: "STUDIO" },
   { key: "control", label: "CONTROL" },
-  { key: "orbit", label: "ORBIT" },
+  { key: "vitals", label: "VITALS" },
   { key: "lab", label: "LAB" },
 ];
 
@@ -36,6 +37,7 @@ function MainApp() {
   const [dials, setDials] = useState(SIM_DIALS.dials);
   const [activeDial, setActiveDial] = useState(WATCH_DEFAULTS.activeDial);
   const [screen, setScreen] = useState<ScreenSettings>(SIM_SCREEN);
+  const [goals, setGoals] = useState<UserGoals>(SIM_GOALS);
   const [mtu, setMtu] = useState(WATCH_DEFAULTS.mtu);
   const [exploded, setExploded] = useState(false);
   const [wireframe, setWireframe] = useState(false);
@@ -68,16 +70,18 @@ function MainApp() {
     setConnectOpen(false);
     creekBle.stopScan();
     flash("Connected live to Btalk 3 GPS");
-    const [info, d, s, m] = await Promise.all([
+    const [info, d, s, g, m] = await Promise.all([
       creekBle.getDeviceInfo(),
       creekBle.getDials(),
       creekBle.getScreen(),
+      creekBle.getUserGoals(),
       creekBle.getMtu(),
     ]);
     setDeviceInfo(info);
     setDials(d.dials);
     if (d.active) setActiveDial(d.active);
     setScreen(s);
+    setGoals(g);
     setMtu(m);
   };
 
@@ -132,19 +136,46 @@ function MainApp() {
   };
 
   const handleRefresh = async () => {
-    const [info, d, s, m] = await Promise.all([
+    const [info, d, s, g, m] = await Promise.all([
       creekBle.getDeviceInfo(),
       creekBle.getDials(),
       creekBle.getScreen(),
+      creekBle.getUserGoals(),
       creekBle.getMtu(),
     ]);
     setDeviceInfo(info);
     setDials(d.dials);
     if (d.active) setActiveDial(d.active);
     setScreen(s);
+    setGoals(g);
     setMtu(m);
     setPulseTrigger((n) => n + 1);
     flash(connected ? "Live telemetry refreshed" : "SIM telemetry refreshed");
+  };
+
+  const handleRefreshGoals = async () => {
+    const g = await creekBle.getUserGoals();
+    setGoals(g);
+    setPulseTrigger((n) => n + 1);
+    flash(connected ? "Goals synced (0x0003)" : "SIM: goals refreshed");
+  };
+
+  const handleSetAlarm = async (opts: { hour: number; minute: number; enabled: boolean }) => {
+    await creekBle.setAlarm(opts);
+    setPulseTrigger((n) => n + 1);
+    flash("Alarm sent (0x0007)");
+  };
+
+  const handleSetDisturb = async (opts: {
+    enabled: boolean;
+    startHour: number;
+    startMinute: number;
+    endHour: number;
+    endMinute: number;
+  }) => {
+    await creekBle.setDisturb(opts);
+    setPulseTrigger((n) => n + 1);
+    flash("DND schedule applied (0x0008)");
   };
 
   const handleSyncTime = async () => {
@@ -230,7 +261,16 @@ function MainApp() {
             onPushWeather={handlePushWeather}
           />
         )}
-        {tab === "orbit" && <OrbitScreen />}
+        {tab === "vitals" && (
+          <VitalsScreen
+            goals={goals}
+            accentColor={accentColor}
+            pulseTrigger={pulseTrigger}
+            onRefreshGoals={handleRefreshGoals}
+            onSetAlarm={handleSetAlarm}
+            onSetDisturb={handleSetDisturb}
+          />
+        )}
         {tab === "lab" && (
           <LabScreen
             logs={logs}

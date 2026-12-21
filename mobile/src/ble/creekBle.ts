@@ -13,20 +13,26 @@ import {
   CREEK_RX_CHAR_UUID,
   CREEK_SERVICE_UUID,
   CREEK_TX_CHAR_UUID,
+  CMD_ALARM,
   CMD_DEVICE_INFO,
+  CMD_DISTURB,
   CMD_FIND_PHONE,
   CMD_MESSAGE,
   CMD_MTU,
   CMD_SCREEN,
   CMD_TIME,
+  CMD_USER_INFO,
   CMD_WATCH_DIAL,
   CMD_WEATHER,
   CreekFrame,
   DeviceInfo,
   FrameReassembler,
   ScreenSettings,
+  UserGoals,
   WatchDialsReply,
+  buildAlarmSetPayload,
   buildDialSetPayload,
+  buildDisturbSetPayload,
   buildFindWatchPayload,
   buildFrame,
   buildInquirePayload,
@@ -37,6 +43,7 @@ import {
   bytesToHex,
   decodeDeviceInfo,
   decodeScreenSettings,
+  decodeUserGoals,
   decodeWatchDials,
   pbPretty,
 } from "../protocol/creekProto";
@@ -91,6 +98,14 @@ export const SIM_SCREEN: ScreenSettings = {
   showInterval: 10,
   raiseWrist: true,
   aodSwitch: true,
+};
+
+export const SIM_GOALS: UserGoals = {
+  exerciseMin: 30,
+  sleepHours: 8,
+  calories: 350,
+  steps: 8000,
+  distanceM: 5000,
 };
 
 function isBtalkMatch(dev: Device, targetMac = WATCH_DEFAULTS.mac): boolean {
@@ -565,6 +580,31 @@ export class CreekBleService {
       CMD_WEATHER,
       buildWeatherPushPayload({ curTemp, maxTemp, minTemp, city })
     );
+  }
+
+  async getUserGoals(): Promise<UserGoals> {
+    const frame = await this.sendRaw(CMD_USER_INFO, buildInquirePayload());
+    return frame ? decodeUserGoals(frame.payload) : SIM_GOALS;
+  }
+
+  async setAlarm(opts: {
+    alarmId?: number;
+    hour: number;
+    minute: number;
+    enabled: boolean;
+    name?: string;
+  }): Promise<void> {
+    await this.sendRaw(CMD_ALARM, buildAlarmSetPayload(opts));
+  }
+
+  async setDisturb(opts: {
+    enabled: boolean;
+    startHour?: number;
+    startMinute?: number;
+    endHour?: number;
+    endMinute?: number;
+  }): Promise<void> {
+    await this.sendRaw(CMD_DISTURB, buildDisturbSetPayload(opts));
   }
 }
 

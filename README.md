@@ -21,7 +21,7 @@ Interactive 3D React Native (Expo + TypeScript + `three` / `expo-gl`) Android co
 
 - **STUDIO:** Procedural 3D Btalk 3 GPS watch (drag to orbit, tap for pulse, **EXPLODE** / **WIRE** / **PULSE** modes), live telemetry bento grid, and `SYNC TIME` / `FIND` / `READ` actions.
 - **CONTROL:** Horizontal carousel of all 7 installed watch faces (re-themes the 3D watch dynamically and sends `0x0016`), brightness/timeout/wrist-raise/AOD controls (`0x0009`), test notification (`0x0113`), and weather push (`0x0012`).
-- **ORBIT:** Full-bleed interactive 3D kinetic playground (`Chrono Knot`, `Prism Core`, `Quantum Rings`, switchable materials, **SCATTER** / **IMPLODE** particle physics).
+- **VITALS:** Interactive 3D concentric biometric/goal rings (drag to orbit, tap to pulse), live `0x0003` daily goals (`STEPS`, `CALORIES`, `DISTANCE`, `SLEEP`), Alarm setter (`0x0007`), and Do Not Disturb schedule (`0x0008`).
 - **LAB:** Raw Creek BLE frame console with presets, custom hex TX, CRC-16 badges, and decoded protobuf JSON.
 
 ```bash

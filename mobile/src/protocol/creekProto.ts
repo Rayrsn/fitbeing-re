@@ -514,3 +514,77 @@ export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
     screenRadius,
   };
 }
+
+export interface UserGoals {
+  exerciseMin: number;
+  sleepHours: number;
+  calories: number;
+  steps: number;
+  distanceM: number;
+}
+
+export function decodeUserGoals(payload: Uint8Array): UserGoals {
+  const parsed = pbDecode(payload) ?? {};
+  const g = parsed[5]?.[0] instanceof Uint8Array ? pbDecode(parsed[5][0]) ?? {} : {};
+  return {
+    exerciseMin: typeof g[1]?.[0] === "number" ? g[1][0] : 30,
+    sleepHours: typeof g[2]?.[0] === "number" ? g[2][0] : 8,
+    calories: typeof g[3]?.[0] === "number" ? g[3][0] : 350,
+    steps: typeof g[4]?.[0] === "number" ? g[4][0] : 8000,
+    distanceM: typeof g[5]?.[0] === "number" ? g[5][0] : 5000,
+  };
+}
+
+export function buildAlarmSetPayload(opts: {
+  alarmId?: number;
+  hour: number;
+  minute: number;
+  enabled: boolean;
+  repeat?: boolean[];
+  name?: string;
+}): Uint8Array {
+  const days = opts.repeat && opts.repeat.length === 7 ? opts.repeat : [true, true, true, true, true, false, false];
+  const parts: Uint8Array[] = [
+    pbFieldVarint(1, opts.alarmId ?? 1),
+    pbFieldVarint(2, 1), // DISP_ON
+    pbFieldVarint(3, 0), // GET_UP
+    pbFieldVarint(4, Math.max(0, Math.min(23, Math.round(opts.hour)))),
+    pbFieldVarint(5, Math.max(0, Math.min(59, Math.round(opts.minute)))),
+    pbFieldBool(6, opts.enabled),
+  ];
+  for (const d of days) parts.push(pbFieldBool(7, d));
+  parts.push(pbFieldBool(8, false), pbFieldVarint(9, 3), pbFieldVarint(10, 10), pbFieldBool(11, true));
+  if (opts.name) parts.push(pbFieldString(12, opts.name));
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldVarint(2, 1),
+    pbFieldBytes(3, concatBytes(parts)),
+  ]);
+}
+
+export function buildDisturbSetPayload(opts: {
+  enabled: boolean;
+  startHour?: number;
+  startMinute?: number;
+  endHour?: number;
+  endMinute?: number;
+  disturbId?: number;
+}): Uint8Array {
+  const itemParts: Uint8Array[] = [
+    pbFieldVarint(1, opts.disturbId ?? 1),
+    pbFieldVarint(2, opts.startHour ?? 23),
+    pbFieldVarint(3, opts.startMinute ?? 0),
+    pbFieldVarint(4, opts.endHour ?? 7),
+    pbFieldVarint(5, opts.endMinute ?? 0),
+  ];
+  for (let i = 0; i < 7; i++) itemParts.push(pbFieldBool(6, true));
+  itemParts.push(pbFieldBool(7, opts.enabled));
+
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldVarint(2, 1),
+    pbFieldBool(3, opts.enabled),
+    pbFieldBytes(4, concatBytes(itemParts)),
+    pbFieldVarint(5, opts.enabled ? 1 : 2), // switch_type: 1=ON, 2=OFF
+  ]);
+}
