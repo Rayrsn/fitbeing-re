@@ -10,19 +10,28 @@ export const CREEK_RX_CHAR_UUID = "00000002-0000-1000-8000-00805f9b34fb";
 export const CMD_DEVICE_INFO = 0x0001;
 export const CMD_TIME = 0x0002;
 export const CMD_USER_INFO = 0x0003;
+export const CMD_LANGUAGE = 0x0004;
 export const CMD_SYSTEM = 0x0006;
 export const CMD_ALARM = 0x0007;
 export const CMD_DISTURB = 0x0008;
 export const CMD_SCREEN = 0x0009;
+export const CMD_STANDING = 0x000d;
 export const CMD_HEALTH = 0x000e;
+export const CMD_MENSTRUAL = 0x000f;
 export const CMD_WEATHER = 0x0012;
 export const CMD_SPORT_TYPE = 0x0015;
 export const CMD_WATCH_DIAL = 0x0016;
 export const CMD_FIND_PHONE = 0x0018;
+export const CMD_QUICK_CARD = 0x001a;
+export const CMD_WORLD_TIME = 0x001b;
+export const CMD_CONTACTS = 0x001c;
 export const CMD_TABLE = 0x001e;
+export const CMD_CONTACTS_SOS = 0x001f;
 export const CMD_LOG = 0x0020;
 export const CMD_SENSOR = 0x0021;
 export const CMD_MTU = 0x0022;
+export const CMD_BUTTON_CROWN = 0x0023;
+export const CMD_FOCUS_MODE = 0x0025;
 export const CMD_APP_LIST = 0x0026;
 export const CMD_MESSAGE = 0x0113;
 
@@ -816,6 +825,349 @@ export function buildFileEndPacket(data: Uint8Array, status = 0, seq = 0): Uint8
   return concatBytes([
     new Uint8Array([FILE_OP_END, seq & 0xff, status & 0xff]),
     u32LeBytes(crc),
+  ]);
+}
+
+// ── v1.0.6 Compiled Protocol Modules ──────────────────────────────────────────
+
+function pbEncodeSignedInt32(value: number): Uint8Array {
+  const v = value | 0;
+  if (v >= 0) return pbEncodeVarint(v);
+  // Two's complement 64-bit varint for negative int32 (protobuf int32 spec)
+  let big = BigInt.asUintN(64, BigInt(v));
+  const out: number[] = [];
+  while (true) {
+    const b = Number(big & 0x7fn);
+    big >>= 7n;
+    if (big > 0n) out.push(b | 0x80);
+    else {
+      out.push(b);
+      break;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function pbFieldSignedInt32(fieldNum: number, value: number): Uint8Array {
+  return concatBytes([pbEncodeVarint((fieldNum << 3) | 0), pbEncodeSignedInt32(value)]);
+}
+
+function pbDecodeSignedInt32(v: unknown, fallback = 0): number {
+  if (typeof v !== "number") return fallback;
+  return v | 0;
+}
+
+// Quick Cards (0x001a) — card.pb.dart
+export const QUICK_CARD_NAMES: Record<number, string> = {
+  0: "Exercise",
+  1: "Weather",
+  2: "Suggest",
+  3: "Dial",
+  4: "Activity",
+  5: "Heart Rate",
+  6: "Sleep",
+  7: "Steps",
+  8: "SpO2",
+  9: "Menstruation",
+  10: "Measurement",
+  11: "Recent Workout",
+  12: "HRV",
+  13: "UV",
+  14: "Astronomy",
+  15: "World Clock",
+  16: "Alexa",
+  18: "Stress",
+  19: "Health Express",
+  20: "Temperature",
+  21: "Drink Assistant",
+  22: "Training Load",
+  23: "Health Snap",
+  24: "Intensity Minutes",
+  25: "Compass",
+};
+
+export interface QuickCardsState {
+  max: number;
+  min: number;
+  cards: number[];
+}
+
+export function decodeQuickCards(payload: Uint8Array): QuickCardsState {
+  const p = pbDecode(payload) ?? {};
+  const max = typeof p[2]?.[0] === "number" ? p[2][0] : 8;
+  const min = typeof p[3]?.[0] === "number" ? p[3][0] : 1;
+  const cards: number[] = [];
+  if (Array.isArray(p[5])) {
+    for (const v of p[5]) {
+      if (typeof v === "number") cards.push(v);
+    }
+  }
+  return { max, min, cards };
+}
+
+export function buildQuickCardsSetPayload(cards: number[]): Uint8Array {
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    ...cards.map((id) => pbFieldVarint(2, id)),
+  ]);
+}
+
+// Button / Crown Long Press (0x0023) — hotKey.pb.dart
+export const CROWN_LONG_PRESS_OPTIONS: { id: number; label: string }[] = [
+  { id: 0, label: "None" },
+  { id: 1, label: "SOS Emergency" },
+  { id: 2, label: "Workout" },
+  { id: 3, label: "Alexa / Voice" },
+  { id: 4, label: "Restart" },
+];
+
+export interface ButtonCrownState {
+  longType: number;
+  pauseWorkout: boolean;
+}
+
+export function decodeButtonCrown(payload: Uint8Array): ButtonCrownState {
+  const p = pbDecode(payload) ?? {};
+  return {
+    longType: typeof p[2]?.[0] === "number" ? p[2][0] : 0,
+    pauseWorkout: Boolean(p[3]?.[0]),
+  };
+}
+
+export function buildButtonCrownSetPayload(state: ButtonCrownState): Uint8Array {
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldVarint(2, state.longType),
+    pbFieldVarint(3, state.pauseWorkout ? 1 : 0),
+  ]);
+}
+
+// Focus / Sleep Mode (0x0025) — focus.pb.dart
+export interface FocusModeState {
+  sleepModeSwitch: boolean;
+  scheduleEnabled: boolean;
+  startHour: number;
+  startMinute: number;
+  endHour: number;
+  endMinute: number;
+}
+
+export function decodeFocusMode(payload: Uint8Array): FocusModeState {
+  const p = pbDecode(payload) ?? {};
+  const sub = p[3]?.[0] instanceof Uint8Array ? pbDecode(p[3][0]) ?? {} : {};
+  return {
+    sleepModeSwitch: Boolean(p[4]?.[0]),
+    scheduleEnabled: Boolean(sub[1]?.[0]),
+    startHour: typeof sub[2]?.[0] === "number" ? sub[2][0] : 22,
+    startMinute: typeof sub[3]?.[0] === "number" ? sub[3][0] : 0,
+    endHour: typeof sub[4]?.[0] === "number" ? sub[4][0] : 7,
+    endMinute: typeof sub[5]?.[0] === "number" ? sub[5][0] : 0,
+  };
+}
+
+export function buildFocusModeSetPayload(state: FocusModeState): Uint8Array {
+  const sub = concatBytes([
+    pbFieldVarint(1, state.scheduleEnabled ? 1 : 0),
+    pbFieldVarint(2, state.startHour),
+    pbFieldVarint(3, state.startMinute),
+    pbFieldVarint(4, state.endHour),
+    pbFieldVarint(5, state.endMinute),
+  ]);
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldBytes(2, sub),
+    pbFieldVarint(3, state.sleepModeSwitch ? 1 : 0),
+  ]);
+}
+
+// Stand-Up Reminder (0x000d) — standing.pb.dart
+export interface StandingRemindState {
+  enabled: boolean;
+  notifyFlag: boolean;
+  startHour: number;
+  startMinute: number;
+  endHour: number;
+  endMinute: number;
+}
+
+export function decodeStandingRemind(payload: Uint8Array): StandingRemindState {
+  const p = pbDecode(payload) ?? {};
+  const sub = p[3]?.[0] instanceof Uint8Array ? pbDecode(p[3][0]) ?? {} : {};
+  return {
+    enabled: Boolean(sub[1]?.[0]),
+    notifyFlag: sub[2]?.[0] !== undefined ? Boolean(sub[2][0]) : true,
+    startHour: typeof sub[3]?.[0] === "number" ? sub[3][0] : 9,
+    startMinute: typeof sub[4]?.[0] === "number" ? sub[4][0] : 0,
+    endHour: typeof sub[5]?.[0] === "number" ? sub[5][0] : 21,
+    endMinute: typeof sub[6]?.[0] === "number" ? sub[6][0] : 0,
+  };
+}
+
+export function buildStandingRemindSetPayload(state: StandingRemindState): Uint8Array {
+  const sub = concatBytes([
+    pbFieldVarint(1, state.enabled ? 1 : 0),
+    pbFieldVarint(2, state.notifyFlag ? 1 : 0),
+    pbFieldVarint(3, state.startHour),
+    pbFieldVarint(4, state.startMinute),
+    pbFieldVarint(5, state.endHour),
+    pbFieldVarint(6, state.endMinute),
+  ]);
+  return concatBytes([pbFieldVarint(1, OPERATE_SET), pbFieldBytes(2, sub)]);
+}
+
+// World Clock (0x001b) — wordtime.pb.dart
+export interface WorldTimeItem {
+  offsetMin: number;
+  cityName: string;
+}
+
+export interface WorldTimeState {
+  max: number;
+  items: WorldTimeItem[];
+}
+
+export function decodeWorldTime(payload: Uint8Array): WorldTimeState {
+  const p = pbDecode(payload) ?? {};
+  const max = typeof p[2]?.[0] === "number" ? p[2][0] : 5;
+  const items: WorldTimeItem[] = [];
+  if (Array.isArray(p[3])) {
+    for (const raw of p[3]) {
+      if (!(raw instanceof Uint8Array)) continue;
+      const sub = pbDecode(raw) ?? {};
+      items.push({
+        offsetMin: pbDecodeSignedInt32(sub[1]?.[0], 0),
+        cityName: sub[2]?.[0] instanceof Uint8Array ? decodeAscii(sub[2][0]) : "City",
+      });
+    }
+  }
+  return { max, items };
+}
+
+export function buildWorldTimeSetPayload(items: WorldTimeItem[]): Uint8Array {
+  const parts: Uint8Array[] = [pbFieldVarint(1, OPERATE_SET)];
+  for (const it of items) {
+    const sub = concatBytes([
+      pbFieldSignedInt32(1, it.offsetMin),
+      pbFieldString(2, it.cityName),
+    ]);
+    parts.push(pbFieldBytes(2, sub));
+  }
+  return concatBytes(parts);
+}
+
+// Watch Language (0x0004) — language.pb.dart
+export const WATCH_LANGUAGES: { id: number; label: string }[] = [
+  { id: 2, label: "English" },
+  { id: 3, label: "German" },
+  { id: 9, label: "French" },
+  { id: 4, label: "Spanish" },
+  { id: 5, label: "Italian" },
+  { id: 8, label: "Portuguese" },
+  { id: 26, label: "Turkish" },
+  { id: 31, label: "Farsi" },
+  { id: 30, label: "Arabic" },
+  { id: 7, label: "Russian" },
+  { id: 1, label: "Chinese" },
+  { id: 6, label: "Japanese" },
+  { id: 10, label: "Korean" },
+  { id: 11, label: "Polish" },
+  { id: 28, label: "Dutch" },
+];
+
+export interface WatchLanguageState {
+  curLanguage: number;
+}
+
+export function decodeWatchLanguage(payload: Uint8Array): WatchLanguageState {
+  const p = pbDecode(payload) ?? {};
+  return {
+    curLanguage: typeof p[2]?.[0] === "number" ? p[2][0] : 2,
+  };
+}
+
+export function buildWatchLanguageSetPayload(langId: number): Uint8Array {
+  return concatBytes([pbFieldVarint(1, OPERATE_SET), pbFieldVarint(2, langId)]);
+}
+
+// Frequent Contacts (0x001c) & Emergency SOS Contacts (0x001f)
+export interface ContactItem {
+  phone: string;
+  name: string;
+}
+
+export interface ContactsState {
+  max: number;
+  items: ContactItem[];
+}
+
+export function decodeContacts(payload: Uint8Array): ContactsState {
+  const p = pbDecode(payload) ?? {};
+  const max = typeof p[2]?.[0] === "number" ? p[2][0] : 10;
+  const items: ContactItem[] = [];
+  if (Array.isArray(p[3])) {
+    for (const raw of p[3]) {
+      if (!(raw instanceof Uint8Array)) continue;
+      const sub = pbDecode(raw) ?? {};
+      items.push({
+        phone: sub[1]?.[0] instanceof Uint8Array ? decodeAscii(sub[1][0]) : "",
+        name: sub[2]?.[0] instanceof Uint8Array ? decodeAscii(sub[2][0]) : "",
+      });
+    }
+  }
+  return { max, items };
+}
+
+export function buildContactsSetPayload(items: ContactItem[]): Uint8Array {
+  const parts: Uint8Array[] = [pbFieldVarint(1, OPERATE_SET)];
+  for (const it of items) {
+    const sub = concatBytes([
+      pbFieldString(1, it.phone),
+      pbFieldString(2, it.name),
+    ]);
+    parts.push(pbFieldBytes(2, sub));
+  }
+  return concatBytes(parts);
+}
+
+// Menstruation / Cycle Tracking (0x000f) — menstrual.pb.dart
+export interface MenstruationState {
+  enabled: boolean;
+  periodLength: number;
+  cycleLength: number;
+  lastYear: number;
+  lastMonth: number;
+  lastDay: number;
+  reminderSwitch: boolean;
+}
+
+export function decodeMenstruation(payload: Uint8Array): MenstruationState {
+  const p = pbDecode(payload) ?? {};
+  const sub = p[3]?.[0] instanceof Uint8Array ? pbDecode(p[3][0]) ?? {} : {};
+  const now = new Date();
+  return {
+    enabled: Boolean(sub[1]?.[0]),
+    periodLength: typeof sub[2]?.[0] === "number" ? sub[2][0] : 5,
+    cycleLength: typeof sub[3]?.[0] === "number" ? sub[3][0] : 28,
+    lastYear: typeof sub[4]?.[0] === "number" ? sub[4][0] : now.getFullYear(),
+    lastMonth: typeof sub[5]?.[0] === "number" ? sub[5][0] : now.getMonth() + 1,
+    lastDay: typeof sub[6]?.[0] === "number" ? sub[6][0] : now.getDate(),
+    reminderSwitch: Boolean(p[6]?.[0]),
+  };
+}
+
+export function buildMenstruationSetPayload(state: MenstruationState): Uint8Array {
+  const sub = concatBytes([
+    pbFieldVarint(1, state.enabled ? 1 : 0),
+    pbFieldVarint(2, state.periodLength),
+    pbFieldVarint(3, state.cycleLength),
+    pbFieldVarint(4, state.lastYear),
+    pbFieldVarint(5, state.lastMonth),
+    pbFieldVarint(6, state.lastDay),
+  ]);
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldBytes(2, sub),
+    pbFieldVarint(5, state.reminderSwitch ? 1 : 0),
   ]);
 }
 

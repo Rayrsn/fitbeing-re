@@ -24,25 +24,49 @@ import { compileDialZipToBin } from "./src/protocol/dialCompiler";
 import {
   BleLogEntry,
   SIM_APP_LIST,
+  SIM_BUTTON_CROWN,
+  SIM_CONTACTS,
   SIM_DEVICE_INFO,
   SIM_DIALS,
+  SIM_FOCUS_MODE,
   SIM_GOALS,
+  SIM_MENSTRUATION,
+  SIM_QUICK_CARDS,
   SIM_SCREEN,
   SIM_SENSOR_VERSIONS,
+  SIM_SOS_CONTACTS,
+  SIM_STANDING_REMIND,
+  SIM_WATCH_LANGUAGE,
+  SIM_WORLD_TIME,
   ScannedDevice,
   creekBle,
 } from "./src/ble/creekBle";
 import { ConnectModal } from "./src/components/ConnectModal";
 import {
+  ButtonCrownState,
+  ContactsState,
   DeviceInfo,
+  FocusModeState,
   LogTranType,
+  MenstruationState,
+  QuickCardsState,
   ScreenSettings,
   SensorAlgoVersions,
+  StandingRemindState,
   SystemAction,
   UserGoals,
   WatchAppListReply,
+  WorldTimeState,
   hexToBytes,
 } from "./src/protocol/creekProto";
+import {
+  ButtonCrownScreen,
+  ContactsScreen,
+  LanguageScreen,
+  QuickCardsScreen,
+  RemindersScreen,
+  WorldClockScreen,
+} from "./src/screens/WatchFeaturesScreens";
 import { DeviceHubScreen, RouteKey } from "./src/screens/DeviceHubScreen";
 import { LabScreen } from "./src/screens/LabScreen";
 import {
@@ -74,6 +98,15 @@ function MainApp() {
   const [goals, setGoals] = useState<UserGoals>(SIM_GOALS);
   const [appList, setAppList] = useState<WatchAppListReply>(SIM_APP_LIST);
   const [sensorVersions, setSensorVersions] = useState<SensorAlgoVersions>(SIM_SENSOR_VERSIONS);
+  const [quickCards, setQuickCards] = useState<QuickCardsState>(SIM_QUICK_CARDS);
+  const [buttonCrown, setButtonCrown] = useState<ButtonCrownState>(SIM_BUTTON_CROWN);
+  const [focusMode, setFocusMode] = useState<FocusModeState>(SIM_FOCUS_MODE);
+  const [standingRemind, setStandingRemind] = useState<StandingRemindState>(SIM_STANDING_REMIND);
+  const [worldTime, setWorldTime] = useState<WorldTimeState>(SIM_WORLD_TIME);
+  const [watchLangId, setWatchLangId] = useState<number>(SIM_WATCH_LANGUAGE.curLanguage);
+  const [contacts, setContacts] = useState<ContactsState>(SIM_CONTACTS);
+  const [sosContacts, setSosContacts] = useState<ContactsState>(SIM_SOS_CONTACTS);
+  const [menstruation, setMenstruation] = useState<MenstruationState>(SIM_MENSTRUATION);
   const [exploded, setExploded] = useState(false);
   const [pulseTrigger, setPulseTrigger] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
@@ -519,7 +552,31 @@ function MainApp() {
           onNavigate={(next) => {
             setRoute(next);
             if (next === "appmenu") {
-              creekBle.getAppList().then((al) => setAppList(al)).catch(() => {});
+              creekBle.getAppList().then(setAppList).catch(() => {});
+            } else if (next === "quickcards") {
+              creekBle.getQuickCards().then(setQuickCards).catch(() => {});
+            } else if (next === "crown") {
+              creekBle.getButtonCrown().then(setButtonCrown).catch(() => {});
+            } else if (next === "focus") {
+              creekBle.getFocusMode().then(setFocusMode).catch(() => {});
+            } else if (next === "reminders") {
+              Promise.all([creekBle.getStandingRemind(), creekBle.getMenstruation()])
+                .then(([s, m]) => {
+                  setStandingRemind(s);
+                  setMenstruation(m);
+                })
+                .catch(() => {});
+            } else if (next === "worldclock") {
+              creekBle.getWorldTime().then(setWorldTime).catch(() => {});
+            } else if (next === "language") {
+              creekBle.getWatchLanguage().then((l) => setWatchLangId(l.curLanguage)).catch(() => {});
+            } else if (next === "contacts") {
+              Promise.all([creekBle.getContacts(), creekBle.getSosContacts()])
+                .then(([c, s]) => {
+                  setContacts(c);
+                  setSosContacts(s);
+                })
+                .catch(() => {});
             }
           }}
           onOpenConnect={handleOpenConnect}
@@ -605,7 +662,71 @@ function MainApp() {
       )}
 
       {route === "focus" && (
-        <FocusScreen onApplyDnd={handleApplyDnd} onBack={() => setRoute("hub")} />
+        <FocusScreen
+          focusMode={focusMode}
+          onApplyDnd={handleApplyDnd}
+          onApplyFocus={(next) => {
+            setFocusMode(next);
+            void creekBle.setFocusMode(next);
+          }}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "quickcards" && (
+        <QuickCardsScreen
+          state={quickCards}
+          onRefresh={async () => setQuickCards(await creekBle.getQuickCards())}
+          onSave={async (cards) => {
+            await creekBle.setQuickCards(cards);
+            setQuickCards((prev) => ({ ...prev, cards }));
+          }}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "crown" && (
+        <ButtonCrownScreen
+          state={buttonCrown}
+          onRefresh={async () => setButtonCrown(await creekBle.getButtonCrown())}
+          onSave={async (next) => {
+            await creekBle.setButtonCrown(next);
+            setButtonCrown(next);
+          }}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "contacts" && (
+        <ContactsScreen
+          contacts={contacts}
+          sosContacts={sosContacts}
+          onRefresh={async () => {
+            const [c, s] = await Promise.all([creekBle.getContacts(), creekBle.getSosContacts()]);
+            setContacts(c);
+            setSosContacts(s);
+          }}
+          onSaveContacts={async (items) => {
+            await creekBle.setContacts(items);
+            setContacts((prev) => ({ ...prev, items }));
+          }}
+          onSaveSos={async (items) => {
+            await creekBle.setSosContacts(items);
+            setSosContacts((prev) => ({ ...prev, items }));
+          }}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "language" && (
+        <LanguageScreen
+          currentLangId={watchLangId}
+          onSave={async (langId) => {
+            await creekBle.setWatchLanguage(langId);
+            setWatchLangId(langId);
+          }}
+          onBack={() => setRoute("hub")}
+        />
       )}
 
       {route === "alarms" && (
@@ -676,14 +797,26 @@ function MainApp() {
       )}
 
       {route === "reminders" && (
-        <SimpleInfoScreen
-          title="Reminders"
+        <RemindersScreen
+          standing={standingRemind}
+          menstruation={menstruation}
+          onRefresh={async () => {
+            const [s, m] = await Promise.all([
+              creekBle.getStandingRemind(),
+              creekBle.getMenstruation(),
+            ]);
+            setStandingRemind(s);
+            setMenstruation(m);
+          }}
+          onSaveStanding={async (s) => {
+            await creekBle.setStandingRemind(s);
+            setStandingRemind(s);
+          }}
+          onSaveMenstruation={async (m) => {
+            await creekBle.setMenstruation(m);
+            setMenstruation(m);
+          }}
           onBack={() => setRoute("hub")}
-          items={[
-            { label: "Stand Up Reminder", value: "0x000d", icon: "walk-outline", bg: COLORS.blue },
-            { label: "Drink Water", value: "0x000c", icon: "water-outline", bg: COLORS.cyan },
-            { label: "Medicine Reminder", value: "0x003e", icon: "medkit-outline", bg: COLORS.green },
-          ]}
         />
       )}
 
@@ -712,13 +845,14 @@ function MainApp() {
       )}
 
       {route === "worldclock" && (
-        <SimpleInfoScreen
-          title="World Clock"
+        <WorldClockScreen
+          state={worldTime}
+          onRefresh={async () => setWorldTime(await creekBle.getWorldTime())}
+          onSave={async (items) => {
+            await creekBle.setWorldTime(items);
+            setWorldTime((prev) => ({ ...prev, items }));
+          }}
           onBack={() => setRoute("hub")}
-          items={[
-            { label: "Local Time", value: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), icon: "time-outline", bg: COLORS.amber },
-            { label: "World Clock Sync", value: "0x001b", icon: "globe-outline", bg: COLORS.blue },
-          ]}
         />
       )}
 

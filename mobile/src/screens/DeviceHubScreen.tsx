@@ -25,6 +25,10 @@ export type RouteKey =
   | "reminders"
   | "display"
   | "appmenu"
+  | "quickcards"
+  | "crown"
+  | "contacts"
+  | "language"
   | "weather"
   | "health"
   | "workouts"
@@ -317,6 +321,30 @@ export function DeviceHubScreen({
             onPress={() => onNavigate("display")}
           />
           <SettingsRow
+            icon="layers-outline"
+            iconBg="#6366F1"
+            title="Quick Cards"
+            subtitle="Swipe widgets (0x001a)"
+            showChevron
+            onPress={() => onNavigate("quickcards")}
+          />
+          <SettingsRow
+            icon="radio-button-on-outline"
+            iconBg={COLORS.orange}
+            title="Crown & Side Button"
+            subtitle="2s long press (0x0023)"
+            showChevron
+            onPress={() => onNavigate("crown")}
+          />
+          <SettingsRow
+            icon="language-outline"
+            iconBg={COLORS.cyan}
+            title="Watch Language"
+            subtitle="System language (0x0004)"
+            showChevron
+            onPress={() => onNavigate("language")}
+          />
+          <SettingsRow
             icon="search-outline"
             iconBg="#2563EB"
             title="Find My Watch"
@@ -334,6 +362,14 @@ export function DeviceHubScreen({
             title="Bluetooth Calling"
             showChevron
             onPress={() => onNavigate("calling")}
+          />
+          <SettingsRow
+            icon="people-outline"
+            iconBg={COLORS.red}
+            title="Contacts & SOS"
+            subtitle="0x001c · 0x001f"
+            showChevron
+            onPress={() => onNavigate("contacts")}
           />
           <SettingsRow
             icon="partly-sunny-outline"

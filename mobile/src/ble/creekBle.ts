@@ -15,34 +15,55 @@ import {
   CREEK_TX_CHAR_UUID,
   CMD_ALARM,
   CMD_APP_LIST,
+  CMD_BUTTON_CROWN,
+  CMD_CONTACTS,
+  CMD_CONTACTS_SOS,
   CMD_DEVICE_INFO,
   CMD_DISTURB,
   CMD_FIND_PHONE,
+  CMD_FOCUS_MODE,
+  CMD_LANGUAGE,
   CMD_LOG,
+  CMD_MENSTRUAL,
   CMD_MESSAGE,
   CMD_MTU,
+  CMD_QUICK_CARD,
   CMD_SCREEN,
   CMD_SENSOR,
+  CMD_STANDING,
   CMD_SYSTEM,
   CMD_TIME,
   CMD_USER_INFO,
   CMD_WATCH_DIAL,
   CMD_WEATHER,
+  CMD_WORLD_TIME,
   FILE_OP_END,
   FILE_OP_MIDDLE,
   FILE_OP_START,
+  ButtonCrownState,
+  ContactItem,
+  ContactsState,
   CreekFrame,
   DeviceInfo,
+  FocusModeState,
   FrameReassembler,
   LogTranType,
+  MenstruationState,
+  QuickCardsState,
   ScreenSettings,
   SensorAlgoVersions,
+  StandingRemindState,
   SystemAction,
   UserGoals,
   WatchAppListReply,
   WatchDialsReply,
+  WatchLanguageState,
+  WorldTimeItem,
+  WorldTimeState,
   buildAlarmSetPayload,
   buildAppListSetPayload,
+  buildButtonCrownSetPayload,
+  buildContactsSetPayload,
   buildDialDeletePayload,
   buildDialSetPayload,
   buildDisturbSetPayload,
@@ -50,21 +71,35 @@ import {
   buildFileMiddlePackets,
   buildFileStartPacket,
   buildFindWatchPayload,
+  buildFocusModeSetPayload,
   buildFrame,
   buildInquirePayload,
   buildLogOperatePayload,
+  buildMenstruationSetPayload,
   buildNotifyPushPayload,
+  buildQuickCardsSetPayload,
   buildScreenSetPayload,
+  buildStandingRemindSetPayload,
   buildSystemOperatePayload,
   buildTimeSyncPayload,
+  buildWatchLanguageSetPayload,
   buildWeatherPushPayload,
+  buildWorldTimeSetPayload,
   bytesToHex,
   decodeAppList,
+  decodeButtonCrown,
+  decodeContacts,
   decodeDeviceInfo,
+  decodeFocusMode,
+  decodeMenstruation,
+  decodeQuickCards,
   decodeScreenSettings,
   decodeSensorVersions,
+  decodeStandingRemind,
   decodeUserGoals,
   decodeWatchDials,
+  decodeWatchLanguage,
+  decodeWorldTime,
   pbPretty,
 } from "../protocol/creekProto";
 import { WATCH_DEFAULTS } from "../theme";
@@ -163,6 +198,68 @@ export const SIM_GOALS: UserGoals = {
   calories: 350,
   steps: 8000,
   distanceM: 5000,
+};
+
+export const SIM_QUICK_CARDS: QuickCardsState = {
+  max: 8,
+  min: 1,
+  cards: [4, 5, 6, 1, 15, 25],
+};
+
+export const SIM_BUTTON_CROWN: ButtonCrownState = {
+  longType: 3,
+  pauseWorkout: true,
+};
+
+export const SIM_FOCUS_MODE: FocusModeState = {
+  sleepModeSwitch: false,
+  scheduleEnabled: true,
+  startHour: 23,
+  startMinute: 0,
+  endHour: 7,
+  endMinute: 0,
+};
+
+export const SIM_STANDING_REMIND: StandingRemindState = {
+  enabled: true,
+  notifyFlag: true,
+  startHour: 9,
+  startMinute: 0,
+  endHour: 21,
+  endMinute: 0,
+};
+
+export const SIM_WORLD_TIME: WorldTimeState = {
+  max: 5,
+  items: [
+    { cityName: "London", offsetMin: 0 },
+    { cityName: "New York", offsetMin: -300 },
+    { cityName: "Tokyo", offsetMin: 540 },
+  ],
+};
+
+export const SIM_WATCH_LANGUAGE: WatchLanguageState = {
+  curLanguage: 2,
+};
+
+export const SIM_CONTACTS: ContactsState = {
+  max: 10,
+  items: [],
+};
+
+export const SIM_SOS_CONTACTS: ContactsState = {
+  max: 5,
+  items: [],
+};
+
+export const SIM_MENSTRUATION: MenstruationState = {
+  enabled: false,
+  periodLength: 5,
+  cycleLength: 28,
+  lastYear: 2026,
+  lastMonth: 12,
+  lastDay: 1,
+  reminderSwitch: false,
 };
 
 function isBtalkMatch(dev: Device, targetMac = WATCH_DEFAULTS.mac): boolean {
@@ -707,6 +804,89 @@ export class CreekBleService {
   async getSensorVersions(): Promise<SensorAlgoVersions> {
     const frame = await this.sendRaw(CMD_SENSOR, buildInquirePayload());
     return frame ? decodeSensorVersions(frame.payload) : SIM_SENSOR_VERSIONS;
+  }
+
+  // ── v1.0.6 Compiled Protocol Modules ────────────────────────────────────────
+
+  async getQuickCards(): Promise<QuickCardsState> {
+    const frame = await this.sendRaw(CMD_QUICK_CARD, buildInquirePayload());
+    return frame ? decodeQuickCards(frame.payload) : SIM_QUICK_CARDS;
+  }
+
+  async setQuickCards(cards: number[]): Promise<void> {
+    await this.sendRaw(CMD_QUICK_CARD, buildQuickCardsSetPayload(cards));
+  }
+
+  async getButtonCrown(): Promise<ButtonCrownState> {
+    const frame = await this.sendRaw(CMD_BUTTON_CROWN, buildInquirePayload());
+    return frame ? decodeButtonCrown(frame.payload) : SIM_BUTTON_CROWN;
+  }
+
+  async setButtonCrown(state: ButtonCrownState): Promise<void> {
+    await this.sendRaw(CMD_BUTTON_CROWN, buildButtonCrownSetPayload(state));
+  }
+
+  async getFocusMode(): Promise<FocusModeState> {
+    const frame = await this.sendRaw(CMD_FOCUS_MODE, buildInquirePayload());
+    return frame ? decodeFocusMode(frame.payload) : SIM_FOCUS_MODE;
+  }
+
+  async setFocusMode(state: FocusModeState): Promise<void> {
+    await this.sendRaw(CMD_FOCUS_MODE, buildFocusModeSetPayload(state));
+  }
+
+  async getStandingRemind(): Promise<StandingRemindState> {
+    const frame = await this.sendRaw(CMD_STANDING, buildInquirePayload());
+    return frame ? decodeStandingRemind(frame.payload) : SIM_STANDING_REMIND;
+  }
+
+  async setStandingRemind(state: StandingRemindState): Promise<void> {
+    await this.sendRaw(CMD_STANDING, buildStandingRemindSetPayload(state));
+  }
+
+  async getWorldTime(): Promise<WorldTimeState> {
+    const frame = await this.sendRaw(CMD_WORLD_TIME, buildInquirePayload());
+    return frame ? decodeWorldTime(frame.payload) : SIM_WORLD_TIME;
+  }
+
+  async setWorldTime(items: WorldTimeItem[]): Promise<void> {
+    await this.sendRaw(CMD_WORLD_TIME, buildWorldTimeSetPayload(items));
+  }
+
+  async getWatchLanguage(): Promise<WatchLanguageState> {
+    const frame = await this.sendRaw(CMD_LANGUAGE, buildInquirePayload());
+    return frame ? decodeWatchLanguage(frame.payload) : SIM_WATCH_LANGUAGE;
+  }
+
+  async setWatchLanguage(langId: number): Promise<void> {
+    await this.sendRaw(CMD_LANGUAGE, buildWatchLanguageSetPayload(langId));
+  }
+
+  async getContacts(): Promise<ContactsState> {
+    const frame = await this.sendRaw(CMD_CONTACTS, buildInquirePayload());
+    return frame ? decodeContacts(frame.payload) : SIM_CONTACTS;
+  }
+
+  async setContacts(items: ContactItem[]): Promise<void> {
+    await this.sendRaw(CMD_CONTACTS, buildContactsSetPayload(items));
+  }
+
+  async getSosContacts(): Promise<ContactsState> {
+    const frame = await this.sendRaw(CMD_CONTACTS_SOS, buildInquirePayload());
+    return frame ? decodeContacts(frame.payload) : SIM_SOS_CONTACTS;
+  }
+
+  async setSosContacts(items: ContactItem[]): Promise<void> {
+    await this.sendRaw(CMD_CONTACTS_SOS, buildContactsSetPayload(items));
+  }
+
+  async getMenstruation(): Promise<MenstruationState> {
+    const frame = await this.sendRaw(CMD_MENSTRUAL, buildInquirePayload());
+    return frame ? decodeMenstruation(frame.payload) : SIM_MENSTRUATION;
+  }
+
+  async setMenstruation(state: MenstruationState): Promise<void> {
+    await this.sendRaw(CMD_MENSTRUAL, buildMenstruationSetPayload(state));
   }
 
   private waitForUploadAck(op: number, timeoutMs: number): Promise<Uint8Array | null> {

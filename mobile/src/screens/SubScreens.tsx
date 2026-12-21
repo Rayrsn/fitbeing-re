@@ -28,6 +28,7 @@ import {
 import {
   APP_LIST_NAMES,
   DeviceInfo,
+  FocusModeState,
   LogTranType,
   ScreenSettings,
   SensorAlgoVersions,
@@ -221,18 +222,32 @@ export function NotificationsScreen({
 // ── Focus (Scheduled DND + Sleep) ─────────────────────────────────────────────
 
 export function FocusScreen({
+  focusMode,
   onApplyDnd,
+  onApplyFocus,
   onBack,
 }: {
+  focusMode: FocusModeState;
   onApplyDnd: (enabled: boolean) => void;
+  onApplyFocus: (next: FocusModeState) => void;
   onBack: () => void;
 }) {
   const [dnd, setDnd] = useState(true);
-  const [sleep, setSleep] = useState(false);
+  const [fm, setFm] = useState<FocusModeState>(focusMode);
+
+  useEffect(() => {
+    setFm(focusMode);
+  }, [focusMode]);
+
+  const updateFocus = (patch: Partial<FocusModeState>) => {
+    const next = { ...fm, ...patch };
+    setFm(next);
+    onApplyFocus(next);
+  };
 
   return (
     <SubScreenShell title="Focus" onBack={onBack}>
-      <SettingsGroup>
+      <SettingsGroup title="Do Not Disturb (0x0008)">
         <SettingsRow
           icon="notifications-off"
           iconBg="#A78BFA"
@@ -243,14 +258,29 @@ export function FocusScreen({
             setDnd(v);
             onApplyDnd(v);
           }}
+          isLast
         />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="Sleep Focus Mode (0x0025)"
+        footer="Compiled into v1.0.6 (protocol_focus_mode.c)."
+      >
         <SettingsRow
           icon="bed"
           iconBg="#8B5CF6"
-          title="Sleep"
+          title="Sleep Focus"
           subtitle="Dim screen & silence alerts"
-          switchValue={sleep}
-          onSwitchChange={setSleep}
+          switchValue={fm.sleepModeSwitch}
+          onSwitchChange={(v) => updateFocus({ sleepModeSwitch: v })}
+        />
+        <SettingsRow
+          icon="time-outline"
+          iconBg="#6366F1"
+          title="Scheduled Sleep Window"
+          subtitle={`${String(fm.startHour).padStart(2, "0")}:${String(fm.startMinute).padStart(2, "0")} – ${String(fm.endHour).padStart(2, "0")}:${String(fm.endMinute).padStart(2, "0")}`}
+          switchValue={fm.scheduleEnabled}
+          onSwitchChange={(v) => updateFocus({ scheduleEnabled: v })}
           isLast
         />
       </SettingsGroup>
