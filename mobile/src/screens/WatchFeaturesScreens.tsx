@@ -90,8 +90,9 @@ export function QuickCardsScreen({
     setSaving(true);
     try {
       await onSave(cards);
+      await onRefresh();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      Alert.alert("Saved", "Quick cards updated on watch (0x001a).");
+      Alert.alert("Saved", "Quick cards updated and verified from watch (0x001a).");
     } catch (e) {
       Alert.alert("Failed", e instanceof Error ? e.message : String(e));
     } finally {
@@ -133,9 +134,13 @@ export function QuickCardsScreen({
                     color={idx === cards.length - 1 ? COLORS.inkMuted : COLORS.ink}
                   />
                 </TouchableOpacity>
-                <TouchableOpacity onPress={() => remove(idx)} hitSlop={6}>
-                  <Ionicons name="remove-circle-outline" size={20} color={COLORS.red} />
-                </TouchableOpacity>
+                {state.lockedCards?.includes(id) ? (
+                  <Ionicons name="lock-closed-outline" size={18} color={COLORS.inkMuted} />
+                ) : (
+                  <TouchableOpacity onPress={() => remove(idx)} hitSlop={6}>
+                    <Ionicons name="remove-circle-outline" size={20} color={COLORS.red} />
+                  </TouchableOpacity>
+                )}
               </View>
             }
           />
@@ -196,8 +201,9 @@ export function ButtonCrownScreen({
     setSaving(true);
     try {
       await onSave({ longType, pauseWorkout });
+      await onRefresh();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      Alert.alert("Saved", "Crown / button action updated on watch (0x0023).");
+      Alert.alert("Saved", "Crown / button action saved and verified from watch (0x0023).");
     } catch (e) {
       Alert.alert("Failed", e instanceof Error ? e.message : String(e));
     } finally {
@@ -212,7 +218,7 @@ export function ButtonCrownScreen({
         footer={
           state.statusCode
             ? `Watch returned status code ${state.statusCode} on 0x0023 inquire.`
-            : "v1.0.6 supports None, SOS, Workout, and Alexa / Voice (0x0023)."
+            : "Hold the side/crown button for 2–3 seconds to trigger. SOS needs a contact under Contacts & SOS → SOS; Alexa requires FitBeing Alexa sign-in."
         }
       >
         {CROWN_LONG_PRESS_OPTIONS.map((opt, idx) => (

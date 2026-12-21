@@ -891,6 +891,7 @@ export interface QuickCardsState {
   min: number;
   cards: number[];
   supportedCards?: number[];
+  lockedCards?: number[];
   statusCode?: number;
 }
 
@@ -910,6 +911,16 @@ const CARD_SUPPORT_FIELD_MAP: [number, number][] = [
   [18, 12], // HRV
   [19, 13], // UV
   [20, 14], // Astronomy
+  [21, 15], // World Clock
+  [22, 16], // Alexa
+  [23, 18], // Stress
+  [25, 19], // Health Express
+  [26, 20], // Temperature
+  [27, 21], // Drink Assistant
+  [28, 22], // Training Load
+  [29, 23], // Health Snap
+  [30, 24], // Intensity Minutes
+  [31, 25], // Compass
 ];
 
 export function decodeQuickCards(payload: Uint8Array, statusCode = 0): QuickCardsState {
@@ -927,11 +938,17 @@ export function decodeQuickCards(payload: Uint8Array, statusCode = 0): QuickCard
     }
   }
   const supportedCards: number[] = [];
+  const lockedCards: number[] = [];
   for (const [fieldNum, cardId] of CARD_SUPPORT_FIELD_MAP) {
     const raw = p[fieldNum]?.[0];
     if (raw instanceof Uint8Array) {
       const sub = pbDecode(raw) ?? {};
-      if (Boolean(sub[1]?.[0])) supportedCards.push(cardId);
+      if (Boolean(sub[1]?.[0])) {
+        supportedCards.push(cardId);
+        if (sub[2]?.[0] !== undefined && !Boolean(sub[2][0])) {
+          lockedCards.push(cardId);
+        }
+      }
     }
   }
   return {
@@ -939,6 +956,7 @@ export function decodeQuickCards(payload: Uint8Array, statusCode = 0): QuickCard
     min,
     cards,
     supportedCards: supportedCards.length > 0 ? supportedCards : undefined,
+    lockedCards: lockedCards.length > 0 ? lockedCards : undefined,
     statusCode,
   };
 }
