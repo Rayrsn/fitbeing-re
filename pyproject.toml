@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fitbeing-re"
+version = "0.2.0"
+description = "Cross-platform protocol explorer, BLE client, and TUI for FitBeing / Zeblaze Btalk 3 GPS (Creek Wearable)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+ble = [
+    "bleak>=0.22",
+]
+auth = [
+    "bcrypt>=4.0",
+    "cryptography>=42.0",
+]
+all = [
+    "bleak>=0.22",
+    "bcrypt>=4.0",
+    "cryptography>=42.0",
+]
+
+[project.scripts]
+fitbeing-tui = "tui.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["tui*"]

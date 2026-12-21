@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -176,6 +177,8 @@ def load_btsnoop_frames(path: Path | None = None, tx_h: str = "0x0026", rx_h: st
         path = caps[0]
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
+    if not shutil.which("tshark"):
+        return []
     try:
         from creek_proto import FrameReassembler, pb_pretty
 

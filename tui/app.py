@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import getpass
 import os
-import select
 import sys
-import termios
-import tty
+import time
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import select
+    import termios
+    import tty
 
 from rich.console import Console
 from rich.layout import Layout
@@ -41,7 +46,37 @@ from tui.views import (
 )
 
 
-def _read_key(fd: int, timeout: float = 0.25) -> str | None:
+def _read_key(fd: int | None, timeout: float = 0.25) -> str | None:
+    if os.name == "nt":
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):
+                    ext = msvcrt.getwch()
+                    return {
+                        "H": "UP",
+                        "P": "DOWN",
+                        "M": "RIGHT",
+                        "K": "LEFT",
+                        "I": "PGUP",
+                        "Q": "PGDN",
+                    }.get(ext)
+                if ch in ("\r", "\n"):
+                    return "ENTER"
+                if ch == "\t":
+                    return "TAB"
+                if ch in ("\x08", "\x7f"):
+                    return "BACKSPACE"
+                if ch == "\x03":
+                    return "CTRL_C"
+                if ch == "\x1b":
+                    return "ESC"
+                return ch
+            time.sleep(0.02)
+        return None
+
+    assert fd is not None
     r, _, _ = select.select([fd], [], [], timeout)
     if not r:
         return None
@@ -75,6 +110,16 @@ def _read_key(fd: int, timeout: float = 0.25) -> str | None:
         return ch.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _restore_term(fd: int | None, old_attrs: list | None) -> None:
+    if os.name != "nt" and fd is not None and old_attrs is not None:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+
+def _cbreak_term(fd: int | None) -> None:
+    if os.name != "nt" and fd is not None:
+        tty.setcbreak(fd)
 
 
 def _cycle(options: list[str], current: str, delta: int) -> str:
@@ -334,8 +379,8 @@ class FitBeingTUI:
         elif self.active_tab == 7:
             self.pending_prompt = "setting"
 
-    def _run_login_prompt(self, fd: int, old_attrs: list) -> None:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    def _run_login_prompt(self, fd: int | None, old_attrs: list | None) -> None:
+        _restore_term(fd, old_attrs)
         try:
             email = input("FitBeing Email (empty to sign out): ").strip()
             if not email:
@@ -370,10 +415,10 @@ class FitBeingTUI:
             self.status = "Login cancelled"
             self.status_ok = False
         finally:
-            tty.setcbreak(fd)
+            _cbreak_term(fd)
 
-    def _run_setting_prompt(self, fd: int, old_attrs: list) -> None:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    def _run_setting_prompt(self, fd: int | None, old_attrs: list | None) -> None:
+        _restore_term(fd, old_attrs)
         field_name, label, _ = SETTINGS_ITEMS[self.settings_sel]
         cur = str(getattr(self.config, field_name))
         try:
@@ -391,17 +436,17 @@ class FitBeingTUI:
             self.status = "Cancelled"
             self.status_ok = False
         finally:
-            tty.setcbreak(fd)
+            _cbreak_term(fd)
 
     def run(self) -> None:
         if not sys.stdin.isatty():
             self.console.print(self.build_layout())
             return
 
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
+        fd: int | None = None if os.name == "nt" else sys.stdin.fileno()
+        old_attrs: list | None = None if os.name == "nt" else termios.tcgetattr(fd)
         try:
-            tty.setcbreak(fd)
+            _cbreak_term(fd)
             while True:
                 if self.pending_prompt == "login":
                     self.pending_prompt = None
@@ -424,4 +469,4 @@ class FitBeingTUI:
                                 break
                             live.update(self.build_layout(), refresh=True)
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            _restore_term(fd, old_attrs)

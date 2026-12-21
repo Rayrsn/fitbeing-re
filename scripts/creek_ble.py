@@ -1,16 +1,130 @@
 #!/usr/bin/env python3
-"""Direct BlueZ D-Bus BLE client for Zeblaze Btalk 3 GPS (Creek Wearable protocol).
+"""Cross-platform BLE client for Zeblaze Btalk 3 GPS (Creek Wearable protocol).
 
-Uses system `dbus` + `gi.repository.GLib` (no extra pip packages required).
+Backends:
+- `bleak` (cross-platform: Windows, macOS, Linux — preferred when installed)
+- `bluez` (Linux system `dbus` + `gi.repository.GLib` + `bluetoothctl` fallback)
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 import time
 from pathlib import Path
+
+
+def _has_bleak() -> bool:
+    try:
+        import bleak  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _choose_backend(requested: str = "auto") -> str:
+    if requested != "auto":
+        return requested
+    if _has_bleak():
+        return "bleak"
+    if sys.platform.startswith("linux"):
+        return "bluez"
+    raise RuntimeError(
+        "No BLE backend available on this platform. Install bleak: pip install bleak"
+    )
+
+
+async def _bleak_send_command(
+    mac: str,
+    cmd_id: int,
+    payload: bytes = b"",
+    *,
+    timeout: float = 8.0,
+    seq: int = 1,
+) -> CreekFrame:
+    from bleak import BleakClient
+
+    reassembler = FrameReassembler()
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[CreekFrame] = loop.create_future()
+
+    def on_notify(_sender: int, data: bytearray) -> None:
+        if fut.done():
+            return
+        frame = reassembler.feed(bytes(data))
+        if frame and (frame.cmd_id == cmd_id or frame.cmd_id == (cmd_id & 0xFF)):
+            fut.set_result(frame)
+
+    async with BleakClient(mac, timeout=timeout + 8.0) as client:
+        await client.start_notify(CREEK_RX_CHAR_UUID, on_notify)
+        try:
+            for pkt in build_frame(cmd_id, payload, seq=seq):
+                await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
+                await asyncio.sleep(0.05)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            try:
+                await client.stop_notify(CREEK_RX_CHAR_UUID)
+            except Exception:
+                pass
+
+
+async def _bleak_stream_frames(
+    mac: str,
+    *,
+    timeout: float = 30.0,
+    send_cmd: tuple[int, bytes] | None = None,
+    out_path: str | None = None,
+) -> list[dict]:
+    from bleak import BleakClient
+
+    reassembler = FrameReassembler()
+    collected: list[dict] = []
+    fh = open(out_path, "a", encoding="utf-8") if out_path else None
+
+    def on_notify(_sender: int, data: bytearray) -> None:
+        frame = reassembler.feed(bytes(data))
+        if not frame:
+            return
+        rec = format_frame(frame)
+        rec["ts"] = time.time()
+        collected.append(rec)
+        line = json.dumps(rec, ensure_ascii=False)
+        print(line, flush=True)
+        if fh:
+            fh.write(line + "\n")
+            fh.flush()
+
+    try:
+        async with BleakClient(mac, timeout=15.0) as client:
+            await client.start_notify(CREEK_RX_CHAR_UUID, on_notify)
+            if send_cmd is not None:
+                cmd_id, payload = send_cmd
+                for pkt in build_frame(cmd_id, payload, seq=1):
+                    await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
+                    await asyncio.sleep(0.05)
+            await asyncio.sleep(timeout)
+            try:
+                await client.stop_notify(CREEK_RX_CHAR_UUID)
+            except Exception:
+                pass
+    finally:
+        if fh:
+            fh.close()
+    return collected
+
+
+async def _bleak_upload_packets(mac: str, packets: list[bytes]) -> None:
+    from bleak import BleakClient
+
+    async with BleakClient(mac, timeout=15.0) as client:
+        for i, pkt in enumerate(packets, 1):
+            await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
+            await asyncio.sleep(0.015)
+            if i % 50 == 0 or i == len(packets):
+                print(f"Sent {i}/{len(packets)} packets", flush=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from creek_proto import (  # noqa: E402
@@ -366,6 +480,7 @@ def main() -> None:
     parser.add_argument("command", choices=(*COMMANDS.keys(), "raw"), help="Command to send")
     parser.add_argument("args", nargs="*", help="For 'raw': <hex_cmd_id> [hex_payload]; for dials: <name>")
     parser.add_argument("--mac", default="F4:4E:FD:A2:F2:6F", help="Watch BLE MAC address")
+    parser.add_argument("--backend", choices=("auto", "bleak", "bluez"), default="auto", help="BLE transport backend")
     parser.add_argument("--timeout", type=float, default=8.0, help="Response timeout (seconds)")
     parser.add_argument("--dry-run", action="store_true", help="Print encoded frame(s) without connecting")
     # set-screen options
@@ -502,26 +617,30 @@ def main() -> None:
             print(json.dumps(plan, indent=2))
             return
         try:
-            import dbus
-
-            bus = dbus.SystemBus()
-            tx_path = find_char_path(bus, cli.mac, CREEK_TX_CHAR_UUID)
-            if not tx_path:
-                raise RuntimeError(f"Creek TX characteristic not found on {cli.mac}. Connect LE first.")
-            tx_char = dbus.Interface(bus.get_object("org.bluez", tx_path), "org.bluez.GattCharacteristic1")
+            backend = _choose_backend(cli.backend)
             all_pkts = [
                 build_file_start_packet(remote, len(data), offset=cli.offset, no_crc=cli.no_crc),
                 *build_file_middle_packets(data, offset=cli.offset, mtu=cli.mtu, no_crc=cli.no_crc),
                 build_file_end_packet(data, no_crc=cli.no_crc),
             ]
-            for i, pkt in enumerate(all_pkts, 1):
-                tx_char.WriteValue(
-                    dbus.Array([dbus.Byte(b) for b in pkt], signature="y"),
-                    {"type": dbus.String("command")},
-                )
-                time.sleep(0.015)
-                if i % 50 == 0 or i == len(all_pkts):
-                    print(f"Sent {i}/{len(all_pkts)} packets", flush=True)
+            if backend == "bleak":
+                asyncio.run(_bleak_upload_packets(cli.mac, all_pkts))
+            else:
+                import dbus
+
+                bus = dbus.SystemBus()
+                tx_path = find_char_path(bus, cli.mac, CREEK_TX_CHAR_UUID)
+                if not tx_path:
+                    raise RuntimeError(f"Creek TX characteristic not found on {cli.mac}. Connect LE first.")
+                tx_char = dbus.Interface(bus.get_object("org.bluez", tx_path), "org.bluez.GattCharacteristic1")
+                for i, pkt in enumerate(all_pkts, 1):
+                    tx_char.WriteValue(
+                        dbus.Array([dbus.Byte(b) for b in pkt], signature="y"),
+                        {"type": dbus.String("command")},
+                    )
+                    time.sleep(0.015)
+                    if i % 50 == 0 or i == len(all_pkts):
+                        print(f"Sent {i}/{len(all_pkts)} packets", flush=True)
             print(json.dumps({"uploaded": True, **plan}, indent=2))
         except Exception as exc:
             print(f"BLE upload error: {exc}", file=sys.stderr)
@@ -530,7 +649,10 @@ def main() -> None:
 
     if cli.command == "listen" and not cli.dry_run:
         try:
-            stream_frames(cli.mac, timeout=cli.timeout, out_path=cli.out)
+            if _choose_backend(cli.backend) == "bleak":
+                asyncio.run(_bleak_stream_frames(cli.mac, timeout=cli.timeout, out_path=cli.out))
+            else:
+                stream_frames(cli.mac, timeout=cli.timeout, out_path=cli.out)
         except Exception as exc:
             print(f"BLE error: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -538,7 +660,12 @@ def main() -> None:
 
     if cli.command == "health-sync" and not cli.dry_run:
         try:
-            stream_frames(cli.mac, timeout=cli.timeout, send_cmd=(cmd_id, payload), out_path=cli.out)
+            if _choose_backend(cli.backend) == "bleak":
+                asyncio.run(
+                    _bleak_stream_frames(cli.mac, timeout=cli.timeout, send_cmd=(cmd_id, payload), out_path=cli.out)
+                )
+            else:
+                stream_frames(cli.mac, timeout=cli.timeout, send_cmd=(cmd_id, payload), out_path=cli.out)
         except Exception as exc:
             print(f"BLE error: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -563,7 +690,10 @@ def main() -> None:
         return
 
     try:
-        frame = send_command(cli.mac, cmd_id, payload, timeout=cli.timeout)
+        if _choose_backend(cli.backend) == "bleak":
+            frame = asyncio.run(_bleak_send_command(cli.mac, cmd_id, payload, timeout=cli.timeout))
+        else:
+            frame = send_command(cli.mac, cmd_id, payload, timeout=cli.timeout)
         print(json.dumps(format_frame(frame), indent=2, ensure_ascii=False))
     except Exception as exc:
         print(f"BLE error: {exc}", file=sys.stderr)

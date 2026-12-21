@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +25,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
     captures = [p for p in load_captures() if p.suffix in (".cfa", ".pcap", ".pcapng")]
     latest_cap = str(captures[0]) if captures else "<no_capture_found>"
     fw_base = [
-        "python3",
+        sys.executable,
         str(SCRIPTS_DIR / "check_firmware_update.py"),
         "--base-url",
         cfg.base_url,
@@ -44,7 +45,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
     fw_live_cmd = [*fw_base, *(["--token", token] if token else [])]
     def _cq(action: str, extra: list[str] | None = None) -> list[str]:
         cmd = [
-            "python3",
+            sys.executable,
             str(SCRIPTS_DIR / "cloud_query.py"),
             action,
             "--base-url",
@@ -146,7 +147,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="Parse Latest BTSnoop Capture",
             description=f"Reassemble Creek frames & verify CRC-16 on {Path(latest_cap).name}.",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "parse_creek_btsnoop.py"),
                 latest_cap,
             ]
@@ -157,35 +158,35 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             key="ble_device_info",
             title="BLE: Read Device Info (0x0001)",
             description=f"Direct BLE query on {cfg.watch_mac}: ID, MAC, GNSS, screen size.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "device-info", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "device-info", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
             key="ble_dials",
             title="BLE: List Watch Faces (0x0016)",
             description=f"Direct BLE query on {cfg.watch_mac}: installed dials & free storage.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "dials", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "dials", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
             key="ble_screen",
             title="BLE: Read Screen Settings (0x0009)",
             description="Inquire brightness, duration, night adjust, raise-to-wake, AOD.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "screen", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "screen", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
             key="ble_health_sizes",
             title="BLE: Pending Health Sync Counts (0x000e)",
             description="Query stored health record counts waiting on the watch.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "health-sizes", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "health-sizes", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
             key="ble_health_realtime",
             title="BLE: Live Health Snapshot (0x0044)",
             description="Read live steps, calories, distance, SpO2, HRV, stress.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "health-realtime", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "health-realtime", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
@@ -193,7 +194,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="BLE Dry-Run: Health Sync Head (0x010e)",
             description="Preview START_SYNC request frame for activity records.",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "creek_ble.py"),
                 "health-sync",
                 "--sync-type",
@@ -205,21 +206,21 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             key="ble_table",
             title="BLE: Read Function Table (0x001e)",
             description="Read supported capability entries reported by the watch.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "table", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "table", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
             key="ble_sync_time",
             title="BLE: Sync Watch Time (0x0002)",
             description="Send current local date, time, and timezone offset to the watch.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "sync-time", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "sync-time", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
             key="ble_find_watch",
             title="BLE: Find My Watch (0x0018)",
             description="Send a find/vibrate request to the watch.",
-            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "find-watch", "--mac", cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "creek_ble.py"), "find-watch", "--mac", cfg.watch_mac],
             requires_confirm=True,
         ),
         ToolAction(
@@ -227,7 +228,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="BLE Dry-Run: Set Screen (0x0009)",
             description="Preview encoded screen setter frame (brightness=60, interval=10s, raise-wrist=on).",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "creek_ble.py"),
                 "set-screen",
                 "--level",
@@ -244,7 +245,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="BLE Dry-Run: Set Alarm (0x0007)",
             description="Preview encoded alarm setter frame (07:30 Mon-Fri).",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "creek_ble.py"),
                 "set-alarm",
                 "--id",
@@ -263,7 +264,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="BLE Dry-Run: Set DND (0x0008)",
             description="Preview encoded Do Not Disturb frame (23:00-07:00).",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "creek_ble.py"),
                 "set-disturb",
                 "--start",
@@ -278,7 +279,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="BLE Dry-Run: Push Weather (0x0012)",
             description="Preview encoded weather push frame (22C sunny).",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "creek_ble.py"),
                 "push-weather",
                 "--temp",
@@ -297,7 +298,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             title="BLE Dry-Run: Push Notification (0x0113)",
             description="Preview encoded test notification push frame.",
             command=[
-                "python3",
+                sys.executable,
                 str(SCRIPTS_DIR / "creek_ble.py"),
                 "push-notify",
                 "--title",
@@ -311,7 +312,7 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             key="gatt_info",
             title="Read Live Watch GATT Info (BlueZ)",
             description=f"Connects LE read-only to {cfg.watch_mac}, dumps GATT table, then disconnects.",
-            command=["python3", str(SCRIPTS_DIR / "btalk_gatt_info.py"), cfg.watch_mac],
+            command=[sys.executable, str(SCRIPTS_DIR / "btalk_gatt_info.py"), cfg.watch_mac],
             requires_confirm=True,
         ),
     ]

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reassemble and summarize Creek Wearable BLE frames from a btsnoop capture."""
 
+import shutil
 import struct
 import sys
 import subprocess
@@ -24,6 +25,10 @@ def main() -> None:
     path = sys.argv[1]
     tx_h = sys.argv[2] if len(sys.argv) > 2 else "0x0026"
     rx_h = sys.argv[3] if len(sys.argv) > 3 else "0x0028"
+
+    if not shutil.which("tshark"):
+        print("Error: tshark not found in PATH. Install Wireshark CLI (tshark) to parse btsnoop captures.", file=sys.stderr)
+        sys.exit(1)
 
     r = subprocess.run(
         [

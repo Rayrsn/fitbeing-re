@@ -15,6 +15,25 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
 | [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
 
+## Cross-Platform Setup (Linux, macOS, Windows)
+
+Requires Python **3.10+**.
+
+```bash
+# Minimal TUI + read-only cloud/protocol tools
+pip install -e .
+
+# Recommended: cross-platform BLE (bleak) + cloud login (bcrypt, cryptography)
+pip install -e ".[all]"
+
+# Launch the TUI
+python -m tui
+```
+
+- **BLE transport (`scripts/creek_ble.py`):** Automatically uses **`bleak`** (Windows WinRT, macOS CoreBluetooth, Linux BlueZ) when installed. On **Linux** without `bleak`, it falls back directly to system `dbus` + `gi.repository.GLib` + `bluetoothctl le.connect` with zero extra pip installs. Use `--backend auto|bleak|bluez` to override.
+- **Capture parsing (`scripts/parse_creek_btsnoop.py` & `[9] Frames` tab):** Optional; requires `tshark` (Wireshark CLI) in `PATH`.
+- **Linux-only helper:** `scripts/btalk_gatt_info.py` uses BlueZ D-Bus directly.
+
 ## Interactive TUI
 
 Launch the keyboard-driven **FitBeing / Btalk 3 GPS Explorer** (built with `rich`, reads dynamically from `notes/`):
