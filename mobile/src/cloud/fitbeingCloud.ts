@@ -8,7 +8,10 @@
  */
 
 import bcrypt from "bcryptjs";
+import * as SecureStore from "expo-secure-store";
 import forge from "node-forge";
+
+const CLOUD_AUTH_KEY = "krono_fitbeing_cloud_auth_v1";
 
 export const DEFAULT_BASE_URL = "https://cloud-frankfurt.creekcould.com";
 const AUTH_LOGIN_PATH = "/service-user/v2/authManager/login";
@@ -83,6 +86,50 @@ export interface CloudSession {
   token: string;
   domain: string;
   countryCode?: string;
+}
+
+export interface StoredCloudAuth {
+  email: string;
+  password?: string;
+  token: string;
+  domain: string;
+  countryCode?: string;
+}
+
+export async function saveCloudAuth(auth: StoredCloudAuth): Promise<void> {
+  try {
+    await SecureStore.setItemAsync(CLOUD_AUTH_KEY, JSON.stringify(auth));
+  } catch {
+    // ignore storage errors on unsupported environments
+  }
+}
+
+export async function loadCloudAuth(): Promise<StoredCloudAuth | null> {
+  try {
+    const raw = await SecureStore.getItemAsync(CLOUD_AUTH_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredCloudAuth>;
+    if (!parsed || typeof parsed.email !== "string" || typeof parsed.token !== "string") {
+      return null;
+    }
+    return {
+      email: parsed.email,
+      password: typeof parsed.password === "string" ? parsed.password : undefined,
+      token: parsed.token,
+      domain: typeof parsed.domain === "string" && parsed.domain ? parsed.domain : DEFAULT_BASE_URL,
+      countryCode: typeof parsed.countryCode === "string" ? parsed.countryCode : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearCloudAuth(): Promise<void> {
+  try {
+    await SecureStore.deleteItemAsync(CLOUD_AUTH_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export interface OnlineDial {

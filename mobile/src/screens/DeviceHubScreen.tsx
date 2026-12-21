@@ -45,6 +45,8 @@ interface DeviceHubScreenProps {
   pulseTrigger: number;
   agpsUpdatedText: string;
   statusMsg: string;
+  cloudEmail: string | null;
+  onOpenAuth: () => void;
   onNavigate: (route: RouteKey) => void;
   onOpenConnect: () => void;
   onSyncAll: () => void;
@@ -66,6 +68,8 @@ export function DeviceHubScreen({
   pulseTrigger,
   agpsUpdatedText,
   statusMsg,
+  cloudEmail,
+  onOpenAuth,
   onNavigate,
   onOpenConnect,
   onSyncAll,
@@ -83,7 +87,20 @@ export function DeviceHubScreen({
     <View style={styles.root}>
       {/* Top minimal chrome */}
       <View style={styles.topBar}>
-        <View style={styles.topLeft} />
+        <TouchableOpacity
+          activeOpacity={0.75}
+          onPress={() => tap(onOpenAuth)}
+          style={styles.authPill}
+        >
+          <Ionicons
+            name={cloudEmail ? "checkmark-circle" : "person-circle-outline"}
+            size={cloudEmail ? 16 : 18}
+            color={cloudEmail ? COLORS.green : COLORS.ink}
+          />
+          <Text style={styles.authPillText} numberOfLines={1}>
+            {cloudEmail ? cloudEmail.split("@")[0] : "Sign In"}
+          </Text>
+        </TouchableOpacity>
         <View style={styles.topRight}>
           <TouchableOpacity
             activeOpacity={0.7}
@@ -346,6 +363,21 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   topLeft: { width: 40 },
+  authPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 36,
+    maxWidth: 160,
+    paddingHorizontal: 12,
+    borderRadius: 18,
+    backgroundColor: "rgba(255,255,255,0.08)",
+  },
+  authPillText: {
+    color: COLORS.ink,
+    fontSize: 13,
+    fontWeight: "600",
+  },
   topRight: { flexDirection: "row", gap: 10 },
   circleBtn: {
     width: 38,

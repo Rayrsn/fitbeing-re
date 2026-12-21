@@ -390,11 +390,15 @@ export function WeatherScreen({
 
 // ── Face Gallery (Installed + Online Store) ───────────────────────────────────
 
-const STORE_FILTERS: Array<{ key: "all" | 1 | 2 | 6; label: string }> = [
-  { key: "all", label: "All" },
-  { key: 1, label: "Classic" },
-  { key: 6, label: "Dynamic" },
-  { key: 2, label: "Analog" },
+const STORE_FILTERS: Array<{
+  key: "all" | 1 | 2 | 6;
+  label: string;
+  icon: keyof typeof Ionicons.glyphMap;
+}> = [
+  { key: "all", label: "All", icon: "apps-outline" },
+  { key: 1, label: "Classic", icon: "watch-outline" },
+  { key: 6, label: "Dynamic", icon: "sparkles-outline" },
+  { key: 2, label: "Analog", icon: "time-outline" },
 ];
 
 export function FacesGalleryScreen({
@@ -420,7 +424,11 @@ export function FacesGalleryScreen({
   cloudSession: CloudSession | null;
   onlineDials: OnlineDial[];
   installProgress: { dialName: string; stage: string; pct: number } | null;
-  onCloudLogin: (email: string, password: string) => Promise<{ ok: boolean; message: string }>;
+  onCloudLogin: (
+    email: string,
+    password: string,
+    remember?: boolean
+  ) => Promise<{ ok: boolean; message: string }>;
   onCloudLogout: () => void;
   onRefreshOnlineDials: () => Promise<void>;
   onInstallOnlineDial: (dial: OnlineDial) => Promise<void>;
@@ -432,6 +440,7 @@ export function FacesGalleryScreen({
   const [editing, setEditing] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(true);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState("");
   const [refreshingStore, setRefreshingStore] = useState(false);
@@ -483,7 +492,7 @@ export function FacesGalleryScreen({
   const handleLogin = async () => {
     setAuthBusy(true);
     setAuthError("");
-    const res = await onCloudLogin(email, password);
+    const res = await onCloudLogin(email, password, remember);
     setAuthBusy(false);
     if (!res.ok) {
       setAuthError(res.message);
@@ -528,6 +537,11 @@ export function FacesGalleryScreen({
           onPress={() => setTab("installed")}
           style={[styles.segmentBtn, tab === "installed" && styles.segmentBtnActive]}
         >
+          <Ionicons
+            name="watch-outline"
+            size={15}
+            color={tab === "installed" ? COLORS.ink : COLORS.inkSecondary}
+          />
           <Text style={[styles.segmentText, tab === "installed" && styles.segmentTextActive]}>
             Installed ({dials.length})
           </Text>
@@ -537,6 +551,11 @@ export function FacesGalleryScreen({
           onPress={() => setTab("store")}
           style={[styles.segmentBtn, tab === "store" && styles.segmentBtnActive]}
         >
+          <Ionicons
+            name="cloud-outline"
+            size={15}
+            color={tab === "store" ? COLORS.ink : COLORS.inkSecondary}
+          />
           <Text style={[styles.segmentText, tab === "store" && styles.segmentTextActive]}>
             Online Store
           </Text>
@@ -631,26 +650,45 @@ export function FacesGalleryScreen({
           </View>
           <Text style={styles.authTitle}>Sign in to FitBeing Cloud</Text>
           <Text style={styles.authSubtitle}>
-            Browse official watch faces for Btalk 3 GPS. Credentials stay in memory only and are never saved.
+            Browse official watch faces for Btalk 3 GPS. Credentials can be stored encrypted in Android Keystore.
           </Text>
 
-          <TextInput
-            value={email}
-            onChangeText={setEmail}
-            placeholder="Email address"
-            placeholderTextColor={COLORS.inkMuted}
-            autoCapitalize="none"
-            keyboardType="email-address"
-            style={styles.authInput}
-          />
-          <TextInput
-            value={password}
-            onChangeText={setPassword}
-            placeholder="Password"
-            placeholderTextColor={COLORS.inkMuted}
-            secureTextEntry
-            style={styles.authInput}
-          />
+          <View style={styles.iconInputRow}>
+            <Ionicons name="mail-outline" size={17} color={COLORS.inkMuted} />
+            <TextInput
+              value={email}
+              onChangeText={setEmail}
+              placeholder="Email address"
+              placeholderTextColor={COLORS.inkMuted}
+              autoCapitalize="none"
+              keyboardType="email-address"
+              style={styles.iconTextInput}
+            />
+          </View>
+          <View style={styles.iconInputRow}>
+            <Ionicons name="lock-closed-outline" size={17} color={COLORS.inkMuted} />
+            <TextInput
+              value={password}
+              onChangeText={setPassword}
+              placeholder="Password"
+              placeholderTextColor={COLORS.inkMuted}
+              secureTextEntry
+              style={styles.iconTextInput}
+            />
+          </View>
+
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => setRemember((v) => !v)}
+            style={styles.rememberToggleRow}
+          >
+            <Ionicons
+              name={remember ? "checkbox" : "square-outline"}
+              size={18}
+              color={remember ? COLORS.green : COLORS.inkMuted}
+            />
+            <Text style={styles.rememberToggleText}>Remember credentials</Text>
+          </TouchableOpacity>
 
           {authError ? <Text style={styles.authError}>{authError}</Text> : null}
 
@@ -658,12 +696,15 @@ export function FacesGalleryScreen({
             activeOpacity={0.85}
             disabled={authBusy}
             onPress={handleLogin}
-            style={[styles.whitePillBtn, authBusy && { opacity: 0.6 }]}
+            style={[styles.whitePillBtnRow, authBusy && { opacity: 0.6 }]}
           >
             {authBusy ? (
               <ActivityIndicator color="#090A0C" />
             ) : (
-              <Text style={styles.whitePillText}>Sign In & Load Catalog</Text>
+              <>
+                <Ionicons name="log-in-outline" size={18} color="#090A0C" />
+                <Text style={styles.whitePillText}>Sign In &amp; Load Catalog</Text>
+              </>
             )}
           </TouchableOpacity>
         </View>
@@ -691,13 +732,21 @@ export function FacesGalleryScreen({
             </TouchableOpacity>
           </View>
 
-          <TextInput
-            value={search}
-            onChangeText={setSearch}
-            placeholder="Search watch faces…"
-            placeholderTextColor={COLORS.inkMuted}
-            style={styles.searchInput}
-          />
+          <View style={styles.searchWrap}>
+            <Ionicons name="search-outline" size={16} color={COLORS.inkMuted} />
+            <TextInput
+              value={search}
+              onChangeText={setSearch}
+              placeholder="Search watch faces…"
+              placeholderTextColor={COLORS.inkMuted}
+              style={styles.searchFlexInput}
+            />
+            {search.length > 0 ? (
+              <TouchableOpacity onPress={() => setSearch("")} hitSlop={8}>
+                <Ionicons name="close-circle" size={17} color={COLORS.inkMuted} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
 
           <View style={styles.filterRow}>
             {STORE_FILTERS.map((f) => {
@@ -709,6 +758,11 @@ export function FacesGalleryScreen({
                   onPress={() => setStoreFilter(f.key)}
                   style={[styles.filterPill, active && styles.filterPillActive]}
                 >
+                  <Ionicons
+                    name={f.icon}
+                    size={13}
+                    color={active ? "#090A0C" : COLORS.inkSecondary}
+                  />
                   <Text style={[styles.filterText, active && styles.filterTextActive]}>
                     {f.label}
                   </Text>
@@ -1324,9 +1378,12 @@ const styles = StyleSheet.create({
   },
   segmentBtn: {
     flex: 1,
+    flexDirection: "row",
+    gap: 6,
     paddingVertical: 9,
     borderRadius: 10,
     alignItems: "center",
+    justifyContent: "center",
   },
   segmentBtnActive: {
     backgroundColor: "rgba(255,255,255,0.12)",
@@ -1417,10 +1474,66 @@ const styles = StyleSheet.create({
     marginBottom: 18,
   },
   filterPill: {
-    paddingHorizontal: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 999,
     backgroundColor: COLORS.card,
+  },
+  iconInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: "rgba(255,255,255,0.06)",
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    marginBottom: 10,
+  },
+  iconTextInput: {
+    flex: 1,
+    color: COLORS.ink,
+    fontSize: 14,
+    paddingVertical: 13,
+  },
+  rememberToggleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 2,
+    marginBottom: 8,
+  },
+  rememberToggleText: {
+    color: COLORS.inkSecondary,
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  whitePillBtnRow: {
+    backgroundColor: "#F5F7FA",
+    borderRadius: 999,
+    paddingVertical: 15,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 10,
+  },
+  searchWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    marginBottom: 12,
+  },
+  searchFlexInput: {
+    flex: 1,
+    color: COLORS.ink,
+    fontSize: 14,
+    paddingVertical: 11,
   },
   filterPillActive: {
     backgroundColor: "#F5F7FA",

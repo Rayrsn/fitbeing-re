@@ -1,14 +1,20 @@
 import React, { useEffect, useState } from "react";
 import { BackHandler, StyleSheet } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { useFonts } from "expo-font";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import {
   CloudSession,
   OnlineDial,
+  clearCloudAuth,
   downloadDialZip,
   fetchOnlineDials,
+  loadCloudAuth,
   loginFitBeing,
+  saveCloudAuth,
 } from "./src/cloud/fitbeingCloud";
+import { CloudAuthModal } from "./src/components/CloudAuthModal";
 import { compileDialZipToBin } from "./src/protocol/dialCompiler";
 import {
   BleLogEntry,
@@ -73,6 +79,7 @@ function MainApp() {
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectStatus, setConnectStatus] = useState("");
   const [scanned, setScanned] = useState<ScannedDevice[]>([]);
+  const [authOpen, setAuthOpen] = useState(false);
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(null);
   const [onlineDials, setOnlineDials] = useState<OnlineDial[]>([]);
   const [installProgress, setInstallProgress] = useState<{
@@ -80,6 +87,9 @@ function MainApp() {
     stage: string;
     pct: number;
   } | null>(null);
+
+  // Explicitly ensure Ionicons font is loaded in release builds
+  useFonts(Ionicons.font);
 
   const accentColor = DIAL_PALETTES[activeDial]?.accent ?? COLORS.lime;
 
@@ -89,8 +99,63 @@ function MainApp() {
     });
   }, []);
 
+  // Auto-restore encrypted FitBeing Cloud session & preload watch face catalog
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const saved = await loadCloudAuth();
+      if (!saved || cancelled) return;
+      setCloudSession({
+        email: saved.email,
+        token: saved.token,
+        domain: saved.domain,
+        countryCode: saved.countryCode,
+      });
+      try {
+        const list = await fetchOnlineDials(
+          saved.token,
+          saved.domain,
+          WATCH_DEFAULTS.deviceId
+        );
+        if (!cancelled) setOnlineDials(list);
+      } catch {
+        // Token may be expired — silently refresh if password was saved
+        if (saved.password && !cancelled) {
+          const refreshed = await loginFitBeing(saved.email, saved.password);
+          if (refreshed.ok && refreshed.session && !cancelled) {
+            setCloudSession(refreshed.session);
+            await saveCloudAuth({
+              email: refreshed.session.email,
+              password: saved.password,
+              token: refreshed.session.token,
+              domain: refreshed.session.domain,
+              countryCode: refreshed.session.countryCode,
+            });
+            try {
+              const list = await fetchOnlineDials(
+                refreshed.session.token,
+                refreshed.session.domain,
+                WATCH_DEFAULTS.deviceId
+              );
+              if (!cancelled) setOnlineDials(list);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (authOpen) {
+        setAuthOpen(false);
+        return true;
+      }
       if (connectOpen) {
         creekBle.stopScan();
         setConnectOpen(false);
@@ -107,7 +172,7 @@ function MainApp() {
       return false;
     });
     return () => sub.remove();
-  }, [route, connectOpen]);
+  }, [route, connectOpen, authOpen]);
 
   const flash = (msg: string) => {
     setStatusMsg(msg);
@@ -271,13 +336,25 @@ function MainApp() {
 
   const handleCloudLogin = async (
     email: string,
-    password: string
+    password: string,
+    remember = true
   ): Promise<{ ok: boolean; message: string }> => {
     const res = await loginFitBeing(email, password);
     if (!res.ok || !res.session) {
       return { ok: false, message: res.message };
     }
     setCloudSession(res.session);
+    if (remember) {
+      await saveCloudAuth({
+        email: res.session.email,
+        password,
+        token: res.session.token,
+        domain: res.session.domain,
+        countryCode: res.session.countryCode,
+      });
+    } else {
+      await clearCloudAuth();
+    }
     try {
       const list = await fetchOnlineDials(
         res.session.token,
@@ -295,6 +372,7 @@ function MainApp() {
   const handleCloudLogout = () => {
     setCloudSession(null);
     setOnlineDials([]);
+    clearCloudAuth().catch(() => {});
     flash("Signed out of FitBeing Cloud");
   };
 
@@ -384,6 +462,8 @@ function MainApp() {
           pulseTrigger={pulseTrigger}
           agpsUpdatedText={agpsUpdatedText}
           statusMsg={statusMsg}
+          cloudEmail={cloudSession?.email ?? null}
+          onOpenAuth={() => setAuthOpen(true)}
           onNavigate={(next) => {
             setRoute(next);
             if (next === "appmenu") {
@@ -608,6 +688,16 @@ function MainApp() {
           setConnectOpen(false);
           creekBle.stopScan();
         }}
+      />
+
+      <CloudAuthModal
+        visible={authOpen}
+        session={cloudSession}
+        dialCount={onlineDials.length}
+        onClose={() => setAuthOpen(false)}
+        onLogin={handleCloudLogin}
+        onLogout={handleCloudLogout}
+        onRefreshCatalog={handleRefreshOnlineDials}
       />
     </SafeAreaView>
   );
