@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  Alert,
   StyleSheet,
   Text,
   TextInput,
@@ -16,8 +17,14 @@ import {
   WatchFaceThumb,
 } from "../components/UiKit";
 import {
+  APP_LIST_NAMES,
+  DeviceInfo,
+  LogTranType,
   ScreenSettings,
+  SensorAlgoVersions,
+  SystemAction,
   UserGoals,
+  WatchAppListReply,
   WatchDialInfo,
 } from "../protocol/creekProto";
 import { COLORS, DIAL_PALETTES, WATCH_DEFAULTS } from "../theme";
@@ -383,16 +390,59 @@ export function WeatherScreen({
 export function FacesGalleryScreen({
   dials,
   activeDial,
+  totalBytes,
+  freeBytes,
   onSelectDial,
+  onDeleteDial,
   onBack,
 }: {
   dials: WatchDialInfo[];
   activeDial: string;
+  totalBytes: number;
+  freeBytes: number;
   onSelectDial: (name: string) => void;
+  onDeleteDial: (name: string) => void;
   onBack: () => void;
 }) {
+  const [editing, setEditing] = useState(false);
+  const usedPct = Math.max(
+    4,
+    Math.min(100, Math.round(((totalBytes - freeBytes) / Math.max(1, totalBytes)) * 100))
+  );
+
+  const confirmDelete = (name: string) => {
+    Alert.alert("Delete Watch Face", `Remove ${name} from watch storage?`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => onDeleteDial(name) },
+    ]);
+  };
+
   return (
-    <SubScreenShell title="Face Gallery" onBack={onBack}>
+    <SubScreenShell
+      title="Face Gallery"
+      onBack={onBack}
+      right={
+        <TouchableOpacity onPress={() => setEditing((v) => !v)}>
+          <Text style={{ color: COLORS.blue, fontSize: 14, fontWeight: "600" }}>
+            {editing ? "Done" : "Edit"}
+          </Text>
+        </TouchableOpacity>
+      }
+    >
+      <View style={styles.storageCard}>
+        <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
+          <Text style={{ color: COLORS.ink, fontSize: 13, fontWeight: "600" }}>
+            NOR Flash Storage
+          </Text>
+          <Text style={{ color: COLORS.inkSecondary, fontSize: 12 }}>
+            {(freeBytes / 1048576).toFixed(2)} MB free / {(totalBytes / 1048576).toFixed(2)} MB
+          </Text>
+        </View>
+        <View style={styles.storageTrack}>
+          <View style={[styles.storageFill, { width: `${usedPct}%` }]} />
+        </View>
+      </View>
+
       <Text style={styles.sectionHeading}>Photo Watch Face</Text>
       <View style={styles.photoRow}>
         <View style={styles.addPhotoCircle}>
@@ -400,7 +450,7 @@ export function FacesGalleryScreen({
           <Text style={styles.addPhotoText}>Add Photos</Text>
         </View>
         <Text style={styles.photoDesc}>
-          Select 3 photos as your watch face, and they will automatically rotate for you.
+          Your watch supports {WATCH_DEFAULTS.name === "Btalk 3 GPS" ? 2 : 3} custom photo slots directly in hardware (`platePhotoPicSupportNum = 2`).
         </Text>
       </View>
 
@@ -408,14 +458,23 @@ export function FacesGalleryScreen({
       <View style={styles.faceGrid}>
         {dials.map((d) => {
           const meta = DIAL_PALETTES[d.name];
+          const isActive = d.name === activeDial;
           return (
             <View key={d.name} style={styles.faceGridItem}>
               <WatchFaceThumb
                 name={d.name}
                 size={98}
-                active={d.name === activeDial}
-                onPress={() => onSelectDial(d.name)}
+                active={isActive}
+                onPress={() => (editing && !isActive ? confirmDelete(d.name) : onSelectDial(d.name))}
               />
+              {editing && !isActive ? (
+                <TouchableOpacity
+                  onPress={() => confirmDelete(d.name)}
+                  style={styles.deleteBadge}
+                >
+                  <Ionicons name="close" size={13} color="#FFFFFF" />
+                </TouchableOpacity>
+              ) : null}
               <Text style={styles.faceGridLabel} numberOfLines={1}>
                 {meta?.label ?? d.name.replace(".bin", "")}
               </Text>
@@ -433,19 +492,34 @@ export function GeneralScreen({
   watchName,
   onRenameWatch,
   onSyncTime,
+  onOpenDiagnostics,
   onOpenLab,
+  onSystemAction,
   onBack,
 }: {
   watchName: string;
   onRenameWatch: (name: string) => void;
   onSyncTime: () => void;
+  onOpenDiagnostics: () => void;
   onOpenLab: () => void;
+  onSystemAction: (action: SystemAction) => void;
   onBack: () => void;
 }) {
   const [name, setName] = useState(watchName);
 
+  const confirmSys = (action: SystemAction, label: string, destructive = false) => {
+    Alert.alert(label, `Send remote command '${action}' (0x0006) to your watch?`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Proceed",
+        style: destructive ? "destructive" : "default",
+        onPress: () => onSystemAction(action),
+      },
+    ]);
+  };
+
   return (
-    <SubScreenShell title="About" onBack={onBack}>
+    <SubScreenShell title="General" onBack={onBack}>
       <View style={styles.nameCard}>
         <TextInput
           value={name}
@@ -465,7 +539,7 @@ export function GeneralScreen({
         <SettingsRow title="Version" rightText={WATCH_DEFAULTS.osVersion} isLast />
       </SettingsGroup>
 
-      <SettingsGroup title="System & Tools">
+      <SettingsGroup title="System & Engineering">
         <SettingsRow
           icon="time-outline"
           iconBg={COLORS.blue}
@@ -475,6 +549,14 @@ export function GeneralScreen({
           onPress={onSyncTime}
         />
         <SettingsRow
+          icon="hardware-chip-outline"
+          iconBg={COLORS.cyan}
+          title="Hardware & Diagnostics"
+          subtitle="Sensors, voltage, logs (0x0001 / 0x0020 / 0x0021)"
+          showChevron
+          onPress={onOpenDiagnostics}
+        />
+        <SettingsRow
           icon="terminal-outline"
           iconBg={COLORS.grayIcon}
           title="Developer BLE Lab"
@@ -482,6 +564,230 @@ export function GeneralScreen({
           showChevron
           isLast
           onPress={onOpenLab}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="Remote System Control (0x0006)">
+        <SettingsRow
+          icon="refresh-outline"
+          iconBg={COLORS.amber}
+          title="Restart Watch"
+          showChevron
+          onPress={() => confirmSys("restart", "Restart Watch")}
+        />
+        <SettingsRow
+          icon="airplane-outline"
+          iconBg={COLORS.blue}
+          title="Airplane Mode"
+          showChevron
+          onPress={() => confirmSys("airplaneMode", "Airplane Mode")}
+        />
+        <SettingsRow
+          icon="bluetooth-outline"
+          iconBg={COLORS.grayIcon}
+          title="Clear Bluetooth Bond Info"
+          showChevron
+          onPress={() => confirmSys("btInfoClean", "Clear BT Info", true)}
+        />
+        <SettingsRow
+          icon="power-outline"
+          iconBg={COLORS.orange}
+          title="Power Off Watch"
+          showChevron
+          onPress={() => confirmSys("powerOff", "Power Off Watch", true)}
+        />
+        <SettingsRow
+          icon="trash-outline"
+          iconBg={COLORS.red}
+          title="Factory Reset"
+          showChevron
+          isLast
+          onPress={() => confirmSys("factoryReset", "Factory Reset Watch", true)}
+        />
+      </SettingsGroup>
+    </SubScreenShell>
+  );
+}
+
+// ── Watch App Menu Reorder / Hide (0x0026) ────────────────────────────────────
+
+export function AppMenuScreen({
+  appList,
+  onRefresh,
+  onSave,
+  onBack,
+}: {
+  appList: WatchAppListReply;
+  onRefresh: () => void;
+  onSave: (ids: number[]) => void;
+  onBack: () => void;
+}) {
+  const [order, setOrder] = useState<number[]>(appList.appIds);
+  const allCandidates = [0, 1, 3, 4, 6, 7, 13, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30];
+
+  const move = (idx: number, delta: number) => {
+    const next = [...order];
+    const target = idx + delta;
+    if (target < 0 || target >= next.length) return;
+    [next[idx], next[target]] = [next[target], next[idx]];
+    setOrder(next);
+  };
+
+  const toggle = (id: number) => {
+    setOrder((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const hidden = allCandidates.filter((id) => !order.includes(id));
+
+  return (
+    <SubScreenShell
+      title="Watch App Menu"
+      onBack={onBack}
+      right={
+        <TouchableOpacity onPress={onRefresh}>
+          <Ionicons name="refresh" size={20} color={COLORS.ink} />
+        </TouchableOpacity>
+      }
+    >
+      <SettingsGroup
+        title={`Visible on Watch (${order.length}/${appList.maxShow})`}
+        footer="Reorder or hide items in the watch launcher menu via Creek 0x0026."
+      >
+        {order.map((id, idx) => (
+          <SettingsRow
+            key={id}
+            title={APP_LIST_NAMES[id] ?? `App #${id}`}
+            subtitle={`ID ${id}`}
+            isLast={idx === order.length - 1}
+            rightElement={
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <TouchableOpacity onPress={() => move(idx, -1)} style={styles.miniBtn}>
+                  <Ionicons name="arrow-up" size={14} color={COLORS.ink} />
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => move(idx, 1)} style={styles.miniBtn}>
+                  <Ionicons name="arrow-down" size={14} color={COLORS.ink} />
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => toggle(id)} style={styles.miniBtn}>
+                  <Ionicons name="eye-off-outline" size={14} color={COLORS.red} />
+                </TouchableOpacity>
+              </View>
+            }
+          />
+        ))}
+      </SettingsGroup>
+
+      {hidden.length > 0 ? (
+        <SettingsGroup title="Hidden / Available">
+          {hidden.map((id, idx) => (
+            <SettingsRow
+              key={id}
+              title={APP_LIST_NAMES[id] ?? `App #${id}`}
+              subtitle={`ID ${id}`}
+              isLast={idx === hidden.length - 1}
+              rightElement={
+                <TouchableOpacity onPress={() => toggle(id)} style={styles.miniBtn}>
+                  <Ionicons name="add" size={16} color={COLORS.green} />
+                </TouchableOpacity>
+              }
+            />
+          ))}
+        </SettingsGroup>
+      ) : null}
+
+      <TouchableOpacity
+        activeOpacity={0.85}
+        onPress={() => onSave(order)}
+        style={styles.whitePillBtn}
+      >
+        <Text style={styles.whitePillText}>Save Menu to Watch (0x0026)</Text>
+      </TouchableOpacity>
+    </SubScreenShell>
+  );
+}
+
+// ── Hardware Telemetry, Sensor Algos & Firmware Logs ──────────────────────────
+
+export function DiagnosticsScreen({
+  deviceInfo,
+  sensorVersions,
+  onRefresh,
+  onPullLog,
+  onBack,
+}: {
+  deviceInfo: DeviceInfo;
+  sensorVersions: SensorAlgoVersions;
+  onRefresh: () => void;
+  onPullLog: (logType: LogTranType) => void;
+  onBack: () => void;
+}) {
+  const hwEntries = Object.entries(deviceInfo.hardware);
+  return (
+    <SubScreenShell
+      title="Hardware & Sensors"
+      onBack={onBack}
+      right={
+        <TouchableOpacity onPress={onRefresh}>
+          <Ionicons name="refresh" size={20} color={COLORS.ink} />
+        </TouchableOpacity>
+      }
+    >
+      <SettingsGroup title="Hidden Device Telemetry (0x0001)">
+        <SettingsRow title="Battery Voltage" rightText={`${deviceInfo.batteryMv} mV`} />
+        <SettingsRow title="Font Version" rightText={deviceInfo.fontVersion} />
+        <SettingsRow title="Hardware Color ID" rightText={String(deviceInfo.colorId)} />
+        <SettingsRow title="Photo Face Slots" rightText={String(deviceInfo.photoSlots)} isLast />
+      </SettingsGroup>
+
+      <SettingsGroup title="Hardware Inventory (0x0001.17)">
+        {hwEntries.map(([label, supported], idx) => (
+          <SettingsRow
+            key={label}
+            title={label}
+            isLast={idx === hwEntries.length - 1}
+            rightElement={
+              supported ? (
+                <Ionicons name="checkmark-circle" size={19} color={COLORS.green} />
+              ) : (
+                <Ionicons name="remove-circle-outline" size={19} color={COLORS.inkMuted} />
+              )
+            }
+          />
+        ))}
+      </SettingsGroup>
+
+      <SettingsGroup title="Sensor Algorithm Versions (0x0021)">
+        <SettingsRow title="Heart Rate" rightText={`v${sensorVersions.hr}`} />
+        <SettingsRow title="SpO₂" rightText={`v${sensorVersions.spo2}`} />
+        <SettingsRow title="Stress / HRV" rightText={`v${sensorVersions.stress} / v${sensorVersions.hrv}`} />
+        <SettingsRow title="Pedometer / Sleep" rightText={`v${sensorVersions.pedo} / v${sensorVersions.sleep}`} />
+        <SettingsRow title="GNSS" rightText={`v${sensorVersions.gnss}`} isLast />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="Firmware Logs (0x0020)"
+        footer="Log responses stream into General → Developer BLE Lab."
+      >
+        <SettingsRow
+          icon="document-text-outline"
+          iconBg={COLORS.grayIcon}
+          title="Pull Normal Log"
+          showChevron
+          onPress={() => onPullLog(0)}
+        />
+        <SettingsRow
+          icon="refresh-circle-outline"
+          iconBg={COLORS.amber}
+          title="Pull Reboot Log"
+          showChevron
+          onPress={() => onPullLog(1)}
+        />
+        <SettingsRow
+          icon="bug-outline"
+          iconBg={COLORS.red}
+          title="Pull Coredump Log"
+          showChevron
+          isLast
+          onPress={() => onPullLog(2)}
         />
       </SettingsGroup>
     </SubScreenShell>
@@ -686,5 +992,41 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "500",
     paddingVertical: 10,
+  },
+  storageCard: {
+    backgroundColor: COLORS.card,
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 20,
+  },
+  storageTrack: {
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: "rgba(255,255,255,0.08)",
+    overflow: "hidden",
+  },
+  storageFill: {
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: COLORS.green,
+  },
+  deleteBadge: {
+    position: "absolute",
+    top: 2,
+    right: 6,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: COLORS.red,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  miniBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    backgroundColor: "rgba(255,255,255,0.08)",
+    alignItems: "center",
+    justifyContent: "center",
   },
 });

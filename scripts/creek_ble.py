@@ -129,16 +129,20 @@ async def _bleak_upload_packets(mac: str, packets: list[bytes]) -> None:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from creek_proto import (  # noqa: E402
     CMD_ALARM,
+    CMD_APP_LIST,
     CMD_DEVICE_INFO,
     CMD_DISTURB,
     CMD_FIND_PHONE,
     CMD_HEALTH,
     CMD_HEALTH_REALTIME,
     CMD_HEALTH_SYNC,
+    CMD_LOG,
     CMD_MESSAGE,
     CMD_MTU,
     CMD_SCREEN,
+    CMD_SENSOR,
     CMD_SPORT_TYPE,
+    CMD_SYSTEM,
     CMD_TABLE,
     CMD_TIME,
     CMD_USER_INFO,
@@ -146,11 +150,14 @@ from creek_proto import (  # noqa: E402
     CMD_WEATHER,
     CREEK_RX_CHAR_UUID,
     CREEK_TX_CHAR_UUID,
+    LOG_TYPE_NAMES,
     REMOTE_FILE_PATHS,
     SYNC_NAME_TO_TYPE,
+    SYSTEM_ACTION_FIELDS,
     CreekFrame,
     FrameReassembler,
     build_alarm_set_payload,
+    build_app_list_set_payload,
     build_dial_delete_payload,
     build_dial_set_payload,
     build_disturb_set_payload,
@@ -162,13 +169,16 @@ from creek_proto import (  # noqa: E402
     build_frame,
     build_health_realtime_payload,
     build_health_sync_head_payload,
+    build_log_operate_payload,
     build_notify_push_payload,
     build_screen_set_payload,
+    build_system_operate_payload,
     build_time_sync_payload,
     build_weather_push_payload,
     decode_device_info,
     decode_health_realtime,
     decode_health_sync_head_reply,
+    decode_sensor_versions,
     decode_watch_dials,
     pb_pretty,
     plan_file_upload,
@@ -198,6 +208,10 @@ COMMANDS: dict[str, tuple[int, str]] = {
     "set-disturb": (CMD_DISTURB, "Set Do Not Disturb switch / schedule"),
     "push-weather": (CMD_WEATHER, "Push current weather snapshot to watch"),
     "push-notify": (CMD_MESSAGE, "Send a test notification to watch"),
+    "app-list": (CMD_APP_LIST, "Inquire watch launcher app list (0x0026)"),
+    "sensor-versions": (CMD_SENSOR, "Read firmware sensor algorithm versions (0x0021)"),
+    "system": (CMD_SYSTEM, "Remote system op: restart/powerOff/factoryReset/btInfoClean/airplaneMode/otaMode"),
+    "pull-log": (CMD_LOG, "Request firmware log (0=NORMAL, 1=REBOOT, 2=COREDUMP)"),
 }
 
 
@@ -335,6 +349,8 @@ def format_frame(frame: CreekFrame) -> dict:
         out["data"] = decode_health_realtime(frame.payload)
     elif frame.cmd_id == CMD_HEALTH_SYNC:
         out["data"] = decode_health_sync_head_reply(frame.payload)
+    elif frame.cmd_id == CMD_SENSOR:
+        out["data"] = decode_sensor_versions(frame.payload)
     else:
         out["data"] = pb_pretty(frame.payload) if frame.payload else {}
     return out
@@ -529,8 +545,17 @@ def main() -> None:
         payload = bytes.fromhex(cli.args[1]) if len(cli.args) > 1 else b""
     else:
         cmd_id = COMMANDS[cli.command][0]
-        if cli.command in ("screen", "health-sizes", "alarms", "disturb", "user-info", "mtu"):
+        if cli.command in ("screen", "health-sizes", "alarms", "disturb", "user-info", "mtu", "app-list", "sensor-versions"):
             payload = b"\x08\x01"  # operate = OPERATE_INQUIRE (1)
+        elif cli.command == "system":
+            if not cli.args or cli.args[0] not in SYSTEM_ACTION_FIELDS:
+                parser.error(f"'system' requires one of {sorted(SYSTEM_ACTION_FIELDS)}")
+            payload = build_system_operate_payload(cli.args[0])
+        elif cli.command == "pull-log":
+            lt = int(cli.args[0]) if cli.args else 0
+            if lt not in LOG_TYPE_NAMES:
+                parser.error("'pull-log' requires log type 0 (NORMAL), 1 (REBOOT), or 2 (COREDUMP)")
+            payload = build_log_operate_payload(lt, start=True)
         elif cli.command == "sync-time":
             payload = build_time_sync_payload()
         elif cli.command == "find-watch":

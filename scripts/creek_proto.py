@@ -37,7 +37,10 @@ CMD_WATCH_DIAL = 0x0016
 CMD_FIND_PHONE = 0x0018
 CMD_EVENT = 0x001D
 CMD_TABLE = 0x001E
+CMD_LOG = 0x0020
+CMD_SENSOR = 0x0021
 CMD_MTU = 0x0022
+CMD_APP_LIST = 0x0026
 CMD_FILE_TRAN = 0x0042
 CMD_HEALTH_REALTIME = 0x0044
 
@@ -706,4 +709,108 @@ def plan_file_upload(
         "start_hex": start_pkt.hex(),
         "end_hex": end_pkt.hex(),
         "first_chunk_hex": mid_pkts[0].hex() if mid_pkts else "",
+    }
+
+
+# ── Hidden / Engineering Commands (0x0006, 0x0020, 0x0021, 0x0026) ──────────
+
+APP_LIST_NAMES: dict[int, str] = {
+    0: "Activity",
+    1: "Workout",
+    2: "Exercise Log",
+    3: "Heart Rate",
+    4: "Sleep",
+    5: "Temperature",
+    6: "Stress",
+    7: "SpO2",
+    8: "Menstruation",
+    9: "Take Photo",
+    10: "Aerobic Energy",
+    11: "Training Load",
+    12: "Voice Memo",
+    13: "Breathe",
+    14: "Drink Water",
+    15: "Alipay",
+    16: "Calendar",
+    17: "Alarms",
+    18: "Timers",
+    19: "Stopwatch",
+    20: "Calculator",
+    21: "Phone",
+    22: "Compass",
+    23: "Altitude / Baro",
+    24: "Weather",
+    25: "Camera Remote",
+    26: "Music",
+    27: "World Clock",
+    28: "Find Phone",
+    29: "Settings",
+    30: "SOS",
+    31: "TWS Connect",
+    32: "QR Code",
+    33: "Tomato Timer",
+    34: "Prayer",
+    35: "WhatsApp",
+    36: "AI Translate",
+    37: "NFC",
+    38: "AI Plate",
+    39: "Training Plan",
+}
+
+SYSTEM_ACTION_FIELDS: dict[str, int] = {
+    "restart": 1,
+    "powerOff": 2,
+    "factoryReset": 3,
+    "btInfoClean": 4,
+    "airplaneMode": 5,
+    "otaMode": 6,
+}
+
+LOG_TYPE_NAMES: dict[int, str] = {
+    0: "NORMAL_LOG",
+    1: "REBOOT_LOG",
+    2: "COREDUMP_LOG",
+}
+
+
+def build_system_operate_payload(action: str) -> bytes:
+    """protocol_system_operate (0x0006)."""
+    fn = SYSTEM_ACTION_FIELDS.get(action)
+    if fn is None:
+        raise ValueError(f"Unknown system action {action!r}; choose from {sorted(SYSTEM_ACTION_FIELDS)}")
+    return pb_field_bool(fn, True)
+
+
+def build_log_operate_payload(log_type: int = 0, *, start: bool = True) -> bytes:
+    """protocol_log_tran_operate (0x0020): log_type 0=NORMAL, 1=REBOOT, 2=COREDUMP."""
+    return pb_field_varint(1, 0 if start else 1) + pb_field_varint(2, int(log_type))
+
+
+def build_app_list_set_payload(app_ids: list[int]) -> bytes:
+    """protocol_app_list set payload (0x0026)."""
+    out = bytearray(pb_field_varint(1, OPERATE_SET))
+    for aid in app_ids:
+        out += pb_field_varint(4, int(aid))
+    return bytes(out)
+
+
+def decode_sensor_versions(payload: bytes) -> dict[str, Any]:
+    """protocol_sensor_rawdata_tran_inquire_reply (0x0021)."""
+    p = pb_decode(payload) or {}
+    ext = p[17][0].decode("utf-8", errors="replace") if 17 in p and isinstance(p[17][0], bytes) else ""
+    return {
+        "hr": p.get(2, [0])[0],
+        "spo2": p.get(3, [0])[0],
+        "stress": p.get(4, [0])[0],
+        "hrv": p.get(5, [0])[0],
+        "pedo": p.get(6, [0])[0],
+        "calorie": p.get(7, [0])[0],
+        "distance": p.get(8, [0])[0],
+        "activity_level": p.get(9, [0])[0],
+        "gesture": p.get(10, [0])[0],
+        "wear": p.get(11, [0])[0],
+        "noise": p.get(12, [0])[0],
+        "sleep": p.get(14, [0])[0],
+        "gnss": p.get(15, [0])[0],
+        "ext": ext,
     }

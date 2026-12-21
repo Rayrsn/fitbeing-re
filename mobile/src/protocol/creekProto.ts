@@ -10,6 +10,7 @@ export const CREEK_RX_CHAR_UUID = "00000002-0000-1000-8000-00805f9b34fb";
 export const CMD_DEVICE_INFO = 0x0001;
 export const CMD_TIME = 0x0002;
 export const CMD_USER_INFO = 0x0003;
+export const CMD_SYSTEM = 0x0006;
 export const CMD_ALARM = 0x0007;
 export const CMD_DISTURB = 0x0008;
 export const CMD_SCREEN = 0x0009;
@@ -19,7 +20,10 @@ export const CMD_SPORT_TYPE = 0x0015;
 export const CMD_WATCH_DIAL = 0x0016;
 export const CMD_FIND_PHONE = 0x0018;
 export const CMD_TABLE = 0x001e;
+export const CMD_LOG = 0x0020;
+export const CMD_SENSOR = 0x0021;
 export const CMD_MTU = 0x0022;
+export const CMD_APP_LIST = 0x0026;
 export const CMD_MESSAGE = 0x0113;
 
 export const OPERATE_INQUIRE = 1;
@@ -373,6 +377,10 @@ export function buildDialSetPayload(dialName: string): Uint8Array {
   return concatBytes([pbFieldVarint(1, DIAL_OP_SET), pbFieldString(2, dialName)]);
 }
 
+export function buildDialDeletePayload(dialName: string): Uint8Array {
+  return concatBytes([pbFieldVarint(1, DIAL_OP_DELETE), pbFieldString(2, dialName)]);
+}
+
 export function buildNotifyPushPayload(
   title: string,
   content: string,
@@ -484,7 +492,26 @@ export interface DeviceInfo {
   gnssModule: string;
   screen: string;
   screenRadius: number;
+  fontVersion: string;
+  colorId: number;
+  photoSlots: number;
+  hardware: Record<string, boolean>;
 }
+
+const HW_FIELD_MAP: [number, string][] = [
+  [1, "Heart Rate Sensor"],
+  [2, "Accelerometer"],
+  [3, "Gyroscope"],
+  [4, "Physical Buttons"],
+  [5, "LCD Display"],
+  [6, "Touch Panel"],
+  [7, "Vibration Motor"],
+  [8, "Microphone"],
+  [9, "Speaker"],
+  [10, "GNSS / GPS"],
+  [11, "NOR Flash"],
+  [12, "NAND Flash"],
+];
 
 export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
   const parsed = pbDecode(payload) ?? {};
@@ -504,6 +531,14 @@ export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
     }
     if (typeof scr[3]?.[0] === "number") screenRadius = scr[3][0];
   }
+  const fMaj = typeof parsed[13]?.[0] === "number" ? parsed[13][0] : 1;
+  const fMin = typeof parsed[14]?.[0] === "number" ? parsed[14][0] : 0;
+  const fMic = typeof parsed[15]?.[0] === "number" ? parsed[15][0] : 109;
+  const hardware: Record<string, boolean> = {};
+  const hwSub = parsed[17]?.[0] instanceof Uint8Array ? pbDecode(parsed[17][0]) ?? {} : {};
+  for (const [fn, label] of HW_FIELD_MAP) {
+    hardware[label] = Boolean(hwSub[fn]?.[0]);
+  }
   return {
     deviceId: typeof parsed[1]?.[0] === "number" ? parsed[1][0] : 4058,
     batteryPct,
@@ -512,6 +547,10 @@ export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
       parsed[18]?.[0] instanceof Uint8Array ? decodeAscii(parsed[18][0]) : "UC6228CI",
     screen,
     screenRadius,
+    fontVersion: `${fMaj}.${fMin}.${fMic}`,
+    colorId: typeof parsed[21]?.[0] === "number" ? parsed[21][0] : 13,
+    photoSlots: typeof parsed[22]?.[0] === "number" ? parsed[22][0] : 2,
+    hardware,
   };
 }
 
@@ -587,4 +626,118 @@ export function buildDisturbSetPayload(opts: {
     pbFieldBytes(4, concatBytes(itemParts)),
     pbFieldVarint(5, opts.enabled ? 1 : 2), // switch_type: 1=ON, 2=OFF
   ]);
+}
+
+// ── Hidden / Engineering Commands (0x0006, 0x0020, 0x0021, 0x0026) ──────────
+
+export type SystemAction =
+  | "restart"
+  | "powerOff"
+  | "factoryReset"
+  | "btInfoClean"
+  | "airplaneMode"
+  | "otaMode";
+
+const SYSTEM_FIELD_NUM: Record<SystemAction, number> = {
+  restart: 1,
+  powerOff: 2,
+  factoryReset: 3,
+  btInfoClean: 4,
+  airplaneMode: 5,
+  otaMode: 6,
+};
+
+export function buildSystemOperatePayload(action: SystemAction): Uint8Array {
+  return pbFieldBool(SYSTEM_FIELD_NUM[action], true);
+}
+
+export type LogTranType = 0 | 1 | 2; // 0=NORMAL, 1=REBOOT, 2=COREDUMP
+
+export function buildLogOperatePayload(logType: LogTranType, start = true): Uint8Array {
+  return concatBytes([
+    pbFieldVarint(1, start ? 0 : 1),
+    pbFieldVarint(2, logType),
+  ]);
+}
+
+export const APP_LIST_NAMES: Record<number, string> = {
+  0: "Activity",
+  1: "Workout",
+  2: "Exercise Log",
+  3: "Heart Rate",
+  4: "Sleep",
+  5: "Temperature",
+  6: "Stress",
+  7: "SpO₂",
+  8: "Cycle Tracking",
+  9: "Take Photo",
+  13: "Breathe",
+  16: "Calendar",
+  17: "Alarms",
+  18: "Timers",
+  19: "Stopwatch",
+  20: "Calculator",
+  21: "Phone",
+  22: "Compass",
+  23: "Barometer",
+  24: "Weather",
+  25: "Camera Remote",
+  26: "Music",
+  27: "World Clock",
+  28: "Find Phone",
+  29: "Settings",
+  30: "SOS",
+};
+
+export interface WatchAppListReply {
+  maxShow: number;
+  appIds: number[];
+}
+
+export function decodeAppList(payload: Uint8Array): WatchAppListReply {
+  const p = pbDecode(payload) ?? {};
+  const raw = p[4] ?? [];
+  const ids = raw.filter((v): v is number => typeof v === "number");
+  return {
+    maxShow: typeof p[3]?.[0] === "number" ? p[3][0] : 20,
+    appIds: ids.length ? ids : [0, 1, 3, 4, 6, 7, 13, 17, 18, 19, 21, 24, 25, 26, 27, 28, 29],
+  };
+}
+
+export function buildAppListSetPayload(appIds: number[]): Uint8Array {
+  const parts: Uint8Array[] = [pbFieldVarint(1, OPERATE_SET)];
+  for (const id of appIds) parts.push(pbFieldVarint(4, id));
+  return concatBytes(parts);
+}
+
+export interface SensorAlgoVersions {
+  hr: number;
+  spo2: number;
+  stress: number;
+  hrv: number;
+  pedo: number;
+  calorie: number;
+  distance: number;
+  gesture: number;
+  sleep: number;
+  gnss: number;
+  ext: string;
+}
+
+export function decodeSensorVersions(payload: Uint8Array): SensorAlgoVersions {
+  const p = pbDecode(payload) ?? {};
+  const num = (k: number) => (typeof p[k]?.[0] === "number" ? p[k][0] : 0);
+  return {
+    hr: num(2),
+    spo2: num(3),
+    stress: num(4),
+    hrv: num(5),
+    pedo: num(6),
+    calorie: num(7),
+    distance: num(8),
+    gesture: num(10),
+    sleep: num(14),
+    gnss: num(15),
+    ext: p[17]?.[0] instanceof Uint8Array ? decodeAscii(p[17][0]) : "",
+  };
 }

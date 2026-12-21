@@ -4,24 +4,32 @@ import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import {
   BleLogEntry,
+  SIM_APP_LIST,
   SIM_DEVICE_INFO,
   SIM_DIALS,
   SIM_GOALS,
   SIM_SCREEN,
+  SIM_SENSOR_VERSIONS,
   ScannedDevice,
   creekBle,
 } from "./src/ble/creekBle";
 import { ConnectModal } from "./src/components/ConnectModal";
 import {
   DeviceInfo,
+  LogTranType,
   ScreenSettings,
+  SensorAlgoVersions,
+  SystemAction,
   UserGoals,
+  WatchAppListReply,
   hexToBytes,
 } from "./src/protocol/creekProto";
 import { DeviceHubScreen, RouteKey } from "./src/screens/DeviceHubScreen";
 import { LabScreen } from "./src/screens/LabScreen";
 import {
   AlarmsScreen,
+  AppMenuScreen,
+  DiagnosticsScreen,
   DisplayScreen,
   FacesGalleryScreen,
   FocusScreen,
@@ -40,9 +48,13 @@ function MainApp() {
   const [simMode, setSimMode] = useState(true);
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo>(SIM_DEVICE_INFO);
   const [dials, setDials] = useState(SIM_DIALS.dials);
+  const [totalBytes, setTotalBytes] = useState(SIM_DIALS.totalBytes);
+  const [freeBytes, setFreeBytes] = useState(SIM_DIALS.freeBytes);
   const [activeDial, setActiveDial] = useState(WATCH_DEFAULTS.activeDial);
   const [screen, setScreen] = useState<ScreenSettings>(SIM_SCREEN);
   const [goals, setGoals] = useState<UserGoals>(SIM_GOALS);
+  const [appList, setAppList] = useState<WatchAppListReply>(SIM_APP_LIST);
+  const [sensorVersions, setSensorVersions] = useState<SensorAlgoVersions>(SIM_SENSOR_VERSIONS);
   const [exploded, setExploded] = useState(false);
   const [pulseTrigger, setPulseTrigger] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
@@ -69,7 +81,7 @@ function MainApp() {
         setConnectOpen(false);
         return true;
       }
-      if (route === "lab") {
+      if (route === "lab" || route === "diagnostics") {
         setRoute("general");
         return true;
       }
@@ -96,6 +108,8 @@ function MainApp() {
     ]);
     setDeviceInfo(info);
     setDials(d.dials);
+    setTotalBytes(d.totalBytes);
+    setFreeBytes(d.freeBytes);
     if (d.active) setActiveDial(d.active);
     setScreen(s);
     setGoals(g);
@@ -232,6 +246,23 @@ function MainApp() {
     flash(enabled ? "Scheduled DND enabled" : "Scheduled DND disabled");
   };
 
+  const handleDeleteDial = async (name: string) => {
+    await creekBle.deleteDial(name);
+    setDials((prev) => prev.filter((d) => d.name !== name));
+    flash(`Deleted ${name}`);
+  };
+
+  const handleSystemAction = async (action: SystemAction) => {
+    await creekBle.systemAction(action);
+    flash(`System command '${action}' sent (0x0006)`);
+  };
+
+  const handlePullLog = async (logType: LogTranType) => {
+    await creekBle.requestLog(logType);
+    flash("Log request sent — check Developer BLE Lab");
+    setRoute("lab");
+  };
+
   const handleRunRaw = async (cmdId: number, payloadHex: string) => {
     await creekBle.sendRaw(cmdId, payloadHex ? hexToBytes(payloadHex) : new Uint8Array(0));
   };
@@ -267,8 +298,43 @@ function MainApp() {
         <FacesGalleryScreen
           dials={dials}
           activeDial={activeDial}
+          totalBytes={totalBytes}
+          freeBytes={freeBytes}
           onSelectDial={handleSelectDial}
+          onDeleteDial={handleDeleteDial}
           onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "appmenu" && (
+        <AppMenuScreen
+          appList={appList}
+          onRefresh={async () => {
+            setAppList(await creekBle.getAppList());
+          }}
+          onSave={async (ids) => {
+            setAppList((p) => ({ ...p, appIds: ids }));
+            await creekBle.setAppList(ids);
+            flash("App menu saved (0x0026)");
+          }}
+          onBack={() => setRoute("hub")}
+        />
+      )}
+
+      {route === "diagnostics" && (
+        <DiagnosticsScreen
+          deviceInfo={deviceInfo}
+          sensorVersions={sensorVersions}
+          onRefresh={async () => {
+            const [info, sv] = await Promise.all([
+              creekBle.getDeviceInfo(),
+              creekBle.getSensorVersions(),
+            ]);
+            setDeviceInfo(info);
+            setSensorVersions(sv);
+          }}
+          onPullLog={handlePullLog}
+          onBack={() => setRoute("general")}
         />
       )}
 
@@ -308,7 +374,12 @@ function MainApp() {
           watchName={watchName}
           onRenameWatch={setWatchName}
           onSyncTime={handleSyncTime}
+          onOpenDiagnostics={async () => {
+            setRoute("diagnostics");
+            setSensorVersions(await creekBle.getSensorVersions());
+          }}
           onOpenLab={() => setRoute("lab")}
+          onSystemAction={handleSystemAction}
           onBack={() => setRoute("hub")}
         />
       )}

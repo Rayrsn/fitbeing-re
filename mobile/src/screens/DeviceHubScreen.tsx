@@ -23,12 +23,14 @@ export type RouteKey =
   | "focus"
   | "reminders"
   | "display"
+  | "appmenu"
   | "weather"
   | "health"
   | "workouts"
   | "calling"
   | "worldclock"
   | "alarms"
+  | "diagnostics"
   | "lab";
 
 interface DeviceHubScreenProps {
@@ -270,6 +272,14 @@ export function DeviceHubScreen({
             title="Display & Brightness"
             showChevron
             onPress={() => onNavigate("display")}
+          />
+          <SettingsRow
+            icon="grid-outline"
+            iconBg={COLORS.purple}
+            title="Watch App Menu"
+            subtitle="Reorder or hide watch apps"
+            showChevron
+            onPress={() => onNavigate("appmenu")}
           />
           <SettingsRow
             icon="search-outline"

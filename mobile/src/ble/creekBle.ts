@@ -14,12 +14,16 @@ import {
   CREEK_SERVICE_UUID,
   CREEK_TX_CHAR_UUID,
   CMD_ALARM,
+  CMD_APP_LIST,
   CMD_DEVICE_INFO,
   CMD_DISTURB,
   CMD_FIND_PHONE,
+  CMD_LOG,
   CMD_MESSAGE,
   CMD_MTU,
   CMD_SCREEN,
+  CMD_SENSOR,
+  CMD_SYSTEM,
   CMD_TIME,
   CMD_USER_INFO,
   CMD_WATCH_DIAL,
@@ -27,22 +31,32 @@ import {
   CreekFrame,
   DeviceInfo,
   FrameReassembler,
+  LogTranType,
   ScreenSettings,
+  SensorAlgoVersions,
+  SystemAction,
   UserGoals,
+  WatchAppListReply,
   WatchDialsReply,
   buildAlarmSetPayload,
+  buildAppListSetPayload,
+  buildDialDeletePayload,
   buildDialSetPayload,
   buildDisturbSetPayload,
   buildFindWatchPayload,
   buildFrame,
   buildInquirePayload,
+  buildLogOperatePayload,
   buildNotifyPushPayload,
   buildScreenSetPayload,
+  buildSystemOperatePayload,
   buildTimeSyncPayload,
   buildWeatherPushPayload,
   bytesToHex,
+  decodeAppList,
   decodeDeviceInfo,
   decodeScreenSettings,
+  decodeSensorVersions,
   decodeUserGoals,
   decodeWatchDials,
   pbPretty,
@@ -91,6 +105,42 @@ export const SIM_DEVICE_INFO: DeviceInfo = {
   gnssModule: "UC6228CI",
   screen: "466×466",
   screenRadius: 233,
+  fontVersion: "1.0.109",
+  colorId: 13,
+  photoSlots: 2,
+  hardware: {
+    "Heart Rate Sensor": true,
+    Accelerometer: true,
+    Gyroscope: false,
+    "Physical Buttons": true,
+    "LCD Display": true,
+    "Touch Panel": true,
+    "Vibration Motor": true,
+    Microphone: true,
+    Speaker: true,
+    "GNSS / GPS": true,
+    "NOR Flash": true,
+    "NAND Flash": false,
+  },
+};
+
+export const SIM_APP_LIST: WatchAppListReply = {
+  maxShow: 20,
+  appIds: [0, 1, 3, 4, 6, 7, 13, 17, 18, 19, 21, 24, 25, 26, 27, 28, 29],
+};
+
+export const SIM_SENSOR_VERSIONS: SensorAlgoVersions = {
+  hr: 1,
+  spo2: 1,
+  stress: 1,
+  hrv: 1,
+  pedo: 1,
+  calorie: 1,
+  distance: 1,
+  gesture: 1,
+  sleep: 1,
+  gnss: 1,
+  ext: "sim",
 };
 
 export const SIM_SCREEN: ScreenSettings = {
@@ -605,6 +655,32 @@ export class CreekBleService {
     endMinute?: number;
   }): Promise<void> {
     await this.sendRaw(CMD_DISTURB, buildDisturbSetPayload(opts));
+  }
+
+  async deleteDial(dialName: string): Promise<void> {
+    await this.sendRaw(CMD_WATCH_DIAL, buildDialDeletePayload(dialName));
+  }
+
+  async getAppList(): Promise<WatchAppListReply> {
+    const frame = await this.sendRaw(CMD_APP_LIST, buildInquirePayload());
+    return frame ? decodeAppList(frame.payload) : SIM_APP_LIST;
+  }
+
+  async setAppList(appIds: number[]): Promise<void> {
+    await this.sendRaw(CMD_APP_LIST, buildAppListSetPayload(appIds));
+  }
+
+  async systemAction(action: SystemAction): Promise<void> {
+    await this.sendRaw(CMD_SYSTEM, buildSystemOperatePayload(action));
+  }
+
+  async requestLog(logType: LogTranType): Promise<void> {
+    await this.sendRaw(CMD_LOG, buildLogOperatePayload(logType, true));
+  }
+
+  async getSensorVersions(): Promise<SensorAlgoVersions> {
+    const frame = await this.sendRaw(CMD_SENSOR, buildInquirePayload());
+    return frame ? decodeSensorVersions(frame.payload) : SIM_SENSOR_VERSIONS;
   }
 }
 
