@@ -18,6 +18,7 @@ pub struct MmioState {
     pub total_reads: usize,
     pub auto_unblock: bool,
     pub pendsv_pending: bool,
+    pub pmuadc_irq_pending: bool,
     pub vtor: u64,
     pub nvic_iser0: u32,
     pub fb_addr: Option<u64>,
@@ -50,7 +51,7 @@ impl MmioState {
         } else {
             let base = match addr {
                 0x4000_0100 => self.regs.get(&addr).copied().unwrap_or(0) | 0x1000_0000,
-                0x4000_4208 => (self.regs.get(&0x4000_4200).copied().unwrap_or(0) & 0x00ff_ffff) | 0x0000_00ff,
+                0x4000_4208 => self.regs.get(&0x4000_4208).copied().unwrap_or(0),
                 0x4000_420c..=0x4000_423c => 0x0c00,
                 0x4005_c008 => 0x0000_0010,
                 0x4000_c000..=0x4000_cfff => {
@@ -118,7 +119,16 @@ impl MmioState {
     }
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
-        self.regs.insert(addr, value);
+        if addr == 0x4000_4208 {
+            let cur = self.regs.get(&addr).copied().unwrap_or(0);
+            self.regs.insert(addr, cur & !value);
+        } else {
+            self.regs.insert(addr, value);
+        }
+        if addr == 0x4000_4204 && value != 0 {
+            self.pmuadc_irq_pending = true;
+            self.regs.insert(0x4000_4208, value);
+        }
         if addr == 0xe000_ed08 {
             self.vtor = value & 0xffff_ff80;
         } else if addr == 0xe000_ed04 {
