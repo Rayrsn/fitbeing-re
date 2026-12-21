@@ -5,9 +5,15 @@ use unicorn_engine::{RegisterARM, Unicorn};
 pub const ROM_BASE: u64 = 0x0000_0000;
 pub const ROM_SIZE: u64 = 64 * 1024;
 pub const ROM_TABLE_BASE: u64 = 0x0000_7000;
-pub const ROM_TABLE_ENTRIES: usize = 128;
+pub const ROM_TABLE_ENTRIES: usize = 256;
 pub const ROM_STUB_BASE: u64 = 0x0000_8000;
 pub const ROM_STUB_END: u64 = ROM_STUB_BASE + (ROM_TABLE_ENTRIES as u64) * 4;
+
+pub const SPINOR_API_PTR_ADDR: u64 = 0x0000_01a4;
+pub const SPINOR_TABLE_BASE: u64 = 0x0000_7800;
+pub const SPINOR_TABLE_ENTRIES: usize = 64;
+pub const SPINOR_STUB_BASE: u64 = 0x0000_8800;
+pub const SPINOR_STUB_END: u64 = SPINOR_STUB_BASE + (SPINOR_TABLE_ENTRIES as u64) * 4;
 
 const MAX_MEMSET_LEN: usize = 2 * 1024 * 1024;
 
@@ -16,7 +22,8 @@ const MAX_MEMSET_LEN: usize = 2 * 1024 * 1024;
 /// Populates 128 function pointers at `0x0000_7000` pointing to 4-byte Thumb-2
 /// `bx lr; nop` trampolines at `0x0000_8000 + idx * 4`.
 pub fn install_virtual_rom(uc: &mut Unicorn<'static, ()>) -> Result<()> {
-    uc.mem_map(ROM_BASE, ROM_SIZE, Prot::READ | Prot::EXEC)
+    // Note: Prot::ALL allows harmless NULL writes (e.g. `str r3, [0x0]` in platform_flash_init)
+    uc.mem_map(ROM_BASE, ROM_SIZE, Prot::ALL)
         .map_err(|e| anyhow!("mem_map Mask ROM failed: {e:?}"))?;
 
     let mut table = Vec::with_capacity(ROM_TABLE_ENTRIES * 4);
@@ -32,6 +39,21 @@ pub fn install_virtual_rom(uc: &mut Unicorn<'static, ()>) -> Result<()> {
         .map_err(|e| anyhow!("mem_write Mask ROM pointer table failed: {e:?}"))?;
     uc.mem_write(ROM_STUB_BASE, &stubs)
         .map_err(|e| anyhow!("mem_write Mask ROM stubs failed: {e:?}"))?;
+
+    // Populate Actions `p_spinor_api` pointer at 0x0000_01a4
+    uc.mem_write(SPINOR_API_PTR_ADDR, &(SPINOR_TABLE_BASE as u32).to_le_bytes())
+        .map_err(|e| anyhow!("mem_write SPINOR API ptr failed: {e:?}"))?;
+    let mut sp_table = Vec::with_capacity(SPINOR_TABLE_ENTRIES * 4);
+    let mut sp_stubs = Vec::with_capacity(SPINOR_TABLE_ENTRIES * 4);
+    for idx in 0..SPINOR_TABLE_ENTRIES {
+        let stub_ptr = ((SPINOR_STUB_BASE as u32) + (idx as u32) * 4) | 1;
+        sp_table.extend_from_slice(&stub_ptr.to_le_bytes());
+        sp_stubs.extend_from_slice(&[0x70, 0x47, 0x00, 0xbf]);
+    }
+    uc.mem_write(SPINOR_TABLE_BASE, &sp_table)
+        .map_err(|e| anyhow!("mem_write SPINOR API table failed: {e:?}"))?;
+    uc.mem_write(SPINOR_STUB_BASE, &sp_stubs)
+        .map_err(|e| anyhow!("mem_write SPINOR stubs failed: {e:?}"))?;
     Ok(())
 }
 
@@ -134,7 +156,7 @@ fn format_cbvprintf(uc: &Unicorn<()>, fmt_addr: u64, va_ptr: u64) -> String {
 }
 
 /// Executes a virtual Mask ROM stub when PC enters `ROM_STUB_BASE..ROM_STUB_END`.
-pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
+pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
     let slot_addr = ROM_TABLE_BASE + (stub_addr - ROM_STUB_BASE);
     let r0 = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
     let r1 = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
@@ -150,7 +172,55 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
                     let _ = uc.mem_write(r0 as u64, &buf);
                 }
             }
-            format!("[ROM] memcpy(dst=0x{r0:08x}, src=0x{r1:08x}, len=0x{r2:x}) lr=0x{lr:08x}")
+            Some(format!(
+                "[ROM] memcpy(dst=0x{r0:08x}, src=0x{r1:08x}, len=0x{r2:x}) lr=0x{lr:08x}"
+            ))
+        }
+        0x0000_7038 => {
+            let target = (r1 & 0xff) as u8;
+            let mut found = 0u64;
+            let mut b = [0u8; 1];
+            if r0 != 0 {
+                for i in 0..1024u64 {
+                    if uc.mem_read(r0 as u64 + i, &mut b).is_err() {
+                        break;
+                    }
+                    if b[0] == target {
+                        found = r0 as u64 + i;
+                        break;
+                    }
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, found);
+            None
+        }
+        0x0000_7040 => {
+            let mut len = 0u64;
+            let mut b = [0u8; 1];
+            if r0 != 0 {
+                for i in 0..4096u64 {
+                    if uc.mem_read(r0 as u64 + i, &mut b).is_err() || b[0] == 0 {
+                        break;
+                    }
+                    len += 1;
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, len);
+            None
+        }
+        0x0000_7048 => {
+            let s1 = read_c_string(uc, r0 as u64, 256);
+            let s2 = read_c_string(uc, r1 as u64, 256);
+            let res: u64 = match s1.as_bytes().cmp(s2.as_bytes()) {
+                std::cmp::Ordering::Less => 0xffff_ffff,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+            let _ = uc.reg_write(RegisterARM::R0, res);
+            None
         }
         0x0000_7074 => {
             let val = (r1 & 0xff) as u8;
@@ -159,20 +229,48 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
                 let buf = vec![val; len];
                 let _ = uc.mem_write(r0 as u64, &buf);
             }
-            format!(
+            Some(format!(
                 "[ROM] memset(dst=0x{r0:08x}, val=0x{:02x}, len=0x{r2:x}) lr=0x{lr:08x}",
                 r1 & 0xff
-            )
+            ))
         }
         0x0000_707c => {
             let msg = format_cbvprintf(uc, r2 as u64, r3 as u64);
             let _ = uc.reg_write(RegisterARM::R0, msg.len() as u64);
-            format!("[ZEPHYR] {msg}")
+            Some(format!("[ZEPHYR] {msg}"))
+        }
+        _ => {
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            Some(format!(
+                "[ROM] stub 0x{slot_addr:08x}(r0=0x{r0:08x}, r1=0x{r1:08x}, r2=0x{r2:08x}) lr=0x{lr:08x} -> 0"
+            ))
+        }
+    }
+}
+
+/// Executes a virtual Actions `p_spinor_api` stub when PC enters `SPINOR_STUB_BASE..SPINOR_STUB_END`.
+pub fn handle_spinor_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
+    let slot_off = (stub_addr - SPINOR_STUB_BASE) as u32;
+    let r0 = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+    let r1 = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
+    let r2 = uc.reg_read(RegisterARM::R2).unwrap_or(0) as u32;
+    let _r3 = uc.reg_read(RegisterARM::R3).unwrap_or(0) as u32;
+    let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
+
+    match slot_off {
+        0x08 => {
+            let _ = uc.reg_write(RegisterARM::R0, 0x0018_40c8);
+            format!("[ROM-SPINOR] read_chipid(r0=0x{r0:08x}) lr=0x{lr:08x} -> 0x001840c8")
+        }
+        0x0c => {
+            let val: u64 = if r1 == 0x35 { 0x02 } else { 0x00 };
+            let _ = uc.reg_write(RegisterARM::R0, val);
+            format!("[ROM-SPINOR] read_status(cmd=0x{r1:02x}) -> 0x{val:02x}")
         }
         _ => {
             let _ = uc.reg_write(RegisterARM::R0, 0);
             format!(
-                "[ROM] stub 0x{slot_addr:08x}(r0=0x{r0:08x}, r1=0x{r1:08x}, r2=0x{r2:08x}) lr=0x{lr:08x} -> 0"
+                "[ROM-SPINOR] slot +0x{slot_off:02x}(r0=0x{r0:08x}, r1=0x{r1:08x}, r2=0x{r2:08x}) lr=0x{lr:08x} -> 0"
             )
         }
     }

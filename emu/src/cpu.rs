@@ -1,7 +1,10 @@
 use crate::flash::{Slot, VirtualFlash};
 use crate::mmio::{describe_addr, MmioAccess, MmioState};
 use crate::ota::{OtaImage, FLASH_BASE, SRAM_BASE, VTOR_ADDR};
-use crate::rom::{handle_rom_stub, install_virtual_rom, ROM_STUB_BASE, ROM_STUB_END};
+use crate::rom::{
+    handle_rom_stub, handle_spinor_stub, install_virtual_rom, ROM_STUB_BASE, ROM_STUB_END,
+    SPINOR_STUB_BASE, SPINOR_STUB_END,
+};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,20 +41,148 @@ pub struct RunReport {
     pub loop_pc: Option<(u64, usize)>,
     pub rom_calls: Vec<String>,
     pub auto_unblocks: Vec<String>,
+    pub recent_pcs: Vec<u64>,
+    pub lr_bytes: Vec<u8>,
     pub top_reads: Vec<(u64, usize)>,
     pub top_writes: Vec<(u64, usize)>,
     pub recent_mmio: Vec<MmioAccess>,
 }
 
+#[derive(Default, Clone, Copy)]
+struct PcTracker {
+    last_step: usize,
+    streak: usize,
+    mmio_reads_in_streak: usize,
+    last_mmio_reads: usize,
+}
+
 #[derive(Default)]
 struct HookState {
     burst_steps: usize,
+    total_steps: usize,
     burst_limit: usize,
     hard_fault_pc: Option<u64>,
-    pc_hits: HashMap<u64, (usize, usize)>,
+    pc_hits: HashMap<u64, PcTracker>,
     stop_reason: Option<String>,
     loop_pc: Option<(u64, usize)>,
     rom_calls: Vec<String>,
+    recent_pcs: [u64; 8],
+    recent_pc_idx: usize,
+    in_handler: bool,
+    pending_exception: Option<u32>,
+}
+
+fn enter_exception(uc: &mut Unicorn<()>, vtor: u64, exc_num: u32) -> Result<u64> {
+    let control = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+    let use_psp = (control & 2) != 0;
+    let raw_sp = if use_psp {
+        uc.reg_read(RegisterARM::PSP).unwrap_or(0)
+    } else {
+        uc.reg_read(RegisterARM::MSP).unwrap_or(0)
+    };
+    let frame_sp = if raw_sp != 0 {
+        raw_sp
+    } else {
+        uc.reg_read(RegisterARM::SP).unwrap_or(0)
+    };
+    let align_pad = (frame_sp & 4) != 0;
+    let new_sp = (frame_sp.saturating_sub(32)) & !7;
+
+    let r0 = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+    let r1 = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
+    let r2 = uc.reg_read(RegisterARM::R2).unwrap_or(0) as u32;
+    let r3 = uc.reg_read(RegisterARM::R3).unwrap_or(0) as u32;
+    let r12 = uc.reg_read(RegisterARM::R12).unwrap_or(0) as u32;
+    let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
+    let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0) as u32;
+    let xpsr = (uc.reg_read(RegisterARM::CPSR).unwrap_or(0x0100_0000) as u32)
+        | 0x0100_0000
+        | if align_pad { 1 << 9 } else { 0 };
+
+    let mut frame = [0u8; 32];
+    for (i, w) in [r0, r1, r2, r3, r12, lr, pc & !1, xpsr].iter().enumerate() {
+        frame[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    uc.mem_write(new_sp, &frame)
+        .map_err(|e| anyhow!("exception stack write @ 0x{new_sp:08x} failed: {e:?}"))?;
+
+    if use_psp {
+        uc.reg_write(RegisterARM::PSP, new_sp)
+            .map_err(|e| anyhow!("reg_write PSP failed: {e:?}"))?;
+    } else {
+        uc.reg_write(RegisterARM::MSP, new_sp)
+            .map_err(|e| anyhow!("reg_write MSP failed: {e:?}"))?;
+    }
+    uc.reg_write(RegisterARM::CONTROL, control & !2)
+        .map_err(|e| anyhow!("reg_write CONTROL failed: {e:?}"))?;
+    let handler_sp = if use_psp {
+        let msp = uc.reg_read(RegisterARM::MSP).unwrap_or(0);
+        if msp != 0 { msp } else { 0x2ff7_88b0 }
+    } else {
+        new_sp
+    };
+    uc.reg_write(RegisterARM::SP, handler_sp)
+        .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::LR, if use_psp { 0xffff_fffd } else { 0xffff_fff9 })
+        .map_err(|e| anyhow!("reg_write EXC_RETURN LR failed: {e:?}"))?;
+    let _ = uc.reg_write(RegisterARM::IPSR, exc_num as u64);
+
+    let mut vec_bytes = [0u8; 4];
+    uc.mem_read(vtor + (exc_num as u64) * 4, &mut vec_bytes)
+        .map_err(|e| anyhow!("read vector table @ 0x{:08x} failed: {e:?}", vtor + (exc_num as u64) * 4))?;
+    let mut handler = u32::from_le_bytes(vec_bytes) as u64;
+    if handler == 0 && vtor != VTOR_ADDR {
+        uc.mem_read(VTOR_ADDR + (exc_num as u64) * 4, &mut vec_bytes)
+            .map_err(|e| anyhow!("read fallback vector table @ 0x{:08x} failed: {e:?}", VTOR_ADDR + (exc_num as u64) * 4))?;
+        handler = u32::from_le_bytes(vec_bytes) as u64;
+    }
+    Ok(handler)
+}
+
+fn handle_exc_return(uc: &mut Unicorn<()>, exc_ret: u64) -> Result<u64> {
+    let use_psp = (exc_ret & 4) != 0;
+    let has_fp = (exc_ret & 0x10) == 0;
+    let frame_sp = if use_psp {
+        uc.reg_read(RegisterARM::PSP).unwrap_or(0)
+    } else {
+        uc.reg_read(RegisterARM::MSP).unwrap_or(0)
+    };
+
+    let mut frame = [0u8; 32];
+    uc.mem_read(frame_sp, &mut frame)
+        .map_err(|e| anyhow!("exception unstack read @ 0x{frame_sp:08x} failed: {e:?}"))?;
+    let w = |i: usize| u32::from_le_bytes(frame[i * 4..i * 4 + 4].try_into().unwrap());
+    let (r0, r1, r2, r3, r12, lr, ret_pc, xpsr) = (w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7));
+
+    let popped_sp =
+        frame_sp + if has_fp { 104 } else { 32 } + if (xpsr & (1 << 9)) != 0 { 4 } else { 0 };
+    uc.reg_write(RegisterARM::R0, r0 as u64)
+        .map_err(|e| anyhow!("reg_write R0 failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::R1, r1 as u64)
+        .map_err(|e| anyhow!("reg_write R1 failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::R2, r2 as u64)
+        .map_err(|e| anyhow!("reg_write R2 failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::R3, r3 as u64)
+        .map_err(|e| anyhow!("reg_write R3 failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::R12, r12 as u64)
+        .map_err(|e| anyhow!("reg_write R12 failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::LR, lr as u64)
+        .map_err(|e| anyhow!("reg_write LR failed: {e:?}"))?;
+    let _ = uc.reg_write(RegisterARM::IPSR, 0);
+
+    if use_psp {
+        uc.reg_write(RegisterARM::PSP, popped_sp)
+            .map_err(|e| anyhow!("reg_write PSP failed: {e:?}"))?;
+    } else {
+        uc.reg_write(RegisterARM::MSP, popped_sp)
+            .map_err(|e| anyhow!("reg_write MSP failed: {e:?}"))?;
+    }
+    let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+    uc.reg_write(RegisterARM::CONTROL, if use_psp { ctrl | 2 } else { ctrl & !2 })
+        .map_err(|e| anyhow!("reg_write CONTROL failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::SP, popped_sp)
+        .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
+    Ok(ret_pc as u64)
 }
 
 fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<MmioState>>)> {
@@ -81,6 +212,8 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
         .map_err(|e| anyhow!("mem_map SRAM failed: {e:?}"))?;
     uc.mem_map(PSRAM_BASE, PSRAM_SIZE, Prot::ALL)
         .map_err(|e| anyhow!("mem_map PSRAM failed: {e:?}"))?;
+    uc.mem_map(0x3100_0000, 64 * 1024, Prot::ALL)
+        .map_err(|e| anyhow!("mem_map trace SRAM failed: {e:?}"))?;
 
     let mmio = Rc::new(RefCell::new(MmioState::new()));
 
@@ -128,12 +261,23 @@ fn attach_code_hook(
 ) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
         if (ROM_STUB_BASE..ROM_STUB_END).contains(&addr) && (addr - ROM_STUB_BASE) % 4 == 0 {
-            let msg = handle_rom_stub(uc, addr);
+            if let Some(msg) = handle_rom_stub(uc, addr) {
+                state.borrow_mut().rom_calls.push(msg);
+            }
+        } else if (SPINOR_STUB_BASE..SPINOR_STUB_END).contains(&addr)
+            && (addr - SPINOR_STUB_BASE) % 4 == 0
+        {
+            let msg = handle_spinor_stub(uc, addr);
             state.borrow_mut().rom_calls.push(msg);
         }
 
         let mut st = state.borrow_mut();
         st.burst_steps += 1;
+        st.total_steps += 1;
+        let total_steps = st.total_steps;
+        let idx = st.recent_pc_idx;
+        st.recent_pcs[idx] = addr;
+        st.recent_pc_idx = (idx + 1) & 7;
 
         if let Some(hf) = st.hard_fault_pc {
             if addr == hf {
@@ -144,29 +288,87 @@ fn attach_code_hook(
         }
 
         let cur_mmio_reads = mmio.borrow().total_reads;
-        let (count, mmio_reads_at_first_hit) = {
-            let entry = st.pc_hits.entry(addr).or_insert((0, cur_mmio_reads));
-            entry.0 += 1;
-            *entry
+        let (streak, mmio_reads_in_streak) = {
+            let tr = st.pc_hits.entry(addr).or_default();
+            if tr.streak == 0 || total_steps.saturating_sub(tr.last_step) > 64 {
+                tr.streak = 1;
+                tr.mmio_reads_in_streak = 0;
+                tr.last_mmio_reads = cur_mmio_reads;
+                tr.last_step = total_steps;
+            } else {
+                tr.streak += 1;
+                if cur_mmio_reads > tr.last_mmio_reads {
+                    tr.mmio_reads_in_streak += cur_mmio_reads - tr.last_mmio_reads;
+                }
+                tr.last_mmio_reads = cur_mmio_reads;
+                tr.last_step = total_steps;
+            }
+            (tr.streak, tr.mmio_reads_in_streak)
         };
-        if count > MMIO_POLL_THRESHOLD && cur_mmio_reads > mmio_reads_at_first_hit {
-            st.loop_pc = Some((addr, count));
-            st.stop_reason = Some(format!("MMIO polling loop detected @ 0x{addr:08x} ({count} hits)"));
+        if streak > MMIO_POLL_THRESHOLD && mmio_reads_in_streak > 100 {
+            st.loop_pc = Some((addr, streak));
+            st.stop_reason = Some(format!("MMIO polling loop detected @ 0x{addr:08x} ({streak} hits)"));
             let _ = uc.emu_stop();
             return;
         }
-        if count > CPU_SPIN_THRESHOLD {
-            st.loop_pc = Some((addr, count));
-            st.stop_reason = Some(format!("CPU spin loop detected @ 0x{addr:08x} ({count} hits)"));
+        if streak > CPU_SPIN_THRESHOLD {
+            st.loop_pc = Some((addr, streak));
+            st.stop_reason = Some(format!("CPU spin loop detected @ 0x{addr:08x} ({streak} hits)"));
             let _ = uc.emu_stop();
             return;
         }
 
         if st.burst_steps >= st.burst_limit {
             let _ = uc.emu_stop();
+            return;
+        }
+
+        if !st.in_handler && mmio.borrow().pendsv_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().pendsv_pending = false;
+                st.pending_exception = Some(14);
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler && total_steps % 20_000 == 0 && (mmio.borrow().nvic_iser0 & (1 << 2)) != 0 {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut()
+                    .regs
+                    .entry(0x4000_c100)
+                    .and_modify(|v| *v |= 0x4)
+                    .or_insert(0x4);
+                st.pending_exception = Some(18);
+                let _ = uc.emu_stop();
+            }
         }
     })
     .map_err(|e| anyhow!("add_code_hook failed: {e:?}"))?;
+    Ok(())
+}
+
+fn attach_intr_hook(uc: &mut Unicorn<'static, ()>, state: Rc<RefCell<HookState>>) -> Result<()> {
+    uc.add_intr_hook(move |uc, intno| {
+        let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0) as u32;
+        if (pc as u64 & 0xffff_ffe0) == 0xffff_ffe0 {
+            let _ = uc.emu_stop();
+            return;
+        }
+        let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0) as u32;
+        let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
+        let mut st = state.borrow_mut();
+        if st.rom_calls.len() < 256 {
+            st.rom_calls
+                .push(format!("[INTR] intno={intno} pc=0x{pc:08x} sp=0x{sp:08x} lr=0x{lr:08x}"));
+        }
+    })
+    .map_err(|e| anyhow!("add_intr_hook failed: {e:?}"))?;
     Ok(())
 }
 
@@ -217,6 +419,8 @@ impl EmulatorSession {
         let (mut uc, mmio) = setup_unicorn(&ota)?;
         uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
             .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
+        uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)
+            .map_err(|e| anyhow!("reg_write MSP failed: {e:?}"))?;
         uc.reg_write(RegisterARM::LR, 0xffff_ffff)
             .map_err(|e| anyhow!("reg_write LR failed: {e:?}"))?;
 
@@ -227,6 +431,7 @@ impl EmulatorSession {
             ..Default::default()
         }));
         attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio))?;
+        attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
         logs.push(format!(
             "[CPU] XIP mapped 0x{:08x}..0x{:08x} (file+0x006c), VTOR=0x{:08x}",
@@ -282,10 +487,79 @@ impl EmulatorSession {
             st.loop_pc = None;
         }
 
-        let start_pc = self.pc | 1;
-        let emu_res = self.uc.emu_start(start_pc, 0xffff_fffe, 0, max_steps);
+        let mut cur_pc = self.pc;
+        let mut emu_res = Ok(());
+        let mut exc_iters = 0usize;
+        loop {
+            let (remaining, already_stopped) = {
+                let st = self.hook_state.borrow();
+                (st.burst_limit.saturating_sub(st.burst_steps), st.stop_reason.is_some())
+            };
+            if remaining == 0 || already_stopped {
+                break;
+            }
+            emu_res = self.uc.emu_start(cur_pc | 1, 0xffff_fffe, 100_000, remaining);
+            cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(cur_pc);
 
-        let cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(self.pc);
+            let pending = self.hook_state.borrow_mut().pending_exception.take();
+            if let Some(exc_num) = pending {
+                exc_iters += 1;
+                if exc_iters > 2_000 {
+                    self.hook_state.borrow_mut().stop_reason = Some(format!(
+                        "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                    ));
+                    break;
+                }
+                let vtor = self.mmio.borrow().vtor;
+                match enter_exception(&mut self.uc, vtor, exc_num) {
+                    Ok(handler) => {
+                        if exc_iters <= 20 {
+                            self.hook_state.borrow_mut().rom_calls.push(format!(
+                                "[EXC] enter {exc_num} from 0x{cur_pc:08x} -> 0x{handler:08x}"
+                            ));
+                        }
+                        self.hook_state.borrow_mut().in_handler = true;
+                        cur_pc = handler;
+                        continue;
+                    }
+                    Err(e) => {
+                        emu_res = Err(unicorn_engine::unicorn_const::uc_error::EXCEPTION);
+                        self.push_log(format!("[FAULT] enter_exception({exc_num}): {e}"));
+                        break;
+                    }
+                }
+            }
+
+            if (cur_pc & 0xffff_ffe0) == 0xffff_ffe0 {
+                exc_iters += 1;
+                if exc_iters > 2_000 {
+                    self.hook_state.borrow_mut().stop_reason = Some(format!(
+                        "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                    ));
+                    break;
+                }
+                let lr_val = self.uc.reg_read(RegisterARM::LR).unwrap_or(cur_pc);
+                let exc_ret = if (lr_val & 0xffff_ffe0) == 0xffff_ffe0 { lr_val } else { cur_pc };
+                match handle_exc_return(&mut self.uc, exc_ret) {
+                    Ok(ret_pc) => {
+                        if exc_iters <= 20 {
+                            self.hook_state.borrow_mut().rom_calls.push(format!(
+                                "[EXC] ret 0x{cur_pc:08x} -> 0x{ret_pc:08x}"
+                            ));
+                        }
+                        self.hook_state.borrow_mut().in_handler = false;
+                        cur_pc = ret_pc;
+                        emu_res = Ok(());
+                        continue;
+                    }
+                    Err(e) => {
+                        self.push_log(format!("[FAULT] EXC_RETURN 0x{cur_pc:08x}: {e}"));
+                        break;
+                    }
+                }
+            }
+            break;
+        }
         self.pc = cur_pc;
 
         let (burst_steps, hook_stop, hook_loop, rom_calls) = {
@@ -444,8 +718,68 @@ fn execute_oneshot(
         ..Default::default()
     }));
     attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio))?;
+        attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
-    let emu_res = uc.emu_start(start_pc | 1, end_pc, 0, max_steps);
+    let mut cur_pc = start_pc;
+    let mut emu_res = Ok(());
+    let mut exc_iters = 0usize;
+    loop {
+        let (remaining, already_stopped) = {
+            let st = hook_state.borrow();
+            (st.burst_limit.saturating_sub(st.burst_steps), st.stop_reason.is_some())
+        };
+        if remaining == 0 || already_stopped {
+            break;
+        }
+        emu_res = uc.emu_start(cur_pc | 1, end_pc, 1_000_000, remaining);
+        cur_pc = uc.reg_read(RegisterARM::PC).unwrap_or(cur_pc);
+
+        let pending = hook_state.borrow_mut().pending_exception.take();
+        if let Some(exc_num) = pending {
+            exc_iters += 1;
+            if exc_iters > 2_000 {
+                hook_state.borrow_mut().stop_reason = Some(format!(
+                    "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                ));
+                break;
+            }
+            let vtor = mmio.borrow().vtor;
+            if let Ok(handler) = enter_exception(&mut uc, vtor, exc_num) {
+                if exc_iters <= 20 {
+                    let msg = format!("[EXC] enter {exc_num} from 0x{cur_pc:08x} -> 0x{handler:08x}");
+                    hook_state.borrow_mut().rom_calls.push(msg);
+                }
+                hook_state.borrow_mut().in_handler = true;
+                cur_pc = handler;
+                continue;
+            }
+            break;
+        }
+
+        if (cur_pc & 0xffff_ffe0) == 0xffff_ffe0 {
+            exc_iters += 1;
+            if exc_iters > 2_000 {
+                hook_state.borrow_mut().stop_reason = Some(format!(
+                    "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                ));
+                break;
+            }
+            let lr_val = uc.reg_read(RegisterARM::LR).unwrap_or(cur_pc);
+            let exc_ret = if (lr_val & 0xffff_ffe0) == 0xffff_ffe0 { lr_val } else { cur_pc };
+            if let Ok(ret_pc) = handle_exc_return(&mut uc, exc_ret) {
+                if exc_iters <= 20 {
+                    let msg = format!("[EXC] ret 0x{exc_ret:08x} -> 0x{ret_pc:08x}");
+                    hook_state.borrow_mut().rom_calls.push(msg);
+                }
+                hook_state.borrow_mut().in_handler = false;
+                cur_pc = ret_pc;
+                emu_res = Ok(());
+                continue;
+            }
+            break;
+        }
+        break;
+    }
     let mut stop_reason = hook_state
         .borrow()
         .stop_reason
@@ -470,10 +804,24 @@ fn execute_oneshot(
     let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
     let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0) as u32;
 
-    let (steps, loop_pc, rom_calls) = {
+    let (steps, loop_pc, rom_calls, recent_pcs) = {
         let mut hs = hook_state.borrow_mut();
-        (hs.burst_steps, hs.loop_pc, std::mem::take(&mut hs.rom_calls))
+        let mut pcs = Vec::with_capacity(8);
+        for i in 0..8 {
+            let p = hs.recent_pcs[(hs.recent_pc_idx + i) & 7];
+            if p != 0 {
+                pcs.push(p);
+            }
+        }
+        (
+            hs.burst_steps,
+            hs.loop_pc,
+            std::mem::take(&mut hs.rom_calls),
+            pcs,
+        )
     };
+    let lr_addr = (lr as u64 & !1).saturating_sub(8);
+    let lr_bytes = uc.mem_read_as_vec(lr_addr, 16).unwrap_or_default();
     let mut mm = mmio.borrow_mut();
     let auto_unblocks = std::mem::take(&mut mm.auto_events);
     Ok(RunReport {
@@ -489,6 +837,8 @@ fn execute_oneshot(
         loop_pc,
         rom_calls,
         auto_unblocks,
+        recent_pcs,
+        lr_bytes,
         top_reads: mm.top_reads(10),
         top_writes: mm.top_writes(10),
         recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
@@ -499,6 +849,8 @@ pub fn run_boot(ota: &OtaImage, max_steps: usize) -> Result<RunReport> {
     let (mut uc, mmio) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)
+        .map_err(|e| anyhow!("reg_write MSP failed: {e:?}"))?;
     uc.reg_write(RegisterARM::LR, 0xffff_ffff)
         .map_err(|e| anyhow!("reg_write LR failed: {e:?}"))?;
 
@@ -538,9 +890,23 @@ pub fn print_report(report: &RunReport) {
     if let Some((pc, count)) = report.loop_pc {
         println!("  Loop PC:     0x{pc:08x} ({count} iterations)");
     }
+    if report.stop_reason.contains("unicorn error") || report.stop_reason.contains("HardFault") {
+        if !report.recent_pcs.is_empty() {
+            let pcs: Vec<String> = report.recent_pcs.iter().map(|p| format!("0x{p:08x}")).collect();
+            println!("  Recent PCs:  {}", pcs.join(" -> "));
+        }
+        if !report.lr_bytes.is_empty() {
+            let hex: Vec<String> = report.lr_bytes.iter().map(|b| format!("{b:02x}")).collect();
+            println!("  Bytes @LR-8: {}", hex.join(""));
+        }
+    }
     if !report.rom_calls.is_empty() {
         println!("  Mask ROM calls ({}):", report.rom_calls.len());
-        for line in report.rom_calls.iter().take(16) {
+        let skip = report.rom_calls.len().saturating_sub(80);
+        if skip > 0 {
+            println!("    ... ({skip} earlier entries omitted) ...");
+        }
+        for line in report.rom_calls.iter().skip(skip) {
             println!("    {line}");
         }
     }
