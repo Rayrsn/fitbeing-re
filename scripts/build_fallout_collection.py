@@ -217,7 +217,47 @@ def paste_vault_boy_crt(bg_img: Image.Image, cx: float, cy: float, target_h: int
     bg_img.paste(vb_green, (px, py), vb_green)
 
 
-# ── 1. Krono Pip-Boy 3000 (Phosphor-Green CRT + Vault Mascot) ─────────────────
+def make_radar_sweep_hand(
+    radius: int,
+    trail_deg: float,
+    color: tuple[int, int, int],
+    *,
+    peak_alpha: int = 120,
+    beam_alpha: int = 230,
+) -> Image.Image:
+    """Create a square RGBA phosphor radar sweep hand (leading edge at 12 o'clock)."""
+    dim = radius * 2
+    yy, xx = np.mgrid[0:dim, 0:dim].astype(np.float32)
+    dx = xx - radius
+    dy = yy - radius
+    dist = np.sqrt(dx * dx + dy * dy)
+    # Angle measured counter-clockwise behind 12 o'clock (0..360)
+    ang = (np.degrees(np.arctan2(dy, dx)) + 90.0) % 360.0
+    behind = (360.0 - ang) % 360.0
+
+    in_r = dist <= (radius - 2.0)
+    fade_r = np.clip((radius - 2.0 - dist) / 2.0, 0.0, 1.0)
+    # Exponential phosphor decay wedge behind leading beam
+    wedge = (behind <= trail_deg) & in_r
+    alpha = np.zeros((dim, dim), dtype=np.float32)
+    alpha[wedge] = peak_alpha * np.exp(-behind[wedge] / (trail_deg * 0.36)) * fade_r[wedge]
+
+    # Bright leading radar beam along 12 o'clock axis (dx≈0, dy<0)
+    beam_mask = (np.abs(dx) <= 1.6) & (dy <= 0.0) & (dist <= (radius - 2.0))
+    alpha = np.maximum(alpha, beam_mask * beam_alpha)
+    # Center glowing dot
+    dot_mask = dist <= 4.5
+    alpha = np.maximum(alpha, dot_mask * 210.0)
+
+    rgba = np.zeros((dim, dim, 4), dtype=np.uint8)
+    rgba[:, :, 0] = color[0]
+    rgba[:, :, 1] = color[1]
+    rgba[:, :, 2] = color[2]
+    rgba[:, :, 3] = np.clip(alpha, 0, 255).astype(np.uint8)
+    return Image.fromarray(rgba, "RGBA")
+
+
+# ── 1. Krono Pip-Boy 3000 (Phosphor-Green CRT + Vault Mascot + Radar Sweep) ──
 
 def build_pipboy_green() -> dict[str, Any]:
     _, yy, r, _ = radial_coords()
@@ -232,6 +272,8 @@ def build_pipboy_green() -> dict[str, Any]:
     d = ImageDraw.Draw(img, "RGBA")
     grn = (34, 255, 102, 245)
     dim = (34, 255, 102, 90)
+    # Subtle outer radar reticle ring
+    d.ellipse([HC - 185 * SS, HC - 185 * SS, HC + 185 * SS, HC + 185 * SS], outline=(34, 255, 102, 42), width=int(1.4 * SS))
     # Top Pip-Boy tab bar
     f_tab = ImageFont.truetype(FONT_MONO, 14 * SS)
     tabs = [("STAT", 122, True), ("INV", 198, False), ("DATA", 270, False), ("MAP", 342, False)]
@@ -252,6 +294,8 @@ def build_pipboy_green() -> dict[str, Any]:
     d.text((340 * SS, 352 * SS), "RAD", font=f_lb, fill=grn, anchor="mm")
     bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
+    radar_hand = make_radar_sweep_hand(206, 42.0, (34, 255, 102), peak_alpha=72, beam_alpha=180)
+
     prev = bg.convert("RGBA")
     pd = ImageDraw.Draw(prev, "RGBA")
     pd.arc([10, 10, 456, 456], start=232, end=308, fill=(10, 42, 20, 255), width=6)
@@ -264,11 +308,13 @@ def build_pipboy_green() -> dict[str, Any]:
     pd.text((126, 322), "88%", font=fv, fill=grn, anchor="mm")
     pd.text((233, 322), "6420", font=fv, fill=grn, anchor="mm")
     pd.text((340, 322), "418", font=fv, fill=grn, anchor="mm")
+    paste_rotated(prev, radar_hand, 206, 206, 38)
 
     def assets(fw: Path):
         render_digits(fw / "Hr", "Hr", 52, 84, 72, grn, font_path=FONT_MONO, include_pct=False)
         render_digits(fw / "Sm", "Sm", 16, 24, 20, grn, font_path=FONT_MONO)
         render_weekdays(fw / "Week", 68, 24, 19, grn, grn, font_path=FONT_MONO)
+        radar_hand.save(fw / "Seconds_8888.png")
 
     items = [
         {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
@@ -280,6 +326,7 @@ def build_pipboy_green() -> dict[str, Any]:
         {"widget": "text", "type": "battery", "x": 92, "y": 310, "w": 68, "h": 24, "fontnum": 11, "font": "Sm", "unit_count": 10, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "step", "x": 189, "y": 310, "w": 88, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "calorie", "x": 300, "y": 310, "w": 80, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
+        pointer_item("second", "Seconds_8888.png", 412, 412, 206, 206, 38),
     ]
     fade = [
         {"widget": "text", "type": "hour", "x": 52, "y": 152, "w": 104, "h": 84, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
@@ -628,8 +675,94 @@ def build_vault_tec() -> dict[str, Any]:
     return package_face("Krono_VaultTec_01", "Krono Vault-Tec", 1, bg, prev, items, fade, ["Hr", "Mn", "Sm", "Week"], ["Hr", "Mn"], assets)
 
 
+# ── 7. Krono Pip-Boy Radar (Live 60s CRT Sonar Sweep Scope) ───────────────────
+
+def build_pipboy_radar() -> dict[str, Any]:
+    _, yy, r, _ = radial_coords()
+    scan = (np.sin(yy * 0.65) * 0.5 + 0.5) * 6.0
+    glow = np.exp(-r * r * 1.9)
+    rgb = np.zeros((HI, HI, 3), dtype=np.float32)
+    rgb[:, :, 0] = 2 + scan * 0.2
+    rgb[:, :, 1] = 18 + scan * 1.6 + 18 * glow
+    rgb[:, :, 2] = 7 + scan * 0.35
+    rgb[r > 0.992] = 0
+    img = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), "RGB")
+    d = ImageDraw.Draw(img, "RGBA")
+    grn = (34, 255, 102, 248)
+    ring_col = (34, 255, 102, 62)
+
+    # 4 concentric sonar range rings + crosshairs
+    for rad in (62, 114, 166, 214):
+        d.ellipse([HC - rad * SS, HC - rad * SS, HC + rad * SS, HC + rad * SS], outline=ring_col, width=int(1.6 * SS))
+    d.line([(20 * SS, HC), (446 * SS, HC)], fill=(34, 255, 102, 48), width=int(1.4 * SS))
+    d.line([(HC, 20 * SS), (HC, 446 * SS)], fill=(34, 255, 102, 48), width=int(1.4 * SS))
+
+    # Degree ticks around outer radar ring
+    for deg in range(0, 360, 6):
+        a = math.radians(deg - 90)
+        ca, sa = math.cos(a), math.sin(a)
+        r1 = (202 if deg % 30 == 0 else 208) * SS
+        d.line([(HC + ca * r1, HC + sa * r1), (HC + ca * 214 * SS, HC + sa * 214 * SS)], fill=grn if deg % 90 == 0 else (34, 255, 102, 115), width=int((2.4 if deg % 30 == 0 else 1.2) * SS))
+
+    # 3 glowing radar blips
+    for bx, by in [(152, 128), (348, 174), (312, 312)]:
+        d.ellipse([(bx - 10) * SS, (by - 10) * SS, (bx + 10) * SS, (by + 10) * SS], fill=(34, 255, 102, 60))
+        d.ellipse([(bx - 4.5) * SS, (by - 4.5) * SS, (bx + 4.5) * SS, (by + 4.5) * SS], fill=(180, 255, 198, 255))
+
+    # Real Vault Boy phosphor-green badge at top center
+    paste_vault_boy_crt(img, 233, 98, 86)
+
+    # Static colon on BG
+    d.text((HC, 218 * SS), ":", font=ImageFont.truetype(FONT_MONO, 84 * SS), fill=grn, anchor="mm")
+    f_lb = ImageFont.truetype(FONT_MONO, 14 * SS)
+    d.text((126 * SS, 366 * SS), "HP", font=f_lb, fill=grn, anchor="mm")
+    d.text((233 * SS, 366 * SS), "AP", font=f_lb, fill=grn, anchor="mm")
+    d.text((340 * SS, 366 * SS), "RAD", font=f_lb, fill=grn, anchor="mm")
+    bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
+
+    radar_hand = make_radar_sweep_hand(214, 62.0, (34, 255, 102), peak_alpha=128, beam_alpha=240)
+
+    prev = bg.convert("RGBA")
+    pd = ImageDraw.Draw(prev, "RGBA")
+    pd.arc([8, 8, 458, 458], start=232, end=308, fill=(10, 42, 20, 255), width=6)
+    pd.arc([8, 8, 458, 458], start=232, end=298, fill=grn, width=6)
+    fh = ImageFont.truetype(FONT_MONO, 84)
+    pd.text((148, 220), "10", font=fh, fill=grn, anchor="mm")
+    pd.text((318, 220), "09", font=fh, fill=grn, anchor="mm")
+    pd.text((233, 288), "MON 21", font=ImageFont.truetype(FONT_MONO, 20), fill=grn, anchor="mm")
+    fv = ImageFont.truetype(FONT_MONO, 20)
+    pd.text((126, 336), "88%", font=fv, fill=grn, anchor="mm")
+    pd.text((233, 336), "6420", font=fv, fill=grn, anchor="mm")
+    pd.text((340, 336), "418", font=fv, fill=grn, anchor="mm")
+    paste_rotated(prev, radar_hand, 214, 214, 54)
+
+    def assets(fw: Path):
+        render_digits(fw / "Hr", "Hr", 60, 92, 84, grn, font_path=FONT_MONO, include_pct=False)
+        render_digits(fw / "Sm", "Sm", 16, 24, 20, grn, font_path=FONT_MONO)
+        render_weekdays(fw / "Week", 68, 24, 19, grn, grn, font_path=FONT_MONO)
+        radar_hand.save(fw / "Seconds_8888.png")
+
+    items = [
+        {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
+        {"widget": "arc", "type": "battery", "x": 8, "y": 8, "w": 450, "h": 450, "start_angle": 232, "end_angle": 308, "fgcolor": "#22FF66", "bgcolor": "#0A2A14", "radius": 6, "arc_width": 6, "mode": 0},
+        {"widget": "text", "type": "hour", "x": 88, "y": 174, "w": 120, "h": 92, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "min", "x": 258, "y": 174, "w": 120, "h": 92, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "array", "type": "week", "x": 175, "y": 276, "w": 68, "h": 24, "count": 7, "array_img": "Week"},
+        {"widget": "text", "type": "day", "x": 249, "y": 276, "w": 36, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "battery", "x": 92, "y": 324, "w": 68, "h": 24, "fontnum": 11, "font": "Sm", "unit_count": 10, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "step", "x": 189, "y": 324, "w": 88, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "calorie", "x": 300, "y": 324, "w": 80, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
+        pointer_item("second", "Seconds_8888.png", 428, 428, 214, 214, 54),
+    ]
+    fade = [
+        {"widget": "text", "type": "hour", "x": 88, "y": 174, "w": 120, "h": 92, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "min", "x": 258, "y": 174, "w": 120, "h": 92, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+    ]
+    return package_face("Krono_PipRadar_01", "Krono Pip-Boy Radar", 1, bg, prev, items, fade, ["Hr", "Sm", "Week"], ["Hr"], assets)
+
+
 def main() -> None:
-    print("Building 6 Fallout-inspired Krono watch faces...")
+    print("Building 7 Fallout-inspired Krono watch faces...")
     results = [
         build_pipboy_green(),
         build_pipboy_amber(),
@@ -637,6 +770,7 @@ def main() -> None:
         build_power_armor(),
         build_nuka_cola(),
         build_vault_tec(),
+        build_pipboy_radar(),
     ]
 
     cell = 260
