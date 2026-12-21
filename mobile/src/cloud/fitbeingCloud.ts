@@ -140,6 +140,8 @@ export interface OnlineDial {
   type: number; // 1=regular, 2=analog/classic, 5=photo, 6=dynamic
   previewUrl: string;
   packageUrl: string;
+  category?: "custom" | "stock";
+  author?: string;
 }
 
 export interface LoginResult {
@@ -325,15 +327,21 @@ export async function fetchGitHubDials(
     const type = Number(item.type ?? 1);
     const folder = typeof item.folder === "string" ? item.folder : "";
     if (!item.hasZip || !item.hasPreview || !folder || type === 5) continue;
-    const zipName = folder.length > 4 ? folder.slice(4) : String(item.fileName ?? folder);
+    const category: "custom" | "stock" =
+      item.category === "custom" || folder.startsWith("custom/") ? "custom" : "stock";
+    const baseFolder = folder.includes("/") ? folder.slice(folder.lastIndexOf("/") + 1) : folder;
+    const fallbackZip = `${baseFolder.replace(/^\d+_/, "")}.zip`;
+    const zipFile = typeof item.zipFile === "string" && item.zipFile ? item.zipFile : fallbackZip;
     out.push({
       id: `gh-${item.id ?? folder}`,
       name: String(item.name ?? item.fileName ?? "Watch Face"),
-      fileName: String(item.fileName ?? zipName),
+      fileName: String(item.fileName ?? zipFile.replace(/\.zip$/i, "")),
       packageSizeKb: Number(item.packageSize ?? 0),
       type,
       previewUrl: `${rawBase}/${folder}/preview.png`,
-      packageUrl: `${rawBase}/${folder}/${zipName}.zip`,
+      packageUrl: `${rawBase}/${folder}/${zipFile}`,
+      category,
+      author: typeof item.author === "string" ? item.author : category === "custom" ? "Krono" : "Zeblaze / Creek",
     });
   }
   return out;

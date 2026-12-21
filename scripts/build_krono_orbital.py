@@ -17,9 +17,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OUT_FOLDER_NAME = "113_Krono_Orbital_01"
+OUT_FOLDER_NAME = "Krono_Orbital_01"
 DIAL_NAME = "Krono_Orbital_01"
-OUT_DIR = REPO_ROOT / "watchfaces" / OUT_FOLDER_NAME
+OUT_DIR = REPO_ROOT / "watchfaces" / "custom" / OUT_FOLDER_NAME
 FW_DIR = OUT_DIR / "extracted" / "firmware"
 
 SIZE = 466

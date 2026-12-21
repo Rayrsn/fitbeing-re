@@ -453,6 +453,7 @@ export function FacesGalleryScreen({
   const [authError, setAuthError] = useState("");
   const [refreshingStore, setRefreshingStore] = useState(false);
   const [storeFilter, setStoreFilter] = useState<"all" | 1 | 2 | 6>("all");
+  const [githubCategory, setGithubCategory] = useState<"all" | "custom" | "stock">("all");
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -468,8 +469,9 @@ export function FacesGalleryScreen({
 
   const installedNames = new Set(dials.map((d) => d.name.toLowerCase()));
 
-  const filterCatalog = (list: OnlineDial[]) =>
+  const filterCatalog = (list: OnlineDial[], catFilter?: "all" | "custom" | "stock") =>
     list.filter((d) => {
+      if (catFilter && catFilter !== "all" && (d.category ?? "stock") !== catFilter) return false;
       if (storeFilter !== "all" && d.type !== storeFilter) return false;
       if (search.trim()) {
         const q = search.trim().toLowerCase();
@@ -478,8 +480,10 @@ export function FacesGalleryScreen({
       return true;
     });
 
+  const customCount = githubDials.filter((d) => d.category === "custom").length;
+  const stockCount = githubDials.length - customCount;
   const filteredOnline = filterCatalog(onlineDials);
-  const filteredGitHub = filterCatalog(githubDials);
+  const filteredGitHub = filterCatalog(githubDials, githubCategory);
 
   const confirmDelete = (name: string) => {
     Alert.alert("Delete Watch Face", `Remove ${name} from watch storage?`, [
@@ -737,6 +741,35 @@ export function FacesGalleryScreen({
                 ) : null}
               </View>
 
+              <View style={styles.catFilterRow}>
+                {(
+                  [
+                    { key: "all", label: `All (${githubDials.length})`, icon: "layers-outline" },
+                    { key: "custom", label: `Created (${customCount})`, icon: "color-wand-outline" },
+                    { key: "stock", label: `Stock (${stockCount})`, icon: "albums-outline" },
+                  ] as const
+                ).map((c) => {
+                  const active = githubCategory === c.key;
+                  return (
+                    <TouchableOpacity
+                      key={c.key}
+                      activeOpacity={0.8}
+                      onPress={() => setGithubCategory(c.key)}
+                      style={[styles.catPill, active && styles.catPillActive]}
+                    >
+                      <Ionicons
+                        name={c.icon}
+                        size={13}
+                        color={active ? COLORS.ink : COLORS.inkSecondary}
+                      />
+                      <Text style={[styles.catText, active && styles.catTextActive]}>
+                        {c.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
               <View style={styles.filterRow}>
                 {STORE_FILTERS.map((f) => {
                   const active = storeFilter === f.key;
@@ -765,6 +798,7 @@ export function FacesGalleryScreen({
                   const isInstalled =
                     installedNames.has(`${d.fileName}.bin`.toLowerCase()) ||
                     installedNames.has(d.fileName.toLowerCase());
+                  const isCustom = d.category === "custom";
                   return (
                     <TouchableOpacity
                       key={d.id}
@@ -773,8 +807,19 @@ export function FacesGalleryScreen({
                       onPress={() => confirmInstall(d)}
                       style={[styles.faceGridItem, installProgress && { opacity: 0.55 }]}
                     >
-                      <View style={[styles.onlineThumbWrap, isInstalled && styles.onlineThumbInstalled]}>
+                      <View
+                        style={[
+                          styles.onlineThumbWrap,
+                          isCustom && styles.onlineThumbCustom,
+                          isInstalled && styles.onlineThumbInstalled,
+                        ]}
+                      >
                         <Image source={{ uri: d.previewUrl }} style={styles.onlineThumbImg} />
+                        {isCustom ? (
+                          <View style={styles.customBadge}>
+                            <Text style={styles.customBadgeText}>CUSTOM</Text>
+                          </View>
+                        ) : null}
                         {isInstalled ? (
                           <View style={styles.installedBadge}>
                             <Ionicons name="checkmark" size={11} color="#090A0C" />
@@ -1623,6 +1668,55 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: 8,
     marginBottom: 18,
+  },
+  catFilterRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 10,
+  },
+  catPill: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.06)",
+  },
+  catPillActive: {
+    backgroundColor: "rgba(59,130,246,0.16)",
+    borderColor: "rgba(59,130,246,0.5)",
+  },
+  catText: {
+    color: COLORS.inkSecondary,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  catTextActive: {
+    color: COLORS.ink,
+  },
+  onlineThumbCustom: {
+    borderColor: COLORS.blue,
+  },
+  customBadge: {
+    position: "absolute",
+    top: -4,
+    alignSelf: "center",
+    backgroundColor: COLORS.blue,
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: COLORS.bg,
+  },
+  customBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 8,
+    fontWeight: "800",
+    letterSpacing: 0.4,
   },
   filterPill: {
     flexDirection: "row",
