@@ -3,6 +3,7 @@ input/
 extracted/
 decompiled/
 evidence/
+watchfaces/
 
 # Raw captures may contain personal phone/notification data
 captures/
