@@ -1075,11 +1075,20 @@ pub fn print_report(report: &RunReport) {
             report.rom_calls.len(),
             dedup.len()
         );
-        let skip = dedup.len().saturating_sub(80);
+        let filtered: Vec<(String, usize)> = dedup
+            .into_iter()
+            .filter(|(l, _)| {
+                !l.contains("ADC read temperature error")
+                    && !l.contains("Temp comp err")
+                    && !l.contains("[pmu0][E][1003]")
+                    && !l.contains("[os][E][1104]")
+            })
+            .collect();
+        let skip = filtered.len().saturating_sub(80);
         if skip > 0 {
             println!("    ... ({skip} earlier entries omitted) ...");
         }
-        for (line, count) in dedup.iter().skip(skip) {
+        for (line, count) in filtered.iter().skip(skip) {
             if *count > 1 {
                 println!("    {line} (×{count})");
             } else {
