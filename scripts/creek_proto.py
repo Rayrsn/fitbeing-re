@@ -527,3 +527,77 @@ def decode_watch_dials(payload: bytes) -> dict[str, Any]:
         "active": parsed[14][0].decode("ascii", errors="replace") if 14 in parsed else "",
         "dials": dials,
     }
+
+
+SYNC_TYPE_NAMES: dict[int, str] = {
+    0: "heart_rate",
+    1: "stress",
+    2: "spo2",
+    3: "sleep",
+    4: "workout",
+    5: "activity",
+    6: "swimming",
+    7: "hrv",
+    8: "noise",
+    9: "body_energy",
+    10: "respiratory_rate",
+    11: "body_temperature",
+    12: "psp_sleep",
+    13: "af",
+    14: "ppg_af",
+    15: "core_temperature",
+    16: "second_spo2",
+    17: "activity_level",
+    18: "eda_stress",
+    19: "thermal_stress",
+    20: "effort",
+    21: "recover_rawdata",
+}
+SYNC_NAME_TO_TYPE: dict[str, int] = {v: k for k, v in SYNC_TYPE_NAMES.items()}
+
+
+def build_health_sync_head_payload(
+    sync_type: int,
+    *,
+    offset: int = 0,
+    start: bool = True,
+) -> bytes:
+    """protocol_health_sync_head (0x010e)."""
+    return (
+        pb_field_varint(1, 0 if start else 1)  # 0=START_SYNC, 1=END_SYNC
+        + pb_field_varint(2, int(sync_type))
+        + pb_field_varint(3, int(offset))
+    )
+
+
+def decode_health_sync_head_reply(payload: bytes) -> dict[str, Any]:
+    parsed = pb_decode(payload) or {}
+    st = parsed.get(2, [None])[0]
+    return {
+        "sync_operate": "START_SYNC" if parsed.get(1, [0])[0] == 0 else "END_SYNC",
+        "sync_type": st,
+        "sync_type_name": SYNC_TYPE_NAMES.get(st, str(st)) if isinstance(st, int) else None,
+        "data_offset": parsed.get(3, [0])[0],
+        "data_size": parsed.get(4, [0])[0],
+        "have_next": bool(parsed.get(5, [0])[0]),
+        "raw_fields": pb_pretty(payload),
+    }
+
+
+def build_health_realtime_payload(operate: int = OPERATE_INQUIRE) -> bytes:
+    """protocol_health_realtime_operate (0x0044)."""
+    return pb_field_varint(1, int(operate))
+
+
+def decode_health_realtime(payload: bytes) -> dict[str, Any]:
+    parsed = pb_decode(payload) or {}
+    return {
+        "operate": parsed.get(1, [None])[0],
+        "total_step": parsed.get(2, [0])[0],
+        "total_exercise_min": parsed.get(3, [0])[0],
+        "total_activity_calories": parsed.get(4, [0])[0],
+        "total_distance": parsed.get(5, [0])[0],
+        "spo2_value": parsed.get(6, [0])[0],
+        "hrv_value": parsed.get(7, [0])[0],
+        "stress_value": parsed.get(8, [0])[0],
+    }

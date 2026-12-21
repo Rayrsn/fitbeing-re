@@ -19,6 +19,8 @@ from creek_proto import (  # noqa: E402
     CMD_DISTURB,
     CMD_FIND_PHONE,
     CMD_HEALTH,
+    CMD_HEALTH_REALTIME,
+    CMD_HEALTH_SYNC,
     CMD_MESSAGE,
     CMD_MTU,
     CMD_SCREEN,
@@ -30,6 +32,7 @@ from creek_proto import (  # noqa: E402
     CMD_WEATHER,
     CREEK_RX_CHAR_UUID,
     CREEK_TX_CHAR_UUID,
+    SYNC_NAME_TO_TYPE,
     CreekFrame,
     FrameReassembler,
     build_alarm_set_payload,
@@ -38,11 +41,15 @@ from creek_proto import (  # noqa: E402
     build_disturb_set_payload,
     build_find_watch_payload,
     build_frame,
+    build_health_realtime_payload,
+    build_health_sync_head_payload,
     build_notify_push_payload,
     build_screen_set_payload,
     build_time_sync_payload,
     build_weather_push_payload,
     decode_device_info,
+    decode_health_realtime,
+    decode_health_sync_head_reply,
     decode_watch_dials,
     pb_pretty,
 )
@@ -53,6 +60,9 @@ COMMANDS: dict[str, tuple[int, str]] = {
     "table": (CMD_TABLE, "Read protocol function table"),
     "dials": (CMD_WATCH_DIAL, "List installed watch faces and free storage"),
     "health-sizes": (CMD_HEALTH, "Query pending health sync counts"),
+    "health-realtime": (CMD_HEALTH_REALTIME, "Read live steps, calories, SpO2, HRV, stress"),
+    "health-sync": (CMD_HEALTH_SYNC, "Request bulk health sync stream (0x010e)"),
+    "listen": (0, "Listen for unsolicited events (0x0010/0x001d/0x0044)"),
     "sports": (CMD_SPORT_TYPE, "Read supported sport modes"),
     "screen": (CMD_SCREEN, "Inquire screen brightness / duration / wrist-raise"),
     "alarms": (CMD_ALARM, "Inquire configured alarms"),
@@ -197,9 +207,120 @@ def format_frame(frame: CreekFrame) -> dict:
         out["data"] = decode_device_info(frame.payload)
     elif frame.cmd_id == CMD_WATCH_DIAL:
         out["data"] = decode_watch_dials(frame.payload)
+    elif frame.cmd_id == CMD_HEALTH_REALTIME:
+        out["data"] = decode_health_realtime(frame.payload)
+    elif frame.cmd_id == CMD_HEALTH_SYNC:
+        out["data"] = decode_health_sync_head_reply(frame.payload)
     else:
         out["data"] = pb_pretty(frame.payload) if frame.payload else {}
     return out
+
+
+def stream_frames(
+    mac: str,
+    *,
+    timeout: float = 30.0,
+    send_cmd: tuple[int, bytes] | None = None,
+    out_path: str | None = None,
+) -> list[dict]:
+    """Subscribe to 0x0002 notifications and collect all Creek frames until timeout."""
+    import dbus
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    dev_path = f"/org/bluez/hci0/dev_{mac.upper().replace(':', '_')}"
+    dev = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.bluez.Device1")
+
+    connected_here = False
+    try:
+        props = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.bluez.Device1")
+        _ = props
+        p_iface = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.freedesktop.DBus.Properties")
+        is_conn = bool(p_iface.Get("org.bluez.Device1", "Connected"))
+    except Exception:
+        is_conn = False
+
+    if not is_conn:
+        dev.ConnectProfile("00000ff0-0000-1000-8000-00805f9b34fb")
+        connected_here = True
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if find_char_path(bus, mac, CREEK_TX_CHAR_UUID) and find_char_path(bus, mac, CREEK_RX_CHAR_UUID):
+                break
+            time.sleep(0.25)
+
+    tx_path = find_char_path(bus, mac, CREEK_TX_CHAR_UUID)
+    rx_path = find_char_path(bus, mac, CREEK_RX_CHAR_UUID)
+    if not tx_path or not rx_path:
+        raise RuntimeError(f"Creek GATT characteristics (00000001/00000002) not found on {mac}.")
+
+    tx_char = dbus.Interface(bus.get_object("org.bluez", tx_path), "org.bluez.GattCharacteristic1")
+    rx_char = dbus.Interface(bus.get_object("org.bluez", rx_path), "org.bluez.GattCharacteristic1")
+
+    reassembler = FrameReassembler()
+    collected: list[dict] = []
+    loop = GLib.MainLoop()
+    fh = open(out_path, "a", encoding="utf-8") if out_path else None
+
+    def on_props_changed(iface, changed, invalidated, path=None):
+        if path != rx_path or iface != "org.bluez.GattCharacteristic1":
+            return
+        val = changed.get("Value")
+        if val is None:
+            return
+        frame = reassembler.feed(bytes(int(b) for b in val))
+        if not frame:
+            return
+        rec = format_frame(frame)
+        rec["ts"] = time.time()
+        collected.append(rec)
+        line = json.dumps(rec, ensure_ascii=False)
+        print(line, flush=True)
+        if fh:
+            fh.write(line + "\n")
+            fh.flush()
+
+    sig = bus.add_signal_receiver(
+        on_props_changed,
+        dbus_interface="org.freedesktop.DBus.Properties",
+        signal_name="PropertiesChanged",
+        path=rx_path,
+        path_keyword="path",
+    )
+
+    try:
+        rx_char.StartNotify()
+        if send_cmd is not None:
+            cmd_id, payload = send_cmd
+            for pkt in build_frame(cmd_id, payload, seq=1):
+                tx_char.WriteValue(
+                    dbus.Array([dbus.Byte(b) for b in pkt], signature="y"),
+                    {"type": dbus.String("command")},
+                )
+                time.sleep(0.05)
+
+        def on_timeout():
+            loop.quit()
+            return False
+
+        GLib.timeout_add(int(timeout * 1000), on_timeout)
+        loop.run()
+    finally:
+        sig.remove()
+        if fh:
+            fh.close()
+        try:
+            rx_char.StopNotify()
+        except Exception:
+            pass
+        if connected_here:
+            try:
+                dev.Disconnect()
+            except Exception:
+                pass
+    return collected
 
 
 def _parse_bool(val: str | None) -> bool | None:
@@ -261,6 +382,10 @@ def main() -> None:
     parser.add_argument("--content", default="Hello from creek_ble.py", help="Notification body")
     parser.add_argument("--app-name", default="FitBeing", help="Source app name")
     parser.add_argument("--remind-type", type=int, default=0, help="message_remind_type enum")
+    # health-sync / listen options
+    parser.add_argument("--sync-type", default="activity", help="Sync type name or int (e.g. heart_rate, activity, sleep, 5)")
+    parser.add_argument("--offset", type=int, default=0, help="Health sync byte offset")
+    parser.add_argument("--out", help="Optional JSONL output file for health-sync / listen")
     cli = parser.parse_args()
 
     payload = b""
@@ -328,6 +453,33 @@ def main() -> None:
                 app_name=cli.app_name,
                 remind_type=cli.remind_type,
             )
+        elif cli.command == "health-realtime":
+            payload = build_health_realtime_payload()
+        elif cli.command == "health-sync":
+            st = (
+                int(cli.sync_type)
+                if str(cli.sync_type).isdigit()
+                else SYNC_NAME_TO_TYPE.get(cli.sync_type.lower())
+            )
+            if st is None:
+                parser.error(f"Unknown --sync-type {cli.sync_type!r}; choose from {sorted(SYNC_NAME_TO_TYPE)}")
+            payload = build_health_sync_head_payload(st, offset=cli.offset, start=True)
+
+    if cli.command == "listen" and not cli.dry_run:
+        try:
+            stream_frames(cli.mac, timeout=cli.timeout, out_path=cli.out)
+        except Exception as exc:
+            print(f"BLE error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if cli.command == "health-sync" and not cli.dry_run:
+        try:
+            stream_frames(cli.mac, timeout=cli.timeout, send_cmd=(cmd_id, payload), out_path=cli.out)
+        except Exception as exc:
+            print(f"BLE error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
 
     if cli.dry_run:
         packets = build_frame(cmd_id, payload, seq=1)

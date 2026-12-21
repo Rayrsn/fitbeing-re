@@ -152,6 +152,26 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             requires_confirm=True,
         ),
         ToolAction(
+            key="ble_health_realtime",
+            title="BLE: Live Health Snapshot (0x0044)",
+            description="Read live steps, calories, distance, SpO2, HRV, stress.",
+            command=["python3", str(SCRIPTS_DIR / "creek_ble.py"), "health-realtime", "--mac", cfg.watch_mac],
+            requires_confirm=True,
+        ),
+        ToolAction(
+            key="ble_health_sync_dry",
+            title="BLE Dry-Run: Health Sync Head (0x010e)",
+            description="Preview START_SYNC request frame for activity records.",
+            command=[
+                "python3",
+                str(SCRIPTS_DIR / "creek_ble.py"),
+                "health-sync",
+                "--sync-type",
+                "activity",
+                "--dry-run",
+            ],
+        ),
+        ToolAction(
             key="ble_table",
             title="BLE: Read Function Table (0x001e)",
             description="Read supported capability entries reported by the watch.",
