@@ -4,6 +4,7 @@ mod mmio;
 mod ota;
 mod rom;
 mod ui;
+mod watchface;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -51,6 +52,9 @@ enum Commands {
     Ui {
         /// Path to .ota firmware image
         ota: PathBuf,
+        /// Optional path to a watch face directory (defaults to stock Dynamic 1 / bymm_1023_03)
+        #[arg(long)]
+        face: Option<PathBuf>,
     },
 }
 
@@ -124,8 +128,8 @@ fn main() -> Result<()> {
             let report = cpu::run_function(&img, addr_val, &parsed_args, max_steps)?;
             cpu::print_report(&report);
         }
-        Commands::Ui { ota: path } => {
-            ui::launch_ui(path)?;
+        Commands::Ui { ota: path, face } => {
+            ui::launch_ui(path, face)?;
         }
     }
     Ok(())

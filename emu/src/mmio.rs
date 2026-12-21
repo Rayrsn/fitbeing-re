@@ -19,6 +19,7 @@ pub struct MmioState {
     pub auto_unblock: bool,
     pub pendsv_pending: bool,
     pub pmuadc_irq_pending: bool,
+    pub timer0_irq_pending: bool,
     pub vtor: u64,
     pub nvic_iser0: u32,
     pub fb_addr: Option<u64>,

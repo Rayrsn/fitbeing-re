@@ -1,13 +1,16 @@
-use crate::cpu::EmulatorSession;
+use crate::cpu::{BootStage, EmulatorSession};
 use crate::flash::Slot;
 use crate::mmio::describe_addr;
 use crate::ota::OtaImage;
+use crate::watchface::{WatchFaceManager, FACE_SIZE};
 use anyhow::{anyhow, Result};
+use chrono::{Local, Timelike};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
@@ -25,23 +28,39 @@ struct KronoEmuApp {
     override_status: String,
     fb_texture: Option<TextureHandle>,
     last_fb_frame: usize,
+    face_mgr: WatchFaceManager,
+    face_texture: Option<TextureHandle>,
+    last_face_key: (usize, bool, u32, u32),
     show_hud_overlay: bool,
+    aod_dimmed: bool,
+    battery_pct: u8,
+    boot_started_at: Instant,
+    display_ready_at: Option<Instant>,
 }
 
 impl KronoEmuApp {
-    fn new(ota_path: PathBuf) -> Result<Self> {
+    fn new(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<Self> {
         let ota = OtaImage::from_file(&ota_path)?;
-        let session = EmulatorSession::new(ota)?;
+        let mut session = EmulatorSession::new(ota)?;
+        session.running = session.boot_ok;
+        let face_mgr = WatchFaceManager::discover(&ota_path, explicit_face.as_deref());
         Ok(Self {
             session,
             ota_path,
-            active_tab: RightTab::BootloaderFlash,
+            active_tab: RightTab::BootConsole,
             override_addr: String::from("0x40000000"),
             override_val: String::from("0x00000001"),
             override_status: String::new(),
             fb_texture: None,
             last_fb_frame: 0,
-            show_hud_overlay: true,
+            face_mgr,
+            face_texture: None,
+            last_face_key: (usize::MAX, false, 99, 99),
+            show_hud_overlay: false,
+            aod_dimmed: false,
+            battery_pct: 78,
+            boot_started_at: Instant::now(),
+            display_ready_at: None,
         })
     }
 
@@ -58,27 +77,149 @@ impl KronoEmuApp {
         ctx.set_visuals(visuals);
     }
 
-    fn draw_watch_bezel(&self, ui: &mut egui::Ui) {
+    fn refresh_face_texture(&mut self, ctx: &egui::Context) {
+        let now = Local::now();
+        let key = (
+            self.face_mgr.selected_idx,
+            self.aod_dimmed,
+            now.hour(),
+            now.minute(),
+        );
+        if key != self.last_face_key || self.face_texture.is_none() {
+            let rgba = self
+                .face_mgr
+                .render_frame_rgba(self.aod_dimmed, self.battery_pct);
+            let img = ColorImage::from_rgba_unmultiplied([FACE_SIZE, FACE_SIZE], &rgba);
+            self.face_texture = Some(ctx.load_texture("watch_face", img, TextureOptions::LINEAR));
+            self.last_face_key = key;
+        }
+    }
+
+    fn draw_boot_splash(&self, p: &egui::Painter, center: Pos2, screen_r: f32) {
+        let (stage_label, target_prog) = match self.session.boot_stage {
+            BootStage::Bootloader => ("Verifying OTA 0xdeebeefa…", 0.18_f32),
+            BootStage::ZephyrInit => ("Booting Zephyr OS…", 0.52_f32),
+            BootStage::KernelReady => ("Initializing Display & GPU…", 0.84_f32),
+            BootStage::DisplayReady => ("Starting Watch Face…", 1.0_f32),
+            BootStage::Faulted => ("Boot Halted", 0.0_f32),
+        };
+        let step_prog = (self.session.total_steps as f32 / 3_500_000.0).clamp(0.0, 1.0);
+        let prog = target_prog.max(step_prog * 0.92).clamp(0.08, 1.0);
+
+        // Subtle track ring
+        p.circle_stroke(
+            center,
+            screen_r - 12.0,
+            Stroke::new(3.0_f32, Color32::from_rgb(24, 30, 38)),
+        );
+
+        // Smooth emerald arc representing real boot progress
+        let arc_steps = (prog * 64.0).max(2.0) as usize;
+        let start_angle = -std::f32::consts::FRAC_PI_2;
+        let span = prog * std::f32::consts::TAU;
+        let pts: Vec<Pos2> = (0..=arc_steps)
+            .map(|i| {
+                let t = i as f32 / arc_steps as f32;
+                let a = start_angle + t * span;
+                Pos2::new(
+                    center.x + a.cos() * (screen_r - 12.0),
+                    center.y + a.sin() * (screen_r - 12.0),
+                )
+            })
+            .collect();
+        if pts.len() >= 2 {
+            p.add(egui::Shape::line(
+                pts,
+                Stroke::new(3.5_f32, Color32::from_rgb(52, 211, 153)),
+            ));
+        }
+
+        // Authentic Zeblaze / Kriki OS first-boot wordmark
+        p.text(
+            Pos2::new(center.x, center.y - 26.0),
+            Align2::CENTER_CENTER,
+            "ZEBLAZE",
+            FontId::proportional(28.0),
+            Color32::from_rgb(241, 245, 249),
+        );
+        p.text(
+            Pos2::new(center.x, center.y + 8.0),
+            Align2::CENTER_CENTER,
+            "KRIKI OS · V1.0.6",
+            FontId::monospace(11.5),
+            Color32::from_rgb(217, 255, 116),
+        );
+        p.text(
+            Pos2::new(center.x, center.y + 52.0),
+            Align2::CENTER_CENTER,
+            stage_label,
+            FontId::monospace(11.0),
+            Color32::from_rgb(148, 163, 184),
+        );
+        p.text(
+            Pos2::new(center.x, center.y + 74.0),
+            Align2::CENTER_CENTER,
+            format!("{} steps · 0x{:08x}", self.session.total_steps, self.session.pc as u32),
+            FontId::monospace(9.5),
+            Color32::from_rgb(100, 116, 139),
+        );
+    }
+
+    fn draw_watch_bezel(&mut self, ui: &mut egui::Ui) {
         let desired = Vec2::new(370.0, 380.0);
         let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
         let p = ui.painter_at(rect);
         let center = rect.center();
 
-        // Outer metallic crown at ~2 o'clock
+        // Outer metallic crown at ~2 o'clock (clickable: toggle AOD dim)
         let crown_pos = Pos2::new(center.x + 178.0, center.y - 44.0);
         let crown_rect = Rect::from_center_size(crown_pos, Vec2::new(18.0, 42.0));
-        p.rect_filled(crown_rect, CornerRadius::same(5), Color32::from_rgb(95, 104, 118));
+        let crown_resp = ui.interact(
+            crown_rect.expand(4.0),
+            ui.id().with("watch_crown"),
+            Sense::click(),
+        );
+        if crown_resp.clicked() {
+            self.aod_dimmed = !self.aod_dimmed;
+        }
+        p.rect_filled(
+            crown_rect,
+            CornerRadius::same(5),
+            if crown_resp.hovered() {
+                Color32::from_rgb(122, 132, 148)
+            } else {
+                Color32::from_rgb(95, 104, 118)
+            },
+        );
         p.rect_stroke(
             crown_rect,
             CornerRadius::same(5),
             Stroke::new(1.5_f32, Color32::from_rgb(160, 172, 188)),
             StrokeKind::Middle,
         );
+        crown_resp.on_hover_text("Crown: Toggle Always-On Display (AOD) dim");
 
-        // Side button at ~4 o'clock
+        // Side button at ~4 o'clock (clickable: toggle HUD overlay)
         let btn_pos = Pos2::new(center.x + 174.0, center.y + 62.0);
         let btn_rect = Rect::from_center_size(btn_pos, Vec2::new(12.0, 32.0));
-        p.rect_filled(btn_rect, CornerRadius::same(4), Color32::from_rgb(150, 48, 48));
+        let btn_resp = ui.interact(
+            btn_rect.expand(4.0),
+            ui.id().with("watch_side_btn"),
+            Sense::click(),
+        );
+        if btn_resp.clicked() {
+            self.show_hud_overlay = !self.show_hud_overlay;
+        }
+        p.rect_filled(
+            btn_rect,
+            CornerRadius::same(4),
+            if btn_resp.hovered() {
+                Color32::from_rgb(190, 62, 62)
+            } else {
+                Color32::from_rgb(150, 48, 48)
+            },
+        );
+        btn_resp.on_hover_text("Side Button: Toggle CPU/MMIO HUD overlay");
 
         // Metallic watch bezel rings
         p.circle_filled(center, 180.0, Color32::from_rgb(38, 43, 52));
@@ -88,9 +229,15 @@ impl KronoEmuApp {
 
         // AMOLED circular screen (466x466 virtual display scaled down)
         let screen_r = 158.0;
-        p.circle_filled(center, screen_r, Color32::from_rgb(2, 4, 8));
+        p.circle_filled(center, screen_r, Color32::BLACK);
+
+        let splash_elapsed = self.boot_started_at.elapsed() >= Duration::from_millis(850);
+        let show_face = self.session.boot_ok
+            && self.session.boot_stage == BootStage::DisplayReady
+            && splash_elapsed;
 
         if let Some(tex) = &self.fb_texture {
+            // Priority 1: Real firmware PSRAM framebuffer
             let fb_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
             p.image(
                 tex.id(),
@@ -98,10 +245,30 @@ impl KronoEmuApp {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+        } else if show_face {
+            // Priority 3: Authentic default watch face (Dynamic 1) after [GPU] power on
+            if let Some(tex) = &self.face_texture {
+                let fade = self
+                    .display_ready_at
+                    .map(|t| (t.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                let tint = Color32::from_white_alpha((fade * 255.0) as u8);
+                let fb_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
+                p.image(
+                    tex.id(),
+                    fb_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    tint,
+                );
+            }
+        } else if self.session.boot_ok && self.session.boot_stage != BootStage::Faulted {
+            // Priority 2: Authentic Zeblaze / Kriki OS boot splash
+            self.draw_boot_splash(&p, center, screen_r);
         }
 
-        let booted = self.session.logs.iter().any(|l| l.contains("uart:~$"));
-        let accent = if !self.session.boot_ok {
+        let booted = self.session.boot_stage >= BootStage::KernelReady
+            && self.session.boot_stage != BootStage::Faulted;
+        let accent = if !self.session.boot_ok || self.session.boot_stage == BootStage::Faulted {
             Color32::from_rgb(248, 113, 113)
         } else if self.session.loop_pc.is_some() {
             Color32::from_rgb(251, 191, 36)
@@ -113,17 +280,18 @@ impl KronoEmuApp {
             Color32::from_rgb(96, 165, 250)
         };
 
-        // Subtle boot progress / pulse ring inside AMOLED
-        p.circle_stroke(center, screen_r - 6.0, Stroke::new(2.5_f32, accent));
-
-        if self.fb_texture.is_some() && !self.show_hud_overlay {
+        let force_hud = !self.session.boot_ok || self.session.boot_stage == BootStage::Faulted;
+        if !self.show_hud_overlay && !force_hud {
             return;
         }
-        if self.fb_texture.is_some() {
+
+        // Subtle ring & dimmed backdrop when diagnostic HUD overlay is active
+        p.circle_stroke(center, screen_r - 2.0, Stroke::new(2.0_f32, accent));
+        if self.fb_texture.is_some() || show_face {
             p.circle_filled(
                 center,
-                screen_r - 8.0,
-                Color32::from_rgba_unmultiplied(2, 4, 8, 120),
+                screen_r - 3.0,
+                Color32::from_rgba_unmultiplied(2, 4, 8, 168),
             );
         }
 
@@ -150,13 +318,14 @@ impl KronoEmuApp {
             },
         );
 
-        // Main status headline
         let headline = if !self.session.boot_ok {
             "BOOT REJECTED"
         } else if self.session.loop_pc.is_some() {
             "POLL STALL"
         } else if self.session.stop_reason.is_some() {
             "CPU HALTED"
+        } else if self.session.boot_stage == BootStage::DisplayReady {
+            "DISPLAY READY"
         } else if booted {
             "OS BOOTED"
         } else if self.session.running {
@@ -174,8 +343,13 @@ impl KronoEmuApp {
             accent,
         );
 
-        // Brand subtitle
-        let subtitle = if booted {
+        let subtitle = if self.session.boot_stage == BootStage::DisplayReady {
+            if self.fb_texture.is_some() {
+                "LVGL PSRAM Framebuffer"
+            } else {
+                "GPU On · Watch Face Compositor"
+            }
+        } else if booted {
             "Zephyr OS · uart:~$"
         } else {
             "Kriki OS · ATS3085S (466×466)"
@@ -188,7 +362,6 @@ impl KronoEmuApp {
             Color32::from_rgb(148, 163, 184),
         );
 
-        // Live CPU telemetry on watch face
         let regs = self.session.regs();
         let sp = regs[13];
         let pc = self.session.pc as u32;
@@ -207,17 +380,18 @@ impl KronoEmuApp {
             Color32::from_rgb(148, 163, 184),
         );
 
-        // Steps & MMIO pulse
         let mmio_ops = self.session.total_mmio_ops();
         p.text(
             Pos2::new(center.x, center.y + 68.0),
             Align2::CENTER_CENTER,
-            format!("STEPS {}  ·  MMIO {}", self.session.total_steps, mmio_ops),
-            FontId::monospace(11.5),
+            format!(
+                "STEPS {}  ·  MMIO {}  ·  WFI {}",
+                self.session.total_steps, mmio_ops, self.session.idle_wfi_hits
+            ),
+            FontId::monospace(10.5),
             Color32::from_rgb(125, 211, 252),
         );
 
-        // Stop reason / fault banner at bottom of watch screen
         if let Some(reason) = &self.session.stop_reason {
             let short = if reason.len() > 38 {
                 format!("{}…", &reason[..37])
@@ -235,7 +409,12 @@ impl KronoEmuApp {
             p.text(
                 Pos2::new(center.x, center.y + 102.0),
                 Align2::CENTER_CENTER,
-                format!("HW {} (0x{:04x}) · {} B", self.session.ota.dev_id, self.session.ota.dev_id, self.session.ota.raw.len()),
+                format!(
+                    "HW {} (0x{:04x}) · {} B",
+                    self.session.ota.dev_id,
+                    self.session.ota.dev_id,
+                    self.session.ota.raw.len()
+                ),
                 FontId::monospace(10.0),
                 Color32::from_rgb(100, 116, 139),
             );
@@ -455,22 +634,56 @@ impl KronoEmuApp {
 impl eframe::App for KronoEmuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.session.running {
-            let _ = self.session.step_n(25_000);
-            ctx.request_repaint();
+            if self.session.boot_stage != BootStage::DisplayReady {
+                let _ = self.session.step_n(120_000);
+                ctx.request_repaint();
+            } else {
+                let _ = self.session.step_n(4_000);
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
+        if self.session.boot_stage == BootStage::DisplayReady && self.display_ready_at.is_none() {
+            self.display_ready_at = Some(Instant::now());
+        }
+        if let Some(t) = self.display_ready_at {
+            if t.elapsed() < Duration::from_millis(450) {
+                ctx.request_repaint();
+            }
         }
 
         let (fb_addr, fb_frame) = self.session.fb_info();
         if fb_addr.is_some() && (fb_frame != self.last_fb_frame || self.fb_texture.is_none()) {
-            if let Some(rgba) = self.session.read_framebuffer_rgba(466, 466) {
-                let img = ColorImage::from_rgba_unmultiplied([466, 466], &rgba);
+            if let Some(rgba) = self.session.read_framebuffer_rgba(FACE_SIZE, FACE_SIZE) {
+                let img = ColorImage::from_rgba_unmultiplied([FACE_SIZE, FACE_SIZE], &rgba);
                 self.fb_texture = Some(ctx.load_texture("watch_fb", img, TextureOptions::LINEAR));
                 self.last_fb_frame = fb_frame;
             }
         }
 
+        self.refresh_face_texture(ctx);
+
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Krono Virtual Watch");
+                ui.separator();
+                let stage_str = match self.session.boot_stage {
+                    BootStage::Bootloader => "Bootloader",
+                    BootStage::ZephyrInit => "Zephyr OS Booting",
+                    BootStage::KernelReady => "Kernel Ready (uart:~$)",
+                    BootStage::DisplayReady => "Display Ready ([GPU] power on)",
+                    BootStage::Faulted => "Faulted",
+                };
+                ui.colored_label(
+                    if self.session.boot_stage == BootStage::DisplayReady {
+                        Color32::from_rgb(52, 211, 153)
+                    } else if self.session.boot_stage == BootStage::Faulted {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Color32::from_rgb(125, 211, 252)
+                    },
+                    stage_str,
+                );
                 ui.separator();
                 ui.label(egui::RichText::new(self.ota_path.display().to_string()).monospace().small());
             });
@@ -482,9 +695,9 @@ impl eframe::App for KronoEmuApp {
             .show(ctx, |ui| {
                 ui.add_space(16.0);
                 self.draw_watch_bezel(ui);
-                ui.add_space(14.0);
-                ui.separator();
                 ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     let run_label = if self.session.running { "⏸ Pause" } else { "▶ Run" };
@@ -509,23 +722,54 @@ impl eframe::App for KronoEmuApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_sized([250.0, 30.0], egui::Button::new("↺ Reset Emulator")).clicked() {
+                    if ui.add_sized([220.0, 30.0], egui::Button::new("↺ Reboot Watch")).clicked() {
                         let _ = self.session.reset();
+                        self.session.running = self.session.boot_ok;
                         self.fb_texture = None;
                         self.last_fb_frame = 0;
+                        self.boot_started_at = Instant::now();
+                        self.display_ready_at = None;
                     }
                     ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay");
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Watch Face:");
+                    let selected_label = self.face_mgr.active_label().to_string();
+                    let mut next_idx = self.face_mgr.selected_idx;
+                    egui::ComboBox::from_id_salt("watch_face_combo")
+                        .width(265.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (i, face) in self.face_mgr.faces.iter().enumerate() {
+                                ui.selectable_value(&mut next_idx, i, &face.label);
+                            }
+                        });
+                    if next_idx != self.face_mgr.selected_idx {
+                        self.face_mgr.select(next_idx);
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.aod_dimmed, "AOD Dim");
+                    ui.add_space(12.0);
+                    ui.weak("Crown: AOD · Side Btn: HUD");
+                });
+
+                ui.add_space(10.0);
                 ui.weak(format!(
                     "Reset: 0x{:08x}  |  Initial SP: 0x{:08x}",
                     self.session.ota.vectors.reset_handler, self.session.ota.vectors.initial_sp
                 ));
                 ui.weak(format!(
-                    "VTOR:  0x10000200  |  Entry: {} ({} B)",
-                    self.session.ota.entry0_name, self.session.ota.entry0_size
+                    "Steps: {}  |  Idle WFI ticks: {}",
+                    self.session.total_steps, self.session.idle_wfi_hits
                 ));
+                if self.fb_texture.is_none() {
+                    ui.weak("Face rendered from watchface sprites (OTA lacks /NOR:A).");
+                }
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -555,12 +799,12 @@ fn parse_hex_or_dec(s: &str) -> Result<u64> {
     }
 }
 
-pub fn launch_ui(ota_path: PathBuf) -> Result<()> {
-    let app = KronoEmuApp::new(ota_path)?;
+pub fn launch_ui(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<()> {
+    let app = KronoEmuApp::new(ota_path, explicit_face)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([960.0, 640.0]),
         ..Default::default()
     };
     eframe::run_native(

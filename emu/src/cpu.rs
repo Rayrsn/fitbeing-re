@@ -29,6 +29,15 @@ const MMIO_POLL_THRESHOLD: usize = 5_000;
 const CPU_SPIN_THRESHOLD: usize = 500_000;
 const MAX_LOGS: usize = 300;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BootStage {
+    Bootloader,
+    ZephyrInit,
+    KernelReady,
+    DisplayReady,
+    Faulted,
+}
+
 #[derive(Debug)]
 pub struct RunReport {
     pub steps: usize,
@@ -362,6 +371,17 @@ fn attach_code_hook(
                 return;
             }
         }
+        if !st.in_handler && mmio.borrow().timer0_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().timer0_irq_pending = false;
+                st.pending_exception = Some(18);
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
         if !st.in_handler
             && total_steps >= 1_850_000
             && total_steps % 50_000 == 0
@@ -410,6 +430,8 @@ pub struct EmulatorSession {
     pub staged_slot: Option<Slot>,
     pub boot_checks: Vec<(&'static str, bool, String)>,
     pub boot_ok: bool,
+    pub boot_stage: BootStage,
+    pub idle_wfi_hits: usize,
     pub total_steps: usize,
     pub pc: u64,
     pub stop_reason: Option<String>,
@@ -482,6 +504,8 @@ impl EmulatorSession {
             staged_slot,
             boot_checks,
             boot_ok,
+            boot_stage: BootStage::Bootloader,
+            idle_wfi_hits: 0,
             total_steps: 0,
             pc: reset,
             stop_reason: None,
@@ -495,7 +519,21 @@ impl EmulatorSession {
         })
     }
 
+    fn update_boot_stage(&mut self, line: &str) {
+        if self.boot_stage == BootStage::Faulted {
+            return;
+        }
+        if line.contains("Booting Zephyr OS") && self.boot_stage < BootStage::ZephyrInit {
+            self.boot_stage = BootStage::ZephyrInit;
+        } else if line.contains("uart:~$") && self.boot_stage < BootStage::KernelReady {
+            self.boot_stage = BootStage::KernelReady;
+        } else if line.contains("[GPU] power on") && self.boot_stage < BootStage::DisplayReady {
+            self.boot_stage = BootStage::DisplayReady;
+        }
+    }
+
     fn push_log(&mut self, line: String) {
+        self.update_boot_stage(&line);
         if self.logs.len() >= MAX_LOGS {
             self.logs.remove(0);
         }
@@ -530,7 +568,7 @@ impl EmulatorSession {
             if remaining == 0 || already_stopped {
                 break;
             }
-            emu_res = self.uc.emu_start(cur_pc | 1, 0xffff_fffe, 100_000, remaining);
+            emu_res = self.uc.emu_start(cur_pc | 1, 0xffff_fffe, 0, remaining);
             cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(cur_pc);
 
             let pending = self.hook_state.borrow_mut().pending_exception.take();
@@ -599,8 +637,39 @@ impl EmulatorSession {
                 let was_wfi = self.uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
                     && insn == [0x30, 0xbf];
                 let in_handler = self.hook_state.borrow().in_handler;
+                let primask = self.uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+                let basepri = self.uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
                 let timer_enabled = (self.mmio.borrow().nvic_iser0 & (1 << 2)) != 0;
-                if (was_wfi || !in_handler) && timer_enabled {
+                if was_wfi && !in_handler && timer_enabled {
+                    let display_ready = self.boot_stage == BootStage::DisplayReady
+                        || self
+                            .hook_state
+                            .borrow()
+                            .rom_calls
+                            .iter()
+                            .any(|l| l.contains("[GPU] power on"));
+                    if display_ready {
+                        self.idle_wfi_hits += 1;
+                        let vtor = {
+                            let mut mm = self.mmio.borrow_mut();
+                            mm.advance_timer(32_000);
+                            mm.regs
+                                .entry(0x4000_c100)
+                                .and_modify(|v| *v |= 0x4)
+                                .or_insert(0x4);
+                            if primask != 0 || basepri != 0 {
+                                mm.timer0_irq_pending = true;
+                            }
+                            mm.vtor
+                        };
+                        if primask == 0 && basepri == 0 {
+                            if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                                self.hook_state.borrow_mut().in_handler = true;
+                                cur_pc = handler;
+                            }
+                        }
+                        break;
+                    }
                     exc_iters += 1;
                     if exc_iters > 20_000 {
                         self.hook_state.borrow_mut().stop_reason = Some(format!(
@@ -615,11 +684,18 @@ impl EmulatorSession {
                             .entry(0x4000_c100)
                             .and_modify(|v| *v |= 0x4)
                             .or_insert(0x4);
+                        if primask != 0 || basepri != 0 {
+                            mm.timer0_irq_pending = true;
+                        }
                         mm.vtor
                     };
-                    if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
-                        self.hook_state.borrow_mut().in_handler = true;
-                        cur_pc = handler;
+                    if primask == 0 && basepri == 0 {
+                        if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                            self.hook_state.borrow_mut().in_handler = true;
+                            cur_pc = handler;
+                            continue;
+                        }
+                    } else {
                         continue;
                     }
                 }
@@ -647,11 +723,13 @@ impl EmulatorSession {
         if let Some(reason) = hook_stop {
             self.stop_reason = Some(reason.clone());
             self.loop_pc = hook_loop;
+            self.boot_stage = BootStage::Faulted;
             self.running = false;
             self.push_log(format!("[HALT] {reason} (step {})", self.total_steps));
         } else if let Err(err) = emu_res {
             let msg = format!("unicorn error @ 0x{cur_pc:08x}: {err:?}");
             self.stop_reason = Some(msg.clone());
+            self.boot_stage = BootStage::Faulted;
             self.running = false;
             self.push_log(format!("[FAULT] {msg} (step {})", self.total_steps));
         }
@@ -889,8 +967,10 @@ fn execute_oneshot(
             let was_wfi = uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
                 && insn == [0x30, 0xbf];
             let in_handler = hook_state.borrow().in_handler;
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
             let timer_enabled = (mmio.borrow().nvic_iser0 & (1 << 2)) != 0;
-            if (was_wfi || !in_handler) && timer_enabled {
+            if was_wfi && !in_handler && timer_enabled {
                 exc_iters += 1;
                 if exc_iters > 20_000 {
                     hook_state.borrow_mut().stop_reason = Some(format!(
@@ -905,16 +985,23 @@ fn execute_oneshot(
                         .entry(0x4000_c100)
                         .and_modify(|v| *v |= 0x4)
                         .or_insert(0x4);
+                    if primask != 0 || basepri != 0 {
+                        mm.timer0_irq_pending = true;
+                    }
                     mm.vtor
                 };
-                if let Ok(handler) = enter_exception(&mut uc, vtor, 18) {
-                    if exc_iters <= 20 {
-                        hook_state.borrow_mut().rom_calls.push(format!(
-                            "[EXC] wfi-wake 18 from 0x{cur_pc:08x} -> 0x{handler:08x}"
-                        ));
+                if primask == 0 && basepri == 0 {
+                    if let Ok(handler) = enter_exception(&mut uc, vtor, 18) {
+                        if exc_iters <= 20 {
+                            hook_state.borrow_mut().rom_calls.push(format!(
+                                "[EXC] wfi-wake 18 from 0x{cur_pc:08x} -> 0x{handler:08x}"
+                            ));
+                        }
+                        hook_state.borrow_mut().in_handler = true;
+                        cur_pc = handler;
+                        continue;
                     }
-                    hook_state.borrow_mut().in_handler = true;
-                    cur_pc = handler;
+                } else {
                     continue;
                 }
             }
@@ -1138,5 +1225,41 @@ pub fn print_report(report: &RunReport) {
                 describe_addr(a.addr)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn step_n_boots_cleanly_past_20m_equivalent_bursts() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let ota = OtaImage::from_file(ota_path).expect("load v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        assert!(session.boot_ok, "expected boot_ok == true");
+
+        for burst in 0..850 {
+            session.step_n(25_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                panic!(
+                    "Emulator faulted at burst {burst}, step {}, pc=0x{:08x}, reason={:?}",
+                    session.total_steps, session.pc, session.stop_reason
+                );
+            }
+        }
+
+        assert_eq!(
+            session.boot_stage,
+            BootStage::DisplayReady,
+            "expected DisplayReady ([GPU] power on), got {:?} after {} steps",
+            session.boot_stage,
+            session.total_steps
+        );
+        assert!(session.stop_reason.is_none());
+        assert!(session.idle_wfi_hits > 0, "expected calm WFI idle ticks after DisplayReady");
     }
 }
