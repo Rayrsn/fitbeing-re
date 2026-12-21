@@ -1,0 +1,122 @@
+mod cpu;
+mod flash;
+mod mmio;
+mod ota;
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use flash::VirtualFlash;
+use ota::OtaImage;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "krono-emu", about = "Virtual ATS3085S bootloader & Cortex-M4F firmware harness")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run Phase 1 virtual bootloader checks (magic, IEEE CRC-32, dev_id, vector table, A/B staging)
+    Verify {
+        /// Path to .ota firmware image
+        ota: PathBuf,
+    },
+    /// Run Phase 2 virtual bootloader handoff into Unicorn ARM Cortex-M4F
+    Boot {
+        /// Path to .ota firmware image
+        ota: PathBuf,
+        /// Maximum instructions to execute before stopping
+        #[arg(long, default_value_t = 50_000)]
+        max_steps: usize,
+    },
+    /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
+    Call {
+        /// Path to .ota firmware image
+        ota: PathBuf,
+        /// Target function address in Flash (hex like 0x10001069 or decimal)
+        #[arg(long)]
+        addr: String,
+        /// Comma-separated R0..R3 integer arguments (e.g. 0,1)
+        #[arg(long, default_value = "")]
+        args: String,
+        /// Maximum instructions to execute
+        #[arg(long, default_value_t = 10_000)]
+        max_steps: usize,
+    },
+}
+
+fn parse_u64(s: &str) -> Result<u64> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        Ok(u64::from_str_radix(hex, 16)?)
+    } else {
+        Ok(trimmed.parse()?)
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Verify { ota: path } => {
+            let img = OtaImage::from_file(&path)?;
+            println!("=== krono-emu Phase 1 Bootloader Verification ===");
+            println!("  File: {} ({} bytes)", path.display(), img.raw.len());
+            let (ok, checks) = img.verify();
+            for (name, passed, detail) in &checks {
+                let tag = if *passed { "PASS" } else { "FAIL" };
+                println!("  [{tag}] {name:22} {detail}");
+            }
+            let mut flash = VirtualFlash::default_btalk3_gps();
+            match flash.stage_ota(&img) {
+                Ok(slot) => {
+                    println!("  [PASS] {:22} staged to {:?} (active={:?})", "Virtual A/B flash", slot, flash.active_slot);
+                }
+                Err(e) => {
+                    println!("  [FAIL] {:22} {e}", "Virtual A/B flash");
+                    bail!("bootloader verification failed");
+                }
+            }
+            if !ok {
+                bail!("one or more OTA checks failed");
+            }
+            println!("Result: ALL CHECKS PASSED");
+        }
+        Commands::Boot { ota: path, max_steps } => {
+            let img = OtaImage::from_file(&path)?;
+            let (ok, _) = img.verify();
+            if !ok {
+                bail!("refusing to boot invalid OTA image (run `krono-emu verify` for details)");
+            }
+            println!("=== krono-emu Phase 2 Cortex-M4F Virtual Boot ===");
+            println!(
+                "  Handing off to Reset_Handler @ 0x{:08x} (SP=0x{:08x}, max_steps={max_steps})",
+                img.vectors.reset_handler, img.vectors.initial_sp
+            );
+            let report = cpu::run_boot(&img, max_steps)?;
+            cpu::print_report(&report);
+        }
+        Commands::Call {
+            ota: path,
+            addr,
+            args,
+            max_steps,
+        } => {
+            let img = OtaImage::from_file(&path)?;
+            let addr_val = parse_u64(&addr)?;
+            let parsed_args: Vec<u32> = if args.trim().is_empty() {
+                vec![]
+            } else {
+                args.split(',')
+                    .map(|s| parse_u64(s).map(|v| v as u32))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            println!("=== krono-emu Isolated Function Call ===");
+            println!("  Target: 0x{addr_val:08x}, args={parsed_args:?}, max_steps={max_steps}");
+            let report = cpu::run_function(&img, addr_val, &parsed_args, max_steps)?;
+            cpu::print_report(&report);
+        }
+    }
+    Ok(())
+}

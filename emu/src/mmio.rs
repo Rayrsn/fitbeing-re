@@ -1,0 +1,92 @@
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct MmioAccess {
+    pub is_write: bool,
+    pub pc: u64,
+    pub addr: u64,
+    pub size: usize,
+    pub value: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct MmioState {
+    pub regs: HashMap<u64, u64>,
+    pub overrides: HashMap<u64, u64>,
+    pub read_counts: HashMap<u64, usize>,
+    pub write_counts: HashMap<u64, usize>,
+    pub recent: Vec<MmioAccess>,
+}
+
+const MAX_RECENT: usize = 64;
+
+impl MmioState {
+    pub fn read(&mut self, pc: u64, addr: u64, size: usize) -> u64 {
+        let val = if let Some(&ov) = self.overrides.get(&addr) {
+            ov
+        } else {
+            self.regs.get(&addr).copied().unwrap_or(0)
+        };
+        *self.read_counts.entry(addr).or_insert(0) += 1;
+        if self.recent.len() >= MAX_RECENT {
+            self.recent.remove(0);
+        }
+        self.recent.push(MmioAccess {
+            is_write: false,
+            pc,
+            addr,
+            size,
+            value: val,
+        });
+        val
+    }
+
+    pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
+        self.regs.insert(addr, value);
+        *self.write_counts.entry(addr).or_insert(0) += 1;
+        if self.recent.len() >= MAX_RECENT {
+            self.recent.remove(0);
+        }
+        self.recent.push(MmioAccess {
+            is_write: true,
+            pc,
+            addr,
+            size,
+            value,
+        });
+    }
+
+    pub fn top_reads(&self, n: usize) -> Vec<(u64, usize)> {
+        let mut items: Vec<(u64, usize)> = self.read_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.truncate(n);
+        items
+    }
+
+    pub fn top_writes(&self, n: usize) -> Vec<(u64, usize)> {
+        let mut items: Vec<(u64, usize)> = self.write_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.truncate(n);
+        items
+    }
+}
+
+pub fn describe_addr(addr: u64) -> &'static str {
+    match addr {
+        0x4000_0000..=0x4000_0fff => "CMU/RMU (clocks/reset)",
+        0x4000_1000..=0x4000_1fff => "CMU/CLK",
+        0x4000_4000..=0x4000_4fff => "PMU (power)",
+        0x4000_c000..=0x4000_cfff => "WDT/Timers",
+        0x4000_e000..=0x4000_efff => "UART/SPI/I2C",
+        0x4000_f000..=0x4000_ffff => "SYS/IRQ Ctrl",
+        0x4006_8000..=0x4006_8fff => "GPIO",
+        0x4006_c000..=0x4006_cfff => "DMA",
+        0x4007_8000..=0x4007_8fff => "LCD/DE/GPU",
+        0x4008_0000..=0x4008_0fff => "DMA2D/VGLite",
+        0xe000_e010..=0xe000_e01f => "SysTick",
+        0xe000_e100..=0xe000_e4ff => "NVIC",
+        0xe000_ed00..=0xe000_ed8f => "SCB (VTOR/ICSR)",
+        0xe000_0000..=0xe00f_ffff => "Cortex-M4 SCS",
+        _ => "Actions MMIO",
+    }
+}

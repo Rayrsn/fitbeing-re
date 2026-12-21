@@ -37,3 +37,6 @@ mobile/.expo/
 mobile/android/
 mobile/ios/
 mobile/*.apk
+
+# Rust emulator build artifacts
+emu/target/
