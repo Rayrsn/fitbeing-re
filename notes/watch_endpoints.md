@@ -214,7 +214,7 @@ FitBeing communicates with watches using **82 protobuf modules** (`package:creek
 - `/service-device/v1/device/online/music/classify`
 - `/service-device/v1/device/reportMusicCount`
 - `/service-device/v1/device/upgrade/record/reportedDeviceUpgrade`
-- `/service-device/v1/upgrade`
+- `/service-device/v1/upgrade` *(App API — verified auth: returns HTTP 200 `{"code":401,"message":"Unauthorized, Please login.","data":null}` without `Authorization: Bearer <token>`; `open.creekcould.com/v1/upgrade` is `POST`-only and returns `{"code":517,"message":"keyId不能为空","data":null}` without `keyId`)*
 - `/service-device/v1/model/color`
 - `/service-device/v1/timezone/pages`
 - `/service-device/v1/weather/geocode/geo-`
