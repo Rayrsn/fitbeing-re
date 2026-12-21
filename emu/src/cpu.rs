@@ -266,6 +266,11 @@ fn attach_code_hook(
     mmio: Rc<RefCell<MmioState>>,
 ) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+        if addr == 0x100f_7520 {
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            let mut st = state.borrow_mut();
+            st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
+        }
         if (ROM_STUB_BASE..ROM_STUB_END).contains(&addr) && (addr - ROM_STUB_BASE) % 4 == 0 {
             if let Some(msg) = handle_rom_stub(uc, addr) {
                 state.borrow_mut().rom_calls.push(msg);

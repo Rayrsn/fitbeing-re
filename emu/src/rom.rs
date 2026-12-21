@@ -242,6 +242,18 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let _ = uc.reg_write(RegisterARM::R0, res);
             None
         }
+        0x0000_704c => {
+            let n = (r2 as usize).min(256);
+            let s1 = read_c_string(uc, r0 as u64, n);
+            let s2 = read_c_string(uc, r1 as u64, n);
+            let res: u64 = match s1.as_bytes().cmp(s2.as_bytes()) {
+                std::cmp::Ordering::Less => 0xffff_ffff,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+            let _ = uc.reg_write(RegisterARM::R0, res);
+            None
+        }
         0x0000_7074 => {
             let val = (r1 & 0xff) as u8;
             let len = (r2 as usize).min(MAX_MEMSET_LEN);
