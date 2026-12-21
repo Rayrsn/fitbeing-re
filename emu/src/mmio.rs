@@ -16,17 +16,77 @@ pub struct MmioState {
     pub read_counts: HashMap<u64, usize>,
     pub write_counts: HashMap<u64, usize>,
     pub total_reads: usize,
+    pub auto_unblock: bool,
+    last_poll_key: (u64, u64),
+    consecutive_poll_reads: usize,
+    timer_ticks: u64,
+    pub auto_events: Vec<String>,
     pub recent: Vec<MmioAccess>,
 }
 
 const MAX_RECENT: usize = 64;
+const MAX_AUTO_EVENTS: usize = 64;
 
 impl MmioState {
+    pub fn new() -> Self {
+        Self {
+            auto_unblock: true,
+            ..Default::default()
+        }
+    }
+
     pub fn read(&mut self, pc: u64, addr: u64, size: usize) -> u64 {
         let val = if let Some(&ov) = self.overrides.get(&addr) {
             ov
         } else {
-            self.regs.get(&addr).copied().unwrap_or(0)
+            let base = match addr {
+                0x4000_0100 => self.regs.get(&addr).copied().unwrap_or(0) | 0x1000_0000,
+                0x4000_c000..=0x4000_cfff => {
+                    self.timer_ticks = self.timer_ticks.wrapping_add(64);
+                    self.regs
+                        .get(&addr)
+                        .copied()
+                        .unwrap_or(0)
+                        .wrapping_add(self.timer_ticks)
+                }
+                0xe000_e010 => self.regs.get(&addr).copied().unwrap_or(0) | 0x0001_0000,
+                0xe000_e018 => {
+                    self.timer_ticks = self.timer_ticks.wrapping_add(64);
+                    0x00ff_ffffu64.wrapping_sub(self.timer_ticks & 0x00ff_ffff)
+                }
+                _ => self.regs.get(&addr).copied().unwrap_or(0),
+            };
+
+            if self.auto_unblock {
+                let key = (pc, addr);
+                if key == self.last_poll_key {
+                    self.consecutive_poll_reads += 1;
+                } else {
+                    self.last_poll_key = key;
+                    self.consecutive_poll_reads = 1;
+                }
+
+                if self.consecutive_poll_reads == 32 && self.auto_events.len() < MAX_AUTO_EVENTS {
+                    self.auto_events.push(format!(
+                        "[MMIO-AUTO] Unblocking poll @ pc=0x{pc:08x} addr=0x{addr:08x} ({})",
+                        describe_addr(addr)
+                    ));
+                }
+
+                if self.consecutive_poll_reads >= 32 {
+                    let phase = ((self.consecutive_poll_reads - 32) / 8) % 4;
+                    match phase {
+                        0 => 0xffff_ffff,
+                        1 => 0x0000_0000,
+                        2 => (!base) & 0xffff_ffff,
+                        _ => base.wrapping_add((self.consecutive_poll_reads as u64) << 8),
+                    }
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
         };
         *self.read_counts.entry(addr).or_insert(0) += 1;
         self.total_reads += 1;
@@ -45,6 +105,7 @@ impl MmioState {
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
         self.regs.insert(addr, value);
+        self.consecutive_poll_reads = 0;
         *self.write_counts.entry(addr).or_insert(0) += 1;
         if self.recent.len() >= MAX_RECENT {
             self.recent.remove(0);

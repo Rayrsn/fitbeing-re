@@ -37,6 +37,7 @@ pub struct RunReport {
     pub pc: u32,
     pub loop_pc: Option<(u64, usize)>,
     pub rom_calls: Vec<String>,
+    pub auto_unblocks: Vec<String>,
     pub top_reads: Vec<(u64, usize)>,
     pub top_writes: Vec<(u64, usize)>,
     pub recent_mmio: Vec<MmioAccess>,
@@ -81,7 +82,7 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
     uc.mem_map(PSRAM_BASE, PSRAM_SIZE, Prot::ALL)
         .map_err(|e| anyhow!("mem_map PSRAM failed: {e:?}"))?;
 
-    let mmio = Rc::new(RefCell::new(MmioState::default()));
+    let mmio = Rc::new(RefCell::new(MmioState::new()));
 
     // Actions MMIO 0x4000_0000..0x4010_0000
     let m_r = Rc::clone(&mmio);
@@ -298,6 +299,11 @@ impl EmulatorSession {
             self.push_log(line);
         }
 
+        let auto_events: Vec<String> = std::mem::take(&mut self.mmio.borrow_mut().auto_events);
+        for line in auto_events {
+            self.push_log(line);
+        }
+
         if let Some(reason) = hook_stop {
             self.stop_reason = Some(reason.clone());
             self.loop_pc = hook_loop;
@@ -468,7 +474,8 @@ fn execute_oneshot(
         let mut hs = hook_state.borrow_mut();
         (hs.burst_steps, hs.loop_pc, std::mem::take(&mut hs.rom_calls))
     };
-    let mm = mmio.borrow();
+    let mut mm = mmio.borrow_mut();
+    let auto_unblocks = std::mem::take(&mut mm.auto_events);
     Ok(RunReport {
         steps,
         stop_reason,
@@ -481,6 +488,7 @@ fn execute_oneshot(
         pc,
         loop_pc,
         rom_calls,
+        auto_unblocks,
         top_reads: mm.top_reads(10),
         top_writes: mm.top_writes(10),
         recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
@@ -533,6 +541,12 @@ pub fn print_report(report: &RunReport) {
     if !report.rom_calls.is_empty() {
         println!("  Mask ROM calls ({}):", report.rom_calls.len());
         for line in report.rom_calls.iter().take(16) {
+            println!("    {line}");
+        }
+    }
+    if !report.auto_unblocks.is_empty() {
+        println!("  MMIO auto-unblocks ({}):", report.auto_unblocks.len());
+        for line in report.auto_unblocks.iter().take(16) {
             println!("    {line}");
         }
     }

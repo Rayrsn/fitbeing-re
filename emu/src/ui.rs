@@ -374,6 +374,10 @@ impl KronoEmuApp {
                         Color32::from_rgb(248, 113, 113)
                     } else if line.starts_with("[HALT]") {
                         Color32::from_rgb(251, 191, 36)
+                    } else if line.starts_with("[ZEPHYR]") {
+                        Color32::from_rgb(56, 189, 248)
+                    } else if line.starts_with("[MMIO-AUTO]") {
+                        Color32::from_rgb(192, 132, 252)
                     } else if line.starts_with("[FLASH]") || line.starts_with("[BOOT]") {
                         Color32::from_rgb(52, 211, 153)
                     } else {

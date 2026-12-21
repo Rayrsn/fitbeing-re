@@ -35,16 +35,123 @@ pub fn install_virtual_rom(uc: &mut Unicorn<'static, ()>) -> Result<()> {
     Ok(())
 }
 
+/// Reads a NUL-terminated C string from Unicorn memory up to `max_len` bytes.
+fn read_c_string(uc: &Unicorn<()>, addr: u64, max_len: usize) -> String {
+    if addr == 0 {
+        return String::from("(null)");
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 1];
+    for i in 0..max_len {
+        if uc.mem_read(addr + i as u64, &mut buf).is_err() || buf[0] == 0 {
+            break;
+        }
+        bytes.push(buf[0]);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn read_u32_le(uc: &Unicorn<()>, addr: u64) -> u32 {
+    let mut b = [0u8; 4];
+    if uc.mem_read(addr, &mut b).is_ok() {
+        u32::from_le_bytes(b)
+    } else {
+        0
+    }
+}
+
+/// Minimal `cbvprintf(out, ctx, fmt, va_list)` formatter for Zephyr `printk`.
+fn format_cbvprintf(uc: &Unicorn<()>, fmt_addr: u64, va_ptr: u64) -> String {
+    let fmt = read_c_string(uc, fmt_addr, 256);
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    let mut arg_idx = 0u64;
+
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        if let Some(&'%') = chars.peek() {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+
+        // Skip optional flags, width, precision, and length modifiers (e.g. %08x, %lu, %.4s)
+        while let Some(&c) = chars.peek() {
+            if matches!(c, '-' | '+' | ' ' | '#' | '.' | 'l' | 'h' | 'z') || c.is_ascii_digit() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+
+        let spec = chars.next().unwrap_or('\0');
+        let arg = read_u32_le(uc, va_ptr.wrapping_add(arg_idx * 4));
+        match spec {
+            'd' | 'i' => {
+                arg_idx += 1;
+                out.push_str(&format!("{}", arg as i32));
+            }
+            'u' => {
+                arg_idx += 1;
+                out.push_str(&format!("{arg}"));
+            }
+            'x' => {
+                arg_idx += 1;
+                out.push_str(&format!("{arg:x}"));
+            }
+            'X' => {
+                arg_idx += 1;
+                out.push_str(&format!("{arg:X}"));
+            }
+            'p' => {
+                arg_idx += 1;
+                out.push_str(&format!("0x{arg:08x}"));
+            }
+            's' => {
+                arg_idx += 1;
+                out.push_str(&read_c_string(uc, arg as u64, 128));
+            }
+            'c' => {
+                arg_idx += 1;
+                let c = (arg & 0xff) as u8;
+                if c.is_ascii_graphic() || c == b' ' {
+                    out.push(c as char);
+                }
+            }
+            other => {
+                out.push('%');
+                if other != '\0' {
+                    out.push(other);
+                }
+            }
+        }
+    }
+
+    out.trim_end_matches(['\r', '\n']).to_string()
+}
+
 /// Executes a virtual Mask ROM stub when PC enters `ROM_STUB_BASE..ROM_STUB_END`.
 pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
     let slot_addr = ROM_TABLE_BASE + (stub_addr - ROM_STUB_BASE);
     let r0 = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
     let r1 = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
     let r2 = uc.reg_read(RegisterARM::R2).unwrap_or(0) as u32;
-    let _r3 = uc.reg_read(RegisterARM::R3).unwrap_or(0) as u32;
+    let r3 = uc.reg_read(RegisterARM::R3).unwrap_or(0) as u32;
     let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
 
     match slot_addr {
+        0x0000_7034 => {
+            let len = (r2 as usize).min(MAX_MEMSET_LEN);
+            if len > 0 {
+                if let Ok(buf) = uc.mem_read_as_vec(r1 as u64, len) {
+                    let _ = uc.mem_write(r0 as u64, &buf);
+                }
+            }
+            format!("[ROM] memcpy(dst=0x{r0:08x}, src=0x{r1:08x}, len=0x{r2:x}) lr=0x{lr:08x}")
+        }
         0x0000_7074 => {
             let val = (r1 & 0xff) as u8;
             let len = (r2 as usize).min(MAX_MEMSET_LEN);
@@ -56,6 +163,11 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
                 "[ROM] memset(dst=0x{r0:08x}, val=0x{:02x}, len=0x{r2:x}) lr=0x{lr:08x}",
                 r1 & 0xff
             )
+        }
+        0x0000_707c => {
+            let msg = format_cbvprintf(uc, r2 as u64, r3 as u64);
+            let _ = uc.reg_write(RegisterARM::R0, msg.len() as u64);
+            format!("[ZEPHYR] {msg}")
         }
         _ => {
             let _ = uc.reg_write(RegisterARM::R0, 0);
