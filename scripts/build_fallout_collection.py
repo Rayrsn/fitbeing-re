@@ -188,33 +188,33 @@ def package_face(
     return {"name": display_name, "fileName": dial_name, "type": dial_type, "kb": kb, "sz": sz, "_preview": prev}
 
 
-def draw_vault_mascot(d: ImageDraw.ImageDraw, cx: float, cy: float, col: tuple[int, int, int, int]) -> None:
-    """Phosphor line-art retro thumbs-up vault mascot."""
-    s = SS
-    w = int(2.6 * s)
-    # Head
-    d.ellipse([(cx - 18) * s, (cy - 44) * s, (cx + 18) * s, (cy - 8) * s], outline=col, width=w)
-    # Hair swirl
-    d.arc([(cx - 16) * s, (cy - 50) * s, (cx + 14) * s, (cy - 28) * s], start=190, end=355, fill=col, width=w)
-    # Eyes & wink/smile
-    d.ellipse([(cx - 9) * s, (cy - 30) * s, (cx - 4) * s, (cy - 25) * s], fill=col)
-    d.line([(cx + 3) * s, (cy - 27) * s, (cx + 10) * s, (cy - 27) * s], fill=col, width=w)
-    d.arc([(cx - 10) * s, (cy - 24) * s, (cx + 10) * s, (cy - 12) * s], start=15, end=165, fill=col, width=w)
-    # Torso jumpsuit
-    d.rounded_rectangle([(cx - 15) * s, (cy - 6) * s, (cx + 15) * s, (cy + 34) * s], radius=6 * s, outline=col, width=w)
-    d.line([(cx, (cy - 6) * s), (cx, (cy + 14) * s)], fill=col, width=int(2 * s))
-    d.line([(cx - 15) * s, (cy + 18) * s, (cx + 15) * s, (cy + 18) * s], fill=col, width=int(2 * s))
-    # Legs
-    d.line([(cx - 8) * s, (cy + 34) * s, (cx - 12) * s, (cy + 62) * s], fill=col, width=w)
-    d.line([(cx + 8) * s, (cy + 34) * s, (cx + 12) * s, (cy + 62) * s], fill=col, width=w)
-    d.line([(cx - 19) * s, (cy + 62) * s, (cx - 9) * s, (cy + 62) * s], fill=col, width=w)
-    d.line([(cx + 9) * s, (cy + 62) * s, (cx + 19) * s, (cy + 62) * s], fill=col, width=w)
-    # Left arm on hip
-    d.line([(cx - 15) * s, (cy + 2) * s, (cx - 26) * s, (cy + 14) * s, (cx - 15) * s, (cy + 22) * s], fill=col, width=w)
-    # Right arm raised with thumbs-up
-    d.line([(cx + 15) * s, (cy + 2) * s, (cx + 30) * s, (cy + 4) * s, (cx + 36) * s, (cy - 14) * s], fill=col, width=w)
-    d.ellipse([(cx + 30) * s, (cy - 22) * s, (cx + 42) * s, (cy - 10) * s], outline=col, width=int(2.2 * s))
-    d.line([(cx + 36) * s, (cy - 22) * s, (cx + 36) * s, (cy - 34) * s], fill=col, width=w)
+def paste_vault_boy_crt(bg_img: Image.Image, cx: float, cy: float, target_h: int) -> None:
+    """Load real Vault Boy PNG, tint to authentic glowing Pip-Boy phosphor green, and paste."""
+    asset = Path(__file__).resolve().parent / "assets" / "vault_boy.png"
+    vb = Image.open(asset).convert("RGBA")
+    bbox = vb.getbbox()
+    if bbox:
+        vb = vb.crop(bbox)
+    scale = (target_h * SS) / vb.height
+    nw = max(1, int(round(vb.width * scale)))
+    nh = max(1, int(round(vb.height * scale)))
+    vb = vb.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    arr = np.asarray(vb, dtype=np.float32)
+    alpha = arr[:, :, 3] / 255.0
+    lum = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
+    # High-contrast Pip-Boy phosphor green tint (bright skin/hair/stripe, darker suit, crisp black outlines)
+    tone = np.clip((lum - 0.10) * 1.25, 0.0, 1.0)
+    tinted = np.zeros_like(arr)
+    tinted[:, :, 0] = 28.0 * tone + 8.0 * (tone > 0.72)
+    tinted[:, :, 1] = 255.0 * np.power(tone, 0.78)
+    tinted[:, :, 2] = 98.0 * tone + 24.0 * (tone > 0.72)
+    tinted[:, :, 3] = alpha * 245.0
+    vb_green = Image.fromarray(np.clip(tinted, 0, 255).astype(np.uint8), "RGBA")
+
+    px = int(round(cx * SS - nw / 2))
+    py = int(round(cy * SS - nh / 2))
+    bg_img.paste(vb_green, (px, py), vb_green)
 
 
 # ── 1. Krono Pip-Boy 3000 (Phosphor-Green CRT + Vault Mascot) ─────────────────
@@ -242,8 +242,8 @@ def build_pipboy_green() -> dict[str, Any]:
     d.line([(64 * SS, 104 * SS), (402 * SS, 104 * SS)], fill=dim, width=int(1.8 * SS))
     # Static colon on BG
     d.text((166 * SS, 192 * SS), ":", font=ImageFont.truetype(FONT_MONO, 72 * SS), fill=grn, anchor="mm")
-    # Vault mascot on the right
-    draw_vault_mascot(d, 344, 206, grn)
+    # Real Vault Boy artwork tinted to phosphor green on the right side
+    paste_vault_boy_crt(img, 346, 200, 168)
     # Bottom HUD divider + stat labels
     d.line([(64 * SS, 292 * SS), (402 * SS, 292 * SS)], fill=dim, width=int(1.8 * SS))
     f_lb = ImageFont.truetype(FONT_MONO, 14 * SS)

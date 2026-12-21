@@ -634,22 +634,42 @@ def build_mouse_face(*, is_minnie: bool) -> dict[str, Any]:
     for hr in range(1, 13):
         a = math.radians(hr * 30 - 90)
         d.text((HC + math.cos(a) * 190 * SS, HC + math.sin(a) * 190 * SS), str(hr), font=f_num, fill=num_col, anchor="mm")
-    draw_mouse_character(d, is_minnie=is_minnie)
+
+    # Composite real character artwork centered cleanly inside the numeral ring
+    asset_name = "minnie.png" if is_minnie else "mickey.png"
+    char_img = Image.open(Path(__file__).resolve().parent / "assets" / asset_name).convert("RGBA")
+    bbox = char_img.getbbox()
+    if bbox:
+        char_img = char_img.crop(bbox)
+    target_h = 268 * SS
+    scale = target_h / char_img.height
+    nw = max(1, int(round(char_img.width * scale)))
+    nh = max(1, int(round(char_img.height * scale)))
+    char_img = char_img.resize((nw, nh), Image.Resampling.LANCZOS)
+    img.paste(char_img, (int(round(HC - nw / 2)), int(round(HC + 6 * SS - nh / 2))), char_img)
+
     bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
-    h_hand = draw_gloved_arm_hand(58, 152, 29, 134, sleeve_w=6.5, glove_scale=1.0)
-    m_hand = draw_gloved_arm_hand(52, 196, 26, 178, sleeve_w=5.5, glove_scale=0.92)
+    # Sleek high-contrast outlined watch hands (keeps the character's iconic pose clean)
+    h_hand = make_hand(28, 146, 14, 126, lambda dr, px, py: (
+        dr.polygon([(px, 12 * SS), (px - 8 * SS, 36 * SS), (px - 7 * SS, py + 12 * SS), (px + 7 * SS, py + 12 * SS), (px + 8 * SS, 36 * SS)], fill=(252, 252, 255, 255), outline=(14, 16, 22, 255), width=int(2.4 * SS)),
+        dr.rectangle([px - 2.5 * SS, 30 * SS, px + 2.5 * SS, py - 24 * SS], fill=accent),
+    ))
+    m_hand = make_hand(22, 194, 11, 174, lambda dr, px, py: (
+        dr.polygon([(px, 8 * SS), (px - 6 * SS, 30 * SS), (px - 5 * SS, py + 14 * SS), (px + 5 * SS, py + 14 * SS), (px + 6 * SS, 30 * SS)], fill=(252, 252, 255, 255), outline=(14, 16, 22, 255), width=int(2.2 * SS)),
+        dr.rectangle([px - 2.0 * SS, 28 * SS, px + 2.0 * SS, py - 22 * SS], fill=accent),
+    ))
     s_col = (244, 63, 94, 255) if is_minnie else (250, 204, 21, 255)
     s_hand = make_hand(18, 224, 9, 184, lambda dr, px, py: (
         dr.line([(px, 10 * SS), (px, py + 24 * SS)], fill=s_col, width=int(2.6 * SS)),
-        dr.ellipse([px - 5 * SS, py - 5 * SS, px + 5 * SS, py + 5 * SS], fill=s_col),
+        dr.ellipse([px - 5 * SS, py - 5 * SS, px + 5 * SS, py + 5 * SS], fill=s_col, outline=(14, 16, 22, 255), width=int(1.6 * SS)),
     ))
     fh = make_hand(28, 146, 14, 126, lambda dr, px, py: dr.line([(px, 14 * SS), (px, py)], fill=accent, width=int(3.2 * SS)))
     fm = make_hand(22, 190, 11, 172, lambda dr, px, py: dr.line([(px, 10 * SS), (px, py)], fill=num_col, width=int(2.6 * SS)))
 
     prev = bg.convert("RGBA")
-    paste_rotated(prev, h_hand, 29, 134, 300)
-    paste_rotated(prev, m_hand, 26, 178, 60)
+    paste_rotated(prev, h_hand, 14, 126, 300)
+    paste_rotated(prev, m_hand, 11, 174, 60)
     paste_rotated(prev, s_hand, 9, 184, 210)
 
     def assets(fw: Path):
@@ -661,8 +681,8 @@ def build_mouse_face(*, is_minnie: bool) -> dict[str, Any]:
 
     items = [
         {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
-        pointer_item("hour", "Hours_8888.png", 58, 152, 29, 134, 300),
-        pointer_item("min", "Minutes_8888.png", 52, 196, 26, 178, 60),
+        pointer_item("hour", "Hours_8888.png", 28, 146, 14, 126, 300),
+        pointer_item("min", "Minutes_8888.png", 22, 194, 11, 174, 60),
         pointer_item("second", "Seconds_8888.png", 18, 224, 9, 184, 210),
     ]
     fade = [pointer_item("hour", "Fade_Hours_8888.png", 28, 146, 14, 126, 300), pointer_item("min", "Fade_Minutes_8888.png", 22, 190, 11, 172, 60)]
