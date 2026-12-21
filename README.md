@@ -1,0 +1,34 @@
+# FitBeing / Btalk 3 GPS Reverse Engineering Notes
+
+Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.watchic.app`, Creek Wearable / Flutter platform) companion app protocol for the **Zeblaze Btalk 3 GPS** (`leopard`, Actions Semiconductor `10D6:B009`, GNSS `UC6228CI`).
+
+> Raw APKs, decompiled trees, and live phone captures are intentionally excluded via `.gitignore`.
+
+## Documentation Index
+
+| Document | Contents |
+|----------|----------|
+| [notes/findings.md](notes/findings.md) | Initial APK inventory, framework markers, and investigation checklist |
+| [notes/protocol_architecture.md](notes/protocol_architecture.md) | Dart 3.9.2 AOT snapshot details, 159 `creek_blue_manage` modules, 82 `.pb.dart` + 4 `.pbenum.dart` protobuf modules, 179 cloud network files |
+| [notes/native_libs_and_channels.md](notes/native_libs_and_channels.md) | Roles and exports of Creek native `.so` libraries (incl. `libcreekActRes.so`, `libcreek_gnss_algorithm.so`, `libgojni.so`) and all Android `MethodChannel` / `EventChannel` bridges |
+| [notes/watch_endpoints.md](notes/watch_endpoints.md) | Live `Btalk 3 GPS` BLE GATT table, Classic BT/SPP profiles, all 262 categorized `protocol_*` endpoints, and watch-related Cloud HTTP APIs |
+| [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
+
+## Helper Scripts
+
+| Script | Purpose |
+|--------|---------|
+| [scripts/btalk_gatt_info.py](scripts/btalk_gatt_info.py) | Read-only BlueZ D-Bus GATT inspector for `Btalk 3 GPS` (`F4:4E:FD:A2:F2:6F`) |
+| [scripts/parse_creek_btsnoop.py](scripts/parse_creek_btsnoop.py) | Reassembles Creek BLE frames from `btsnoop_hci` captures, verifies RX CRC-16, and summarizes `cmd_id`s |
+
+## Quick Summary
+
+- **Target XAPK:** `Fitbeing_2.8.15.xapk` (196M, SHA-256 `e9002aa9560123f35704ae1d66702b9d1ae1cbe819b69ae09d88ce3fd855d2ab`)
+  - `base.apk` (`09fd23f1...`) — 9 DEX files, `assets/flutter_assets/`
+  - `split_0.apk` (`2ec3ade7...`) — 54 `arm64-v8a` `.so` libraries
+  - `split_1.apk`–`split_3.apk` — resources / splits
+- **Watch Identity:** `Btalk 3 GPS`, model `leopard`, BLE hardware ID `4058` (`0x0fda`), cloud model ID `4564058`, screen `466×466`, GNSS `UC6228CI`
+- **Primary BLE Service:** `00000ff0-0000-1000-8000-00805f9b34fb`
+  - TX (Phone → Watch): `00000001` (`write-without-response`, `write`)
+  - RX (Watch → Phone): `00000002` (`notify`, CCCD `00002902`)
+- **Other Transports:** Vendor GATT `0000ffd0` (`ffd1`/`ffd2`/`ffd3`) and Classic BT SPP `00001101`
