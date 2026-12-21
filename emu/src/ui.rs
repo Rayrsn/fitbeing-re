@@ -2,6 +2,7 @@ use crate::cpu::{BootStage, EmulatorSession};
 use crate::flash::Slot;
 use crate::mmio::describe_addr;
 use crate::ota::OtaImage;
+use crate::watch_os::{draw_crown_knurling, WatchAction, WatchOsState};
 use crate::watchface::{WatchFaceManager, FACE_SIZE};
 use anyhow::{anyhow, Result};
 use chrono::{Local, Timelike};
@@ -36,6 +37,14 @@ struct KronoEmuApp {
     battery_pct: u8,
     boot_started_at: Instant,
     display_ready_at: Option<Instant>,
+    watch_os: WatchOsState,
+    // Gesture tracking
+    screen_press_start: Option<(Pos2, Instant)>,
+    screen_long_fired: bool,
+    crown_press_start: Option<Instant>,
+    crown_long_fired: bool,
+    btn_press_start: Option<Instant>,
+    btn_long_fired: bool,
 }
 
 impl KronoEmuApp {
@@ -61,6 +70,13 @@ impl KronoEmuApp {
             battery_pct: 78,
             boot_started_at: Instant::now(),
             display_ready_at: None,
+            watch_os: WatchOsState::new(),
+            screen_press_start: None,
+            screen_long_fired: false,
+            crown_press_start: None,
+            crown_long_fired: false,
+            btn_press_start: None,
+            btn_long_fired: false,
         })
     }
 
@@ -165,50 +181,156 @@ impl KronoEmuApp {
         );
     }
 
+    fn apply_watch_action(&mut self, action: WatchAction) {
+        match action {
+            WatchAction::None | WatchAction::FaceChanged => {}
+            WatchAction::ToggleHud => {
+                self.show_hud_overlay = !self.show_hud_overlay;
+                self.watch_os.hud_active = self.show_hud_overlay;
+            }
+            WatchAction::ToggleAod => {
+                self.aod_dimmed = self.watch_os.aod_dimmed;
+            }
+            WatchAction::RebootWatch => {
+                let _ = self.session.reset();
+                self.session.running = self.session.boot_ok;
+                self.fb_texture = None;
+                self.last_fb_frame = 0;
+                self.boot_started_at = Instant::now();
+                self.display_ready_at = None;
+                self.watch_os.reset();
+                self.aod_dimmed = false;
+            }
+        }
+    }
+
     fn draw_watch_bezel(&mut self, ui: &mut egui::Ui) {
         let desired = Vec2::new(370.0, 380.0);
         let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
         let p = ui.painter_at(rect);
         let center = rect.center();
+        let screen_r = 158.0;
 
-        // Outer metallic crown at ~2 o'clock (clickable: toggle AOD dim)
+        let splash_elapsed = self.boot_started_at.elapsed() >= Duration::from_millis(850);
+        let interactive_ready = self.session.boot_ok
+            && self.session.boot_stage == BootStage::DisplayReady
+            && splash_elapsed
+            && self.fb_texture.is_none();
+
+        // Capture scroll wheel when hovering over the watch bezel or crown
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if interactive_ready && scroll_y.abs() > 0.1 {
+            if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                if rect.expand(16.0).contains(pointer) {
+                    let act = self
+                        .watch_os
+                        .handle_crown_scroll(scroll_y, &mut self.face_mgr);
+                    self.apply_watch_action(act);
+                }
+            }
+        }
+
+        // Outer metallic crown at ~2 o'clock (click: launcher/home, hold: power menu, drag: scroll)
         let crown_pos = Pos2::new(center.x + 178.0, center.y - 44.0);
-        let crown_rect = Rect::from_center_size(crown_pos, Vec2::new(18.0, 42.0));
+        let crown_rect = Rect::from_center_size(crown_pos, Vec2::new(18.0, 46.0));
         let crown_resp = ui.interact(
-            crown_rect.expand(4.0),
+            crown_rect.expand(5.0),
             ui.id().with("watch_crown"),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
-        if crown_resp.clicked() {
-            self.aod_dimmed = !self.aod_dimmed;
+        if crown_resp.is_pointer_button_down_on() {
+            if self.crown_press_start.is_none() {
+                self.crown_press_start = Some(Instant::now());
+                self.crown_long_fired = false;
+            } else if !self.crown_long_fired
+                && crown_resp.drag_delta().length() < 2.0
+                && self
+                    .crown_press_start
+                    .map(|t| t.elapsed() >= Duration::from_millis(650))
+                    .unwrap_or(false)
+            {
+                self.crown_long_fired = true;
+                if interactive_ready {
+                    let act = self.watch_os.handle_crown_long_press();
+                    self.apply_watch_action(act);
+                }
+            }
+        } else {
+            self.crown_press_start = None;
+            self.crown_long_fired = false;
+        }
+        if crown_resp.dragged() && interactive_ready {
+            let dy = crown_resp.drag_delta().y;
+            if dy.abs() > 0.1 {
+                let act = self
+                    .watch_os
+                    .handle_crown_scroll(-dy * 2.5, &mut self.face_mgr);
+                self.apply_watch_action(act);
+            }
+        }
+        if crown_resp.clicked() && !self.crown_long_fired {
+            if interactive_ready {
+                let act = self.watch_os.handle_crown_click();
+                self.apply_watch_action(act);
+            } else {
+                self.aod_dimmed = !self.aod_dimmed;
+                self.watch_os.aod_dimmed = self.aod_dimmed;
+            }
         }
         p.rect_filled(
             crown_rect,
             CornerRadius::same(5),
-            if crown_resp.hovered() {
+            if crown_resp.hovered() || crown_resp.dragged() {
                 Color32::from_rgb(122, 132, 148)
             } else {
                 Color32::from_rgb(95, 104, 118)
             },
         );
+        draw_crown_knurling(&p, crown_rect, self.watch_os.crown_angle);
         p.rect_stroke(
             crown_rect,
             CornerRadius::same(5),
             Stroke::new(1.5_f32, Color32::from_rgb(160, 172, 188)),
             StrokeKind::Middle,
         );
-        crown_resp.on_hover_text("Crown: Toggle Always-On Display (AOD) dim");
-
-        // Side button at ~4 o'clock (clickable: toggle HUD overlay)
-        let btn_pos = Pos2::new(center.x + 174.0, center.y + 62.0);
-        let btn_rect = Rect::from_center_size(btn_pos, Vec2::new(12.0, 32.0));
-        let btn_resp = ui.interact(
-            btn_rect.expand(4.0),
-            ui.id().with("watch_side_btn"),
-            Sense::click(),
+        crown_resp.on_hover_text(
+            "Crown: Click Launcher/Home · Hold Power Menu · Drag/Scroll to scroll",
         );
-        if btn_resp.clicked() {
-            self.show_hud_overlay = !self.show_hud_overlay;
+
+        // Second button at ~4 o'clock (click: Workouts / Pause-Resume, hold: HUD overlay)
+        let btn_pos = Pos2::new(center.x + 174.0, center.y + 62.0);
+        let btn_rect = Rect::from_center_size(btn_pos, Vec2::new(12.0, 34.0));
+        let btn_resp = ui.interact(
+            btn_rect.expand(5.0),
+            ui.id().with("watch_side_btn"),
+            Sense::click_and_drag(),
+        );
+        if btn_resp.is_pointer_button_down_on() {
+            if self.btn_press_start.is_none() {
+                self.btn_press_start = Some(Instant::now());
+                self.btn_long_fired = false;
+            } else if !self.btn_long_fired
+                && self
+                    .btn_press_start
+                    .map(|t| t.elapsed() >= Duration::from_millis(650))
+                    .unwrap_or(false)
+            {
+                self.btn_long_fired = true;
+                let act = self.watch_os.handle_second_button_long_press();
+                self.apply_watch_action(act);
+            }
+        } else {
+            self.btn_press_start = None;
+            self.btn_long_fired = false;
+        }
+        if btn_resp.clicked() && !self.btn_long_fired {
+            if interactive_ready {
+                let act = self.watch_os.handle_second_button_click();
+                self.apply_watch_action(act);
+            } else {
+                self.show_hud_overlay = !self.show_hud_overlay;
+                self.watch_os.hud_active = self.show_hud_overlay;
+            }
         }
         p.rect_filled(
             btn_rect,
@@ -219,7 +341,7 @@ impl KronoEmuApp {
                 Color32::from_rgb(150, 48, 48)
             },
         );
-        btn_resp.on_hover_text("Side Button: Toggle CPU/MMIO HUD overlay");
+        btn_resp.on_hover_text("Second Button: Click Workouts (or Pause/Resume) · Hold HUD Overlay");
 
         // Metallic watch bezel rings
         p.circle_filled(center, 180.0, Color32::from_rgb(38, 43, 52));
@@ -228,39 +350,82 @@ impl KronoEmuApp {
         p.circle_stroke(center, 168.0, Stroke::new(1.5_f32, Color32::from_rgb(64, 72, 86)));
 
         // AMOLED circular screen (466x466 virtual display scaled down)
-        let screen_r = 158.0;
         p.circle_filled(center, screen_r, Color32::BLACK);
 
-        let splash_elapsed = self.boot_started_at.elapsed() >= Duration::from_millis(850);
+        // Touchscreen interaction layer (Tap, Long-Press, Swipe Up/Down/Left/Right)
+        let screen_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
+        let touch_resp = ui.interact(
+            screen_rect,
+            ui.id().with("watch_touch_screen"),
+            Sense::click_and_drag(),
+        );
+        if interactive_ready {
+            let scale_inv = FACE_SIZE as f32 / (screen_r * 2.0);
+            let to_watch = |sp: Pos2| -> Pos2 {
+                Pos2::new(
+                    (sp.x - center.x) * scale_inv + FACE_SIZE as f32 * 0.5,
+                    (sp.y - center.y) * scale_inv + FACE_SIZE as f32 * 0.5,
+                )
+            };
+            if touch_resp.is_pointer_button_down_on() {
+                if let Some(pos) = touch_resp.interact_pointer_pos() {
+                    if self.screen_press_start.is_none() {
+                        self.screen_press_start = Some((pos, Instant::now()));
+                        self.screen_long_fired = false;
+                    } else if let Some((start_pos, t0)) = self.screen_press_start {
+                        if !self.screen_long_fired
+                            && (pos - start_pos).length() < 16.0
+                            && t0.elapsed() >= Duration::from_millis(600)
+                        {
+                            self.screen_long_fired = true;
+                            let ev = crate::watch_os::TouchEvent::LongPress(to_watch(pos));
+                            let act = self.watch_os.handle_touch_event(ev, &mut self.face_mgr);
+                            self.apply_watch_action(act);
+                        }
+                    }
+                }
+            } else if let Some((start_pos, t0)) = self.screen_press_start.take() {
+                if !self.screen_long_fired {
+                    let end_pos = ui
+                        .input(|i| i.pointer.interact_pos())
+                        .unwrap_or(start_pos);
+                    let w_start = to_watch(start_pos);
+                    let w_end = to_watch(end_pos);
+                    let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());
+                    let act = self.watch_os.handle_touch_event(ev, &mut self.face_mgr);
+                    self.apply_watch_action(act);
+                }
+                self.screen_long_fired = false;
+            }
+        }
+
         let show_face = self.session.boot_ok
             && self.session.boot_stage == BootStage::DisplayReady
             && splash_elapsed;
 
         if let Some(tex) = &self.fb_texture {
             // Priority 1: Real firmware PSRAM framebuffer
-            let fb_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
             p.image(
                 tex.id(),
-                fb_rect,
+                screen_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
         } else if show_face {
-            // Priority 3: Authentic default watch face (Dynamic 1) after [GPU] power on
-            if let Some(tex) = &self.face_texture {
-                let fade = self
-                    .display_ready_at
-                    .map(|t| (t.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
-                    .unwrap_or(1.0);
-                let tint = Color32::from_white_alpha((fade * 255.0) as u8);
-                let fb_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
-                p.image(
-                    tex.id(),
-                    fb_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    tint,
-                );
-            }
+            // Priority 3: Interactive Kriki OS watch UI & default watch face (Dynamic 1)
+            let fade = self
+                .display_ready_at
+                .map(|t| (t.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            self.watch_os.draw_screen(
+                &p,
+                center,
+                screen_r,
+                &self.face_mgr,
+                &self.face_texture,
+                fade,
+                self.battery_pct,
+            );
         } else if self.session.boot_ok && self.session.boot_stage != BootStage::Faulted {
             // Priority 2: Authentic Zeblaze / Kriki OS boot splash
             self.draw_boot_splash(&p, center, screen_r);
@@ -633,13 +798,19 @@ impl KronoEmuApp {
 
 impl eframe::App for KronoEmuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.watch_os.tick();
+        if self.watch_os.needs_animation_repaint() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         if self.session.running {
             if self.session.boot_stage != BootStage::DisplayReady {
                 let _ = self.session.step_n(120_000);
                 ctx.request_repaint();
             } else {
                 let _ = self.session.step_n(4_000);
-                ctx.request_repaint_after(Duration::from_millis(250));
+                if !self.watch_os.needs_animation_repaint() {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
             }
         }
 
@@ -723,14 +894,11 @@ impl eframe::App for KronoEmuApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add_sized([220.0, 30.0], egui::Button::new("↺ Reboot Watch")).clicked() {
-                        let _ = self.session.reset();
-                        self.session.running = self.session.boot_ok;
-                        self.fb_texture = None;
-                        self.last_fb_frame = 0;
-                        self.boot_started_at = Instant::now();
-                        self.display_ready_at = None;
+                        self.apply_watch_action(WatchAction::RebootWatch);
                     }
-                    ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay");
+                    if ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay").changed() {
+                        self.watch_os.hud_active = self.show_hud_overlay;
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -753,10 +921,11 @@ impl eframe::App for KronoEmuApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.aod_dimmed, "AOD Dim");
-                    ui.add_space(12.0);
-                    ui.weak("Crown: AOD · Side Btn: HUD");
+                    if ui.checkbox(&mut self.aod_dimmed, "AOD Dim").changed() {
+                        self.watch_os.aod_dimmed = self.aod_dimmed;
+                    }
                 });
+                ui.weak("Touch/Swipe screen · Scroll/Click Crown · 2nd Btn: Workouts (Hold: HUD)");
 
                 ui.add_space(10.0);
                 ui.weak(format!(

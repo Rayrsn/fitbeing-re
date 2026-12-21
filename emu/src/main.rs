@@ -4,6 +4,7 @@ mod mmio;
 mod ota;
 mod rom;
 mod ui;
+mod watch_os;
 mod watchface;
 
 use anyhow::{bail, Result};

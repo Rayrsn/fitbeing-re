@@ -82,7 +82,14 @@ struct HookState {
     recent_pcs: [u64; 8],
     recent_pc_idx: usize,
     in_handler: bool,
+    display_ready: bool,
     pending_exception: Option<u32>,
+}
+
+fn in_it_block(uc: &Unicorn<()>) -> bool {
+    let cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0) as u32;
+    let it_state = ((cpsr >> 10) & 0x3f) | (((cpsr >> 25) & 0x3) << 6);
+    it_state != 0
 }
 
 fn enter_exception(uc: &mut Unicorn<()>, vtor: u64, exc_num: u32) -> Result<u64> {
@@ -181,6 +188,10 @@ fn handle_exc_return(uc: &mut Unicorn<()>, exc_ret: u64) -> Result<u64> {
         .map_err(|e| anyhow!("reg_write R12 failed: {e:?}"))?;
     uc.reg_write(RegisterARM::LR, lr as u64)
         .map_err(|e| anyhow!("reg_write LR failed: {e:?}"))?;
+    let cur_cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0x0100_0000) as u32;
+    let flag_mask: u32 = 0xf800_0000 | 0x0600_fc00 | 0x000f_0000;
+    let restored_cpsr = (cur_cpsr & !flag_mask) | (xpsr & flag_mask) | 0x0100_0000;
+    let _ = uc.reg_write(RegisterARM::CPSR, restored_cpsr as u64);
     let _ = uc.reg_write(RegisterARM::IPSR, 0);
 
     if use_psp {
@@ -307,7 +318,15 @@ fn attach_code_hook(
             }
         }
 
-        let cur_mmio_reads = mmio.borrow().total_reads;
+        let (cur_mmio_reads, last_is_timer) = {
+            let mm = mmio.borrow();
+            let is_timer = mm
+                .recent
+                .last()
+                .map(|a| (0x4000_c000..=0x4000_cfff).contains(&a.addr))
+                .unwrap_or(false);
+            (mm.total_reads, is_timer)
+        };
         let (streak, mmio_reads_in_streak) = {
             let tr = st.pc_hits.entry(addr).or_default();
             if tr.streak == 0 || total_steps.saturating_sub(tr.last_step) > 64 {
@@ -317,7 +336,7 @@ fn attach_code_hook(
                 tr.last_step = total_steps;
             } else {
                 tr.streak += 1;
-                if cur_mmio_reads > tr.last_mmio_reads {
+                if cur_mmio_reads > tr.last_mmio_reads && !last_is_timer {
                     tr.mmio_reads_in_streak += cur_mmio_reads - tr.last_mmio_reads;
                 }
                 tr.last_mmio_reads = cur_mmio_reads;
@@ -343,7 +362,7 @@ fn attach_code_hook(
             return;
         }
 
-        if !st.in_handler && mmio.borrow().pendsv_pending {
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().pendsv_pending {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
@@ -360,7 +379,7 @@ fn attach_code_hook(
                 }
             }
         }
-        if !st.in_handler && mmio.borrow().pmuadc_irq_pending {
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().pmuadc_irq_pending {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
@@ -371,7 +390,7 @@ fn attach_code_hook(
                 return;
             }
         }
-        if !st.in_handler && mmio.borrow().timer0_irq_pending {
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().timer0_irq_pending {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
@@ -383,6 +402,8 @@ fn attach_code_hook(
             }
         }
         if !st.in_handler
+            && !st.display_ready
+            && !in_it_block(uc)
             && total_steps >= 1_850_000
             && total_steps % 50_000 == 0
             && (mmio.borrow().nvic_iser0 & (1 << 2)) != 0
@@ -529,6 +550,7 @@ impl EmulatorSession {
             self.boot_stage = BootStage::KernelReady;
         } else if line.contains("[GPU] power on") && self.boot_stage < BootStage::DisplayReady {
             self.boot_stage = BootStage::DisplayReady;
+            self.hook_state.borrow_mut().display_ready = true;
         }
     }
 
@@ -1261,5 +1283,35 @@ mod tests {
         );
         assert!(session.stop_reason.is_none());
         assert!(session.idle_wfi_hits > 0, "expected calm WFI idle ticks after DisplayReady");
+    }
+
+    #[test]
+    fn step_n_survives_long_idle_past_5m_steps() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let ota = OtaImage::from_file(ota_path).expect("load v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        assert!(session.boot_ok);
+
+        let mut bursts = 0usize;
+        while session.total_steps < 6_000_000 && bursts < 50_000 {
+            session.step_n(25_000).expect("step_n ok");
+            bursts += 1;
+            if session.stop_reason.is_some() {
+                panic!(
+                    "Emulator faulted at burst {bursts}, step {}, pc=0x{:08x}, reason={:?}",
+                    session.total_steps, session.pc, session.stop_reason
+                );
+            }
+        }
+
+        assert!(
+            session.total_steps >= 6_000_000,
+            "expected >= 6M steps, got {} after {bursts} bursts",
+            session.total_steps
+        );
+        assert_eq!(session.boot_stage, BootStage::DisplayReady);
+        assert!(session.stop_reason.is_none());
     }
 }
