@@ -293,7 +293,10 @@ export async function downloadDialZip(
 ): Promise<Uint8Array> {
   onProgress?.(5);
   const resp = await fetch(packageUrl, {
-    headers: { "User-Agent": "FitBeing/2.8.15 (Android)" },
+    headers: {
+      "User-Agent": "FitBeing/2.8.15 (Android)",
+      "Cache-Control": "no-cache",
+    },
   });
   if (!resp.ok) {
     throw new Error(`Download failed (HTTP ${resp.status})`);
@@ -311,8 +314,12 @@ export async function fetchGitHubDials(
   branch = "main"
 ): Promise<OnlineDial[]> {
   const rawBase = `https://raw.githubusercontent.com/${repoSlug}/${branch}`;
-  const resp = await fetch(`${rawBase}/catalog.json`, {
-    headers: { Accept: "application/json" },
+  const cacheBust = Date.now();
+  const resp = await fetch(`${rawBase}/catalog.json?t=${cacheBust}`, {
+    headers: {
+      Accept: "application/json",
+      "Cache-Control": "no-cache",
+    },
   });
   if (!resp.ok) {
     throw new Error(`GitHub catalog error (HTTP ${resp.status})`);
@@ -332,14 +339,15 @@ export async function fetchGitHubDials(
     const baseFolder = folder.includes("/") ? folder.slice(folder.lastIndexOf("/") + 1) : folder;
     const fallbackZip = `${baseFolder.replace(/^\d+_/, "")}.zip`;
     const zipFile = typeof item.zipFile === "string" && item.zipFile ? item.zipFile : fallbackZip;
+    const ver = `${item.zipBytes ?? 0}-${cacheBust}`;
     out.push({
       id: `gh-${item.id ?? folder}`,
       name: String(item.name ?? item.fileName ?? "Watch Face"),
       fileName: String(item.fileName ?? zipFile.replace(/\.zip$/i, "")),
       packageSizeKb: Number(item.packageSize ?? 0),
       type,
-      previewUrl: `${rawBase}/${folder}/preview.png`,
-      packageUrl: `${rawBase}/${folder}/${zipFile}`,
+      previewUrl: `${rawBase}/${folder}/preview.png?v=${ver}`,
+      packageUrl: `${rawBase}/${folder}/${zipFile}?v=${ver}`,
       category,
       author: typeof item.author === "string" ? item.author : category === "custom" ? "Krono" : "Zeblaze / Creek",
     });
