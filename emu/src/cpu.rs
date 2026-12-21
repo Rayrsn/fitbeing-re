@@ -610,7 +610,7 @@ impl EmulatorSession {
                     }
                     let vtor = {
                         let mut mm = self.mmio.borrow_mut();
-                        mm.advance_timer(3_200_000);
+                        mm.advance_timer(320_000);
                         mm.regs
                             .entry(0x4000_c100)
                             .and_modify(|v| *v |= 0x4)
@@ -900,7 +900,7 @@ fn execute_oneshot(
                 }
                 let vtor = {
                     let mut mm = mmio.borrow_mut();
-                    mm.advance_timer(3_200_000);
+                    mm.advance_timer(320_000);
                     mm.regs
                         .entry(0x4000_c100)
                         .and_modify(|v| *v |= 0x4)
