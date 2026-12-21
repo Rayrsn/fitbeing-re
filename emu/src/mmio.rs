@@ -15,6 +15,7 @@ pub struct MmioState {
     pub overrides: HashMap<u64, u64>,
     pub read_counts: HashMap<u64, usize>,
     pub write_counts: HashMap<u64, usize>,
+    pub total_reads: usize,
     pub recent: Vec<MmioAccess>,
 }
 
@@ -28,6 +29,7 @@ impl MmioState {
             self.regs.get(&addr).copied().unwrap_or(0)
         };
         *self.read_counts.entry(addr).or_insert(0) += 1;
+        self.total_reads += 1;
         if self.recent.len() >= MAX_RECENT {
             self.recent.remove(0);
         }

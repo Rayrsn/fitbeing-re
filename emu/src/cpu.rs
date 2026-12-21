@@ -20,7 +20,8 @@ const MMIO_SIZE: u64 = 1024 * 1024;
 const SCS_BASE: u64 = 0xe000_0000;
 const SCS_SIZE: u64 = 1024 * 1024;
 const RETURN_SENTINEL: u64 = 0x103f_fffe;
-const LOOP_THRESHOLD: usize = 5_000;
+const MMIO_POLL_THRESHOLD: usize = 5_000;
+const CPU_SPIN_THRESHOLD: usize = 500_000;
 const MAX_LOGS: usize = 300;
 
 #[derive(Debug)]
@@ -46,7 +47,7 @@ struct HookState {
     burst_steps: usize,
     burst_limit: usize,
     hard_fault_pc: Option<u64>,
-    pc_hits: HashMap<u64, usize>,
+    pc_hits: HashMap<u64, (usize, usize)>,
     stop_reason: Option<String>,
     loop_pc: Option<(u64, usize)>,
     rom_calls: Vec<String>,
@@ -119,7 +120,11 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
     Ok((uc, mmio))
 }
 
-fn attach_code_hook(uc: &mut Unicorn<'static, ()>, state: Rc<RefCell<HookState>>) -> Result<()> {
+fn attach_code_hook(
+    uc: &mut Unicorn<'static, ()>,
+    state: Rc<RefCell<HookState>>,
+    mmio: Rc<RefCell<MmioState>>,
+) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
         if (ROM_STUB_BASE..ROM_STUB_END).contains(&addr) && (addr - ROM_STUB_BASE) % 4 == 0 {
             let msg = handle_rom_stub(uc, addr);
@@ -137,14 +142,21 @@ fn attach_code_hook(uc: &mut Unicorn<'static, ()>, state: Rc<RefCell<HookState>>
             }
         }
 
-        let count = {
-            let entry = st.pc_hits.entry(addr).or_insert(0);
-            *entry += 1;
+        let cur_mmio_reads = mmio.borrow().total_reads;
+        let (count, mmio_reads_at_first_hit) = {
+            let entry = st.pc_hits.entry(addr).or_insert((0, cur_mmio_reads));
+            entry.0 += 1;
             *entry
         };
-        if count > LOOP_THRESHOLD {
+        if count > MMIO_POLL_THRESHOLD && cur_mmio_reads > mmio_reads_at_first_hit {
             st.loop_pc = Some((addr, count));
-            st.stop_reason = Some(format!("polling loop detected @ 0x{addr:08x} ({count} hits)"));
+            st.stop_reason = Some(format!("MMIO polling loop detected @ 0x{addr:08x} ({count} hits)"));
+            let _ = uc.emu_stop();
+            return;
+        }
+        if count > CPU_SPIN_THRESHOLD {
+            st.loop_pc = Some((addr, count));
+            st.stop_reason = Some(format!("CPU spin loop detected @ 0x{addr:08x} ({count} hits)"));
             let _ = uc.emu_stop();
             return;
         }
@@ -213,7 +225,7 @@ impl EmulatorSession {
             hard_fault_pc: Some(hf),
             ..Default::default()
         }));
-        attach_code_hook(&mut uc, Rc::clone(&hook_state))?;
+        attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio))?;
 
         logs.push(format!(
             "[CPU] XIP mapped 0x{:08x}..0x{:08x} (file+0x006c), VTOR=0x{:08x}",
@@ -325,12 +337,16 @@ impl EmulatorSession {
         Ok(())
     }
 
-    pub fn set_mmio_override(&mut self, addr: u64, val: u64) {
-        self.mmio.borrow_mut().overrides.insert(addr, val);
-        // Clear any polling-loop halt so the user can resume execution with the new override
+    pub fn clear_stall(&mut self) {
         self.stop_reason = None;
         self.loop_pc = None;
         self.hook_state.borrow_mut().pc_hits.clear();
+    }
+
+    pub fn set_mmio_override(&mut self, addr: u64, val: u64) {
+        self.mmio.borrow_mut().overrides.insert(addr, val);
+        // Clear any polling-loop halt so the user can resume execution with the new override
+        self.clear_stall();
         self.push_log(format!(
             "[MMIO] Override set: 0x{addr:08x} -> 0x{val:08x} ({})",
             describe_addr(addr)
@@ -421,7 +437,7 @@ fn execute_oneshot(
         hard_fault_pc,
         ..Default::default()
     }));
-    attach_code_hook(&mut uc, Rc::clone(&hook_state))?;
+    attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio))?;
 
     let emu_res = uc.emu_start(start_pc | 1, end_pc, 0, max_steps);
     let mut stop_reason = hook_state

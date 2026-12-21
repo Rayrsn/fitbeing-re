@@ -413,7 +413,7 @@ impl KronoEmuApp {
 impl eframe::App for KronoEmuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.session.running {
-            let _ = self.session.step_n(2_000);
+            let _ = self.session.step_n(25_000);
             ctx.request_repaint();
         }
 
@@ -438,6 +438,9 @@ impl eframe::App for KronoEmuApp {
                 ui.horizontal(|ui| {
                     let run_label = if self.session.running { "⏸ Pause" } else { "▶ Run" };
                     if ui.add_sized([92.0, 32.0], egui::Button::new(run_label)).clicked() {
+                        if !self.session.running && self.session.loop_pc.is_some() {
+                            self.session.clear_stall();
+                        }
                         self.session.running = !self.session.running;
                     }
                     if ui.add_sized([80.0, 32.0], egui::Button::new("Step ×1")).clicked() {
