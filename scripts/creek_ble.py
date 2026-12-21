@@ -32,6 +32,7 @@ from creek_proto import (  # noqa: E402
     CMD_WEATHER,
     CREEK_RX_CHAR_UUID,
     CREEK_TX_CHAR_UUID,
+    REMOTE_FILE_PATHS,
     SYNC_NAME_TO_TYPE,
     CreekFrame,
     FrameReassembler,
@@ -39,6 +40,10 @@ from creek_proto import (  # noqa: E402
     build_dial_delete_payload,
     build_dial_set_payload,
     build_disturb_set_payload,
+    build_file_end_packet,
+    build_file_middle_packets,
+    build_file_query_offset,
+    build_file_start_packet,
     build_find_watch_payload,
     build_frame,
     build_health_realtime_payload,
@@ -52,6 +57,7 @@ from creek_proto import (  # noqa: E402
     decode_health_sync_head_reply,
     decode_watch_dials,
     pb_pretty,
+    plan_file_upload,
 )
 
 COMMANDS: dict[str, tuple[int, str]] = {
@@ -63,6 +69,7 @@ COMMANDS: dict[str, tuple[int, str]] = {
     "health-realtime": (CMD_HEALTH_REALTIME, "Read live steps, calories, SpO2, HRV, stress"),
     "health-sync": (CMD_HEALTH_SYNC, "Request bulk health sync stream (0x010e)"),
     "listen": (0, "Listen for unsolicited events (0x0010/0x001d/0x0044)"),
+    "upload-file": (0, "Upload .agnss / .bin / custom file via 0xD1..0xD4 framing"),
     "sports": (CMD_SPORT_TYPE, "Read supported sport modes"),
     "screen": (CMD_SCREEN, "Inquire screen brightness / duration / wrist-raise"),
     "alarms": (CMD_ALARM, "Inquire configured alarms"),
@@ -384,8 +391,13 @@ def main() -> None:
     parser.add_argument("--remind-type", type=int, default=0, help="message_remind_type enum")
     # health-sync / listen options
     parser.add_argument("--sync-type", default="activity", help="Sync type name or int (e.g. heart_rate, activity, sleep, 5)")
-    parser.add_argument("--offset", type=int, default=0, help="Health sync byte offset")
+    parser.add_argument("--offset", type=int, default=0, help="Health sync or file upload byte offset")
     parser.add_argument("--out", help="Optional JSONL output file for health-sync / listen")
+    # upload-file options
+    parser.add_argument("--remote-path", help="Override target path on watch (e.g. /creek/offline.agnss)")
+    parser.add_argument("--mtu", type=int, default=244, help="Negotiated BLE MTU payload size")
+    parser.add_argument("--no-crc", action="store_true", help="Use 0xD6..0xD8 no-CRC file transfer opcodes")
+    parser.add_argument("--apply", action="store_true", help="Actually transmit upload packets to watch (safety guard)")
     cli = parser.parse_args()
 
     payload = b""
@@ -464,6 +476,49 @@ def main() -> None:
             if st is None:
                 parser.error(f"Unknown --sync-type {cli.sync_type!r}; choose from {sorted(SYNC_NAME_TO_TYPE)}")
             payload = build_health_sync_head_payload(st, offset=cli.offset, start=True)
+
+    if cli.command == "upload-file":
+        if not cli.args:
+            parser.error("'upload-file' requires <local_file_path>")
+        local_path = Path(cli.args[0])
+        if not local_path.is_file():
+            parser.error(f"File not found: {local_path}")
+        if local_path.suffix.lower() in (".ota", ".zip") and not cli.remote_path:
+            parser.error("Refusing implicit firmware (.ota/.zip) upload; inspect framing with --remote-path and --dry-run only.")
+        remote = cli.remote_path or REMOTE_FILE_PATHS.get(local_path.suffix.lower(), f"/creek/{local_path.name}")
+        data = local_path.read_bytes()
+        plan = plan_file_upload(data, remote, offset=cli.offset, mtu=cli.mtu, no_crc=cli.no_crc)
+        plan["query_offset_hex"] = build_file_query_offset().hex()
+        if cli.dry_run or not cli.apply:
+            plan["note"] = "Dry-run only. Re-run with --apply when connected to transmit over BLE."
+            print(json.dumps(plan, indent=2))
+            return
+        try:
+            import dbus
+
+            bus = dbus.SystemBus()
+            tx_path = find_char_path(bus, cli.mac, CREEK_TX_CHAR_UUID)
+            if not tx_path:
+                raise RuntimeError(f"Creek TX characteristic not found on {cli.mac}. Connect LE first.")
+            tx_char = dbus.Interface(bus.get_object("org.bluez", tx_path), "org.bluez.GattCharacteristic1")
+            all_pkts = [
+                build_file_start_packet(remote, len(data), offset=cli.offset, no_crc=cli.no_crc),
+                *build_file_middle_packets(data, offset=cli.offset, mtu=cli.mtu, no_crc=cli.no_crc),
+                build_file_end_packet(data, no_crc=cli.no_crc),
+            ]
+            for i, pkt in enumerate(all_pkts, 1):
+                tx_char.WriteValue(
+                    dbus.Array([dbus.Byte(b) for b in pkt], signature="y"),
+                    {"type": dbus.String("command")},
+                )
+                time.sleep(0.015)
+                if i % 50 == 0 or i == len(all_pkts):
+                    print(f"Sent {i}/{len(all_pkts)} packets", flush=True)
+            print(json.dumps({"uploaded": True, **plan}, indent=2))
+        except Exception as exc:
+            print(f"BLE upload error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
 
     if cli.command == "listen" and not cli.dry_run:
         try:

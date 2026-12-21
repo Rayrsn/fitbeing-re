@@ -601,3 +601,109 @@ def decode_health_realtime(payload: bytes) -> dict[str, Any]:
         "hrv_value": parsed.get(7, [0])[0],
         "stress_value": parsed.get(8, [0])[0],
     }
+
+
+# ── Creek File Transfer Framing (0xD1..0xDC, from creek_upload.dart) ─────────
+
+FILE_OP_START = 0xD1
+FILE_OP_MIDDLE = 0xD2
+FILE_OP_QUERY_INDEX = 0xD3
+FILE_OP_END = 0xD4
+FILE_OP_HELP = 0xD5
+FILE_OP_NO_CRC_START = 0xD6
+FILE_OP_NO_CRC_MIDDLE = 0xD7
+FILE_OP_NO_CRC_END = 0xD8
+FILE_OP_DOWN_START = 0xDA
+FILE_OP_DOWN_MIDDLE = 0xDB
+FILE_OP_DOWN_END = 0xDC
+
+REMOTE_FILE_PATHS: dict[str, str] = {
+    ".agnss": "/creek/offline.agnss",
+    ".gnss": "/creek/offline.gnss",
+    ".bin": "/creek/dial.bin",
+    ".user_icon": "/creek/user.user_icon",
+    ".track": "phone",
+}
+
+
+def build_file_query_offset(seq: int = 0) -> bytes:
+    """Query current uploaded byte offset for resume (opcode 0xD3)."""
+    return bytes([FILE_OP_QUERY_INDEX, seq & 0xFF])
+
+
+def build_file_start_packet(
+    remote_path: str,
+    total_size: int,
+    *,
+    offset: int = 0,
+    seq: int = 0,
+    no_crc: bool = False,
+) -> bytes:
+    """Start file upload packet (opcode 0xD1 or 0xD6)."""
+    op = FILE_OP_NO_CRC_START if no_crc else FILE_OP_START
+    name_b = remote_path.encode("utf-8")
+    return (
+        bytes([op, seq & 0xFF])
+        + struct.pack("<II", int(total_size), int(offset))
+        + bytes([len(name_b)])
+        + name_b
+    )
+
+
+def build_file_middle_packets(
+    data: bytes,
+    *,
+    offset: int = 0,
+    mtu: int = 244,
+    no_crc: bool = False,
+) -> list[bytes]:
+    """Split file payload into middle data packets (opcode 0xD2 or 0xD7)."""
+    op = FILE_OP_NO_CRC_MIDDLE if no_crc else FILE_OP_MIDDLE
+    chunk_size = max(16, mtu - 2)
+    out: list[bytes] = []
+    pos = max(0, int(offset))
+    seq = 1
+    while pos < len(data):
+        chunk = data[pos : pos + chunk_size]
+        pos += len(chunk)
+        out.append(bytes([op, seq & 0xFF]) + chunk)
+        seq = (seq + 1) & 0xFF
+    return out
+
+
+def build_file_end_packet(
+    data: bytes,
+    *,
+    status: int = 0,
+    seq: int = 0,
+    no_crc: bool = False,
+) -> bytes:
+    """Finish file upload packet (opcode 0xD4 or 0xD8) with CRC-16/CCITT-FALSE."""
+    op = FILE_OP_NO_CRC_END if no_crc else FILE_OP_END
+    crc = crc16_ccitt_false(data)
+    return bytes([op, seq & 0xFF, status & 0xFF]) + struct.pack("<I", crc)
+
+
+def plan_file_upload(
+    local_bytes: bytes,
+    remote_path: str,
+    *,
+    offset: int = 0,
+    mtu: int = 244,
+    no_crc: bool = False,
+) -> dict[str, Any]:
+    """Summarize and build all packets for a Creek file upload (without sending)."""
+    start_pkt = build_file_start_packet(remote_path, len(local_bytes), offset=offset, no_crc=no_crc)
+    mid_pkts = build_file_middle_packets(local_bytes, offset=offset, mtu=mtu, no_crc=no_crc)
+    end_pkt = build_file_end_packet(local_bytes, no_crc=no_crc)
+    return {
+        "remote_path": remote_path,
+        "total_bytes": len(local_bytes),
+        "start_offset": offset,
+        "crc16_ccitt_false": f"0x{crc16_ccitt_false(local_bytes):04x}",
+        "packet_count": 1 + len(mid_pkts) + 1,
+        "middle_chunks": len(mid_pkts),
+        "start_hex": start_pkt.hex(),
+        "end_hex": end_pkt.hex(),
+        "first_chunk_hex": mid_pkts[0].hex() if mid_pkts else "",
+    }
