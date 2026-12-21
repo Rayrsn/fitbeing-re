@@ -15,6 +15,17 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
 | [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
 
+## Interactive TUI
+
+Launch the keyboard-driven **FitBeing / Btalk 3 GPS Explorer** (built with `rich`, reads dynamically from `notes/`):
+
+```bash
+python3 -m tui
+```
+
+Tabs: `Overview` · `CmdIds` (searchable 142/143 table) · `GATT / BT` · `Cloud API` · `Tools` (run read-only scripts inline) · `Docs` (Markdown viewer).  
+Keys: `1-6` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `/` search · `Enter` run/open · `r` reload · `q` quit.
+
 ## Helper Scripts
 
 | Script | Purpose |
