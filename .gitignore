@@ -29,3 +29,10 @@ __pycache__/
 tui/local_config.json
 tui/settings.json
 .env
+
+# React Native / Expo build artifacts
+mobile/node_modules/
+mobile/.expo/
+mobile/android/
+mobile/ios/
+mobile/*.apk

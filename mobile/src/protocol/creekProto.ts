@@ -1,0 +1,516 @@
+/**
+ * Pure TypeScript port of scripts/creek_proto.py for the Zeblaze Btalk 3 GPS
+ * (Creek Wearable BLE protocol, verified live with CRC-16/CCITT-FALSE).
+ */
+
+export const CREEK_SERVICE_UUID = "00000ff0-0000-1000-8000-00805f9b34fb";
+export const CREEK_TX_CHAR_UUID = "00000001-0000-1000-8000-00805f9b34fb";
+export const CREEK_RX_CHAR_UUID = "00000002-0000-1000-8000-00805f9b34fb";
+
+export const CMD_DEVICE_INFO = 0x0001;
+export const CMD_TIME = 0x0002;
+export const CMD_USER_INFO = 0x0003;
+export const CMD_ALARM = 0x0007;
+export const CMD_DISTURB = 0x0008;
+export const CMD_SCREEN = 0x0009;
+export const CMD_HEALTH = 0x000e;
+export const CMD_WEATHER = 0x0012;
+export const CMD_SPORT_TYPE = 0x0015;
+export const CMD_WATCH_DIAL = 0x0016;
+export const CMD_FIND_PHONE = 0x0018;
+export const CMD_TABLE = 0x001e;
+export const CMD_MTU = 0x0022;
+export const CMD_MESSAGE = 0x0113;
+
+export const OPERATE_INQUIRE = 1;
+export const OPERATE_SET = 2;
+export const DIAL_OP_SET = 1;
+export const DIAL_OP_DELETE = 2;
+
+export function crc16CcittFalse(data: Uint8Array): number {
+  let crc = 0xffff;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i] << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+}
+
+// ── Hex / Bytes helpers ───────────────────────────────────────────────────────
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.replace(/[^0-9a-fA-F]/g, "");
+  const out = new Uint8Array(Math.floor(clean.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function encodeUtf8(str: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) out.push(code);
+    else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else {
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function decodeAscii(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) {
+    s += String.fromCharCode(bytes[i]);
+  }
+  return s;
+}
+
+// ── Minimal Protobuf Codec ────────────────────────────────────────────────────
+
+export function pbEncodeVarint(value: number): Uint8Array {
+  let v = BigInt(Math.trunc(value));
+  if (v < 0n) v = BigInt.asUintN(64, v);
+  const out: number[] = [];
+  while (true) {
+    const b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) out.push(b | 0x80);
+    else {
+      out.push(b);
+      break;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+export function pbFieldVarint(fieldNum: number, value: number): Uint8Array {
+  return concatBytes([pbEncodeVarint((fieldNum << 3) | 0), pbEncodeVarint(value)]);
+}
+
+export function pbFieldBytes(fieldNum: number, data: Uint8Array): Uint8Array {
+  return concatBytes([
+    pbEncodeVarint((fieldNum << 3) | 2),
+    pbEncodeVarint(data.length),
+    data,
+  ]);
+}
+
+export function pbFieldString(fieldNum: number, text: string): Uint8Array {
+  return pbFieldBytes(fieldNum, encodeUtf8(text));
+}
+
+export function pbFieldBool(fieldNum: number, flag: boolean): Uint8Array {
+  return pbFieldVarint(fieldNum, flag ? 1 : 0);
+}
+
+function readVarint(buf: Uint8Array, pos: number): [number, number] {
+  let val = 0n;
+  let shift = 0n;
+  while (pos < buf.length) {
+    const b = buf[pos++];
+    val |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [Number(val), pos];
+    shift += 7n;
+  }
+  throw new Error("Truncated varint");
+}
+
+export type PbMap = Record<number, (number | Uint8Array)[]>;
+
+export function pbDecode(buf: Uint8Array): PbMap | null {
+  let pos = 0;
+  const out: PbMap = {};
+  while (pos < buf.length) {
+    try {
+      const [tag, p1] = readVarint(buf, pos);
+      pos = p1;
+      const fn = tag >>> 3;
+      const wt = tag & 7;
+      if (fn === 0) return null;
+      if (wt === 0) {
+        const [v, p2] = readVarint(buf, pos);
+        pos = p2;
+        (out[fn] ??= []).push(v);
+      } else if (wt === 2) {
+        const [ln, p2] = readVarint(buf, pos);
+        pos = p2;
+        if (pos + ln > buf.length) return null;
+        (out[fn] ??= []).push(buf.slice(pos, pos + ln));
+        pos += ln;
+      } else if (wt === 5) {
+        if (pos + 4 > buf.length) return null;
+        const view = new DataView(buf.buffer, buf.byteOffset + pos, 4);
+        (out[fn] ??= []).push(view.getUint32(0, true));
+        pos += 4;
+      } else if (wt === 1) {
+        if (pos + 8 > buf.length) return null;
+        const view = new DataView(buf.buffer, buf.byteOffset + pos, 8);
+        (out[fn] ??= []).push(Number(view.getBigUint64(0, true)));
+        pos += 8;
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return out;
+}
+
+export function pbPretty(buf: Uint8Array, depth = 0): unknown {
+  const parsed = pbDecode(buf);
+  if (!parsed) return { _raw_hex: bytesToHex(buf) };
+  const res: Record<string, unknown> = {};
+  const keys = Object.keys(parsed)
+    .map(Number)
+    .sort((a, b) => a - b);
+  for (const fn of keys) {
+    const rendered = parsed[fn].map((v) => {
+      if (v instanceof Uint8Array) {
+        if (v.length === 0) return "";
+        const isAscii = v.length >= 2 && v.every((c) => c >= 32 && c < 127);
+        if (isAscii) return decodeAscii(v);
+        if (depth < 3 && v.length >= 2) {
+          const sub = pbDecode(v);
+          if (sub && Object.keys(sub).length > 0) return pbPretty(v, depth + 1);
+        }
+        return bytesToHex(v);
+      }
+      return v;
+    });
+    res[String(fn)] = rendered.length === 1 ? rendered[0] : rendered;
+  }
+  return res;
+}
+
+// ── Creek Frame Builder & Reassembler ─────────────────────────────────────────
+
+export interface CreekFrame {
+  seq: number;
+  direction: number;
+  version: number;
+  cmdId: number;
+  totalLen: number;
+  reserved: Uint8Array;
+  payload: Uint8Array;
+  crcValid: boolean | null;
+}
+
+export function buildFrame(
+  cmdId: number,
+  payload: Uint8Array = new Uint8Array(0),
+  opts?: { seq?: number; mtu?: number; includeEmptyCrc?: boolean }
+): Uint8Array[] {
+  const seq = (opts?.seq ?? 1) & 0xff;
+  const mtu = opts?.mtu ?? 244;
+  const includeEmptyCrc = opts?.includeEmptyCrc ?? true;
+  const totalLen = 11 + payload.length;
+
+  const header = new Uint8Array(11);
+  header[0] = 0xc1;
+  header[1] = seq;
+  header[2] = 1; // direction: request
+  header[3] = 1; // version
+  header[4] = (cmdId >> 8) & 0xff;
+  header[5] = cmdId & 0xff;
+  header[6] = totalLen & 0xff;
+  header[7] = (totalLen >> 8) & 0xff;
+  header[8] = 0;
+  header[9] = 0;
+  header[10] = 0;
+
+  const raw =
+    payload.length === 0 && includeEmptyCrc
+      ? concatBytes([header, new Uint8Array([0, 0])])
+      : concatBytes([header, payload]);
+
+  if (raw.length <= mtu) return [raw];
+
+  const packets: Uint8Array[] = [raw.slice(0, mtu)];
+  let offset = mtu;
+  const chunkSize = mtu - 2;
+  while (offset < raw.length) {
+    const chunk = raw.slice(offset, offset + chunkSize);
+    offset += chunk.length;
+    const ctrl = offset >= raw.length ? 0xc3 : 0xc2;
+    const pkt = new Uint8Array(2 + chunk.length);
+    pkt[0] = ctrl;
+    pkt[1] = seq;
+    pkt.set(chunk, 2);
+    packets.push(pkt);
+  }
+  return packets;
+}
+
+export class FrameReassembler {
+  private inflight = new Map<number, { totalLen: number; chunks: Uint8Array[] }>();
+
+  feed(packet: Uint8Array): CreekFrame | null {
+    if (packet.length < 2) return null;
+    const ctrl = packet[0];
+    const seq = packet[1];
+    if (ctrl === 0xc1 && packet.length >= 11) {
+      const tlen = packet[6] | (packet[7] << 8);
+      if (packet.length >= tlen) return this.finalize(packet);
+      this.inflight.set(seq, { totalLen: tlen, chunks: [packet] });
+      return null;
+    }
+    if (ctrl === 0xc2 && this.inflight.has(seq)) {
+      this.inflight.get(seq)!.chunks.push(packet.slice(2));
+      return null;
+    }
+    if (ctrl === 0xc3 && this.inflight.has(seq)) {
+      const entry = this.inflight.get(seq)!;
+      this.inflight.delete(seq);
+      entry.chunks.push(packet.slice(2));
+      return this.finalize(concatBytes(entry.chunks));
+    }
+    return null;
+  }
+
+  private finalize(raw: Uint8Array): CreekFrame {
+    const tlen = raw[6] | (raw[7] << 8);
+    const cmdId = (raw[4] << 8) | raw[5];
+    const hasCrc = raw.length === tlen + 2;
+    let crcValid: boolean | null = null;
+    let payload: Uint8Array;
+    if (hasCrc) {
+      const expected = raw[raw.length - 2] | (raw[raw.length - 1] << 8);
+      crcValid = expected === crc16CcittFalse(raw.slice(0, raw.length - 2));
+      payload = raw.slice(11, raw.length - 2);
+    } else {
+      payload = raw.slice(11, tlen);
+    }
+    return {
+      seq: raw[1],
+      direction: raw[2],
+      version: raw[3],
+      cmdId,
+      totalLen: tlen,
+      reserved: raw.slice(8, 11),
+      payload,
+      crcValid,
+    };
+  }
+}
+
+// ── Payload Builders & Decoders ───────────────────────────────────────────────
+
+export function buildInquirePayload(): Uint8Array {
+  return pbFieldVarint(1, OPERATE_INQUIRE);
+}
+
+export function buildTimeSyncPayload(now: Date = new Date()): Uint8Array {
+  const offsetMin = -now.getTimezoneOffset();
+  const weekday = (now.getDay() + 6) % 7; // Mon=0..Sun=6
+  const timeMsg = concatBytes([
+    pbFieldVarint(1, now.getFullYear()),
+    pbFieldVarint(2, now.getMonth() + 1),
+    pbFieldVarint(3, now.getDate()),
+    pbFieldVarint(4, now.getHours()),
+    pbFieldVarint(5, now.getMinutes()),
+    pbFieldVarint(6, now.getSeconds()),
+    pbFieldVarint(7, weekday),
+    pbFieldVarint(8, Math.floor(now.getTime() / 1000)),
+    pbFieldVarint(9, offsetMin),
+  ]);
+  return concatBytes([pbFieldVarint(1, OPERATE_SET), pbFieldBytes(2, timeMsg)]);
+}
+
+export function buildFindWatchPayload(start = true): Uint8Array {
+  return concatBytes([pbFieldVarint(1, OPERATE_SET), pbFieldBool(3, start)]);
+}
+
+export function buildScreenSetPayload(opts: {
+  level?: number;
+  showInterval?: number;
+  raiseWrist?: boolean;
+  aodSwitch?: boolean;
+}): Uint8Array {
+  const parts: Uint8Array[] = [pbFieldVarint(1, OPERATE_SET)];
+  if (opts.level !== undefined) {
+    parts.push(pbFieldVarint(2, Math.max(0, Math.min(100, Math.round(opts.level)))));
+    parts.push(pbFieldBool(8, true));
+  }
+  if (opts.showInterval !== undefined) {
+    parts.push(pbFieldVarint(3, Math.round(opts.showInterval)));
+  }
+  if (opts.aodSwitch !== undefined) {
+    parts.push(pbFieldBool(5, opts.aodSwitch));
+  }
+  if (opts.raiseWrist !== undefined) {
+    parts.push(pbFieldBool(6, opts.raiseWrist));
+  }
+  return concatBytes(parts);
+}
+
+export function buildDialSetPayload(dialName: string): Uint8Array {
+  return concatBytes([pbFieldVarint(1, DIAL_OP_SET), pbFieldString(2, dialName)]);
+}
+
+export function buildNotifyPushPayload(
+  title: string,
+  content: string,
+  appName = "LEOPARD // OS"
+): Uint8Array {
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldVarint(2, 0), // Android
+    pbFieldVarint(3, 0), // ALLOW
+    pbFieldVarint(4, 0),
+    pbFieldString(5, title),
+    pbFieldString(6, content),
+    pbFieldString(7, appName),
+    pbFieldString(8, "com.rayrsn.leopardos"),
+    pbFieldString(9, String(Date.now() % 100000)),
+  ]);
+}
+
+export function buildWeatherPushPayload(opts: {
+  curTemp: number;
+  maxTemp: number;
+  minTemp: number;
+  city?: string;
+  weatherType?: number;
+}): Uint8Array {
+  const now = new Date();
+  const detail = concatBytes([
+    pbFieldVarint(1, now.getMonth() + 1),
+    pbFieldVarint(2, now.getDate()),
+    pbFieldVarint(3, now.getHours()),
+    pbFieldVarint(4, now.getMinutes()),
+    pbFieldVarint(5, (now.getDay() + 6) % 7),
+    pbFieldVarint(6, opts.weatherType ?? 32), // SUNNY
+    pbFieldVarint(7, opts.curTemp),
+    pbFieldVarint(8, opts.maxTemp),
+    pbFieldVarint(9, opts.minTemp),
+    pbFieldString(10, opts.city ?? "Local"),
+    pbFieldVarint(14, 48),
+    pbFieldBool(21, true),
+  ]);
+  return concatBytes([
+    pbFieldVarint(1, OPERATE_SET),
+    pbFieldBool(2, true),
+    pbFieldBytes(3, detail),
+  ]);
+}
+
+export interface WatchDialInfo {
+  type: number;
+  slot: number;
+  sizeBytes: number;
+  name: string;
+}
+
+export interface WatchDialsReply {
+  installedCount: number;
+  maxSlots: number;
+  totalBytes: number;
+  freeBytes: number;
+  active: string;
+  dials: WatchDialInfo[];
+}
+
+export function decodeWatchDials(payload: Uint8Array): WatchDialsReply {
+  const parsed = pbDecode(payload) ?? {};
+  const dials: WatchDialInfo[] = [];
+  for (const item of parsed[10] ?? []) {
+    if (item instanceof Uint8Array) {
+      const d = pbDecode(item) ?? {};
+      dials.push({
+        type: typeof d[1]?.[0] === "number" ? d[1][0] : 0,
+        slot: typeof d[2]?.[0] === "number" ? d[2][0] : 0,
+        sizeBytes: typeof d[3]?.[0] === "number" ? d[3][0] : 0,
+        name: d[4]?.[0] instanceof Uint8Array ? decodeAscii(d[4][0]) : "",
+      });
+    }
+  }
+  return {
+    installedCount: typeof parsed[5]?.[0] === "number" ? parsed[5][0] : dials.length,
+    maxSlots: typeof parsed[4]?.[0] === "number" ? parsed[4][0] : 12,
+    totalBytes: typeof parsed[11]?.[0] === "number" ? parsed[11][0] : 3112960,
+    freeBytes: typeof parsed[12]?.[0] === "number" ? parsed[12][0] : 1474560,
+    active: parsed[14]?.[0] instanceof Uint8Array ? decodeAscii(parsed[14][0]) : "",
+    dials,
+  };
+}
+
+export interface ScreenSettings {
+  level: number;
+  showInterval: number;
+  raiseWrist: boolean;
+  aodSwitch: boolean;
+}
+
+export function decodeScreenSettings(payload: Uint8Array): ScreenSettings {
+  const parsed = pbDecode(payload) ?? {};
+  return {
+    level: typeof parsed[3]?.[0] === "number" ? parsed[3][0] : 29,
+    showInterval: typeof parsed[4]?.[0] === "number" ? parsed[4][0] : 10,
+    aodSwitch: Boolean(parsed[6]?.[0] ?? 1),
+    raiseWrist: Boolean(parsed[7]?.[0] ?? 1),
+  };
+}
+
+export interface DeviceInfo {
+  deviceId: number;
+  batteryPct: number;
+  batteryMv: number;
+  gnssModule: string;
+  screen: string;
+  screenRadius: number;
+}
+
+export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
+  const parsed = pbDecode(payload) ?? {};
+  let batteryPct = 100;
+  let batteryMv = 4346;
+  if (parsed[11]?.[0] instanceof Uint8Array) {
+    const bat = pbDecode(parsed[11][0]) ?? {};
+    if (typeof bat[1]?.[0] === "number") batteryMv = bat[1][0];
+    if (typeof bat[3]?.[0] === "number") batteryPct = bat[3][0];
+  }
+  let screen = "466×466";
+  let screenRadius = 233;
+  if (parsed[19]?.[0] instanceof Uint8Array) {
+    const scr = pbDecode(parsed[19][0]) ?? {};
+    if (typeof scr[1]?.[0] === "number" && typeof scr[2]?.[0] === "number") {
+      screen = `${scr[1][0]}×${scr[2][0]}`;
+    }
+    if (typeof scr[3]?.[0] === "number") screenRadius = scr[3][0];
+  }
+  return {
+    deviceId: typeof parsed[1]?.[0] === "number" ? parsed[1][0] : 4058,
+    batteryPct,
+    batteryMv,
+    gnssModule:
+      parsed[18]?.[0] instanceof Uint8Array ? decodeAscii(parsed[18][0]) : "UC6228CI",
+    screen,
+    screenRadius,
+  };
+}

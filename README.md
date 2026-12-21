@@ -15,6 +15,21 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
 | [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
 
+## Mobile App (`LEOPARD // OS`)
+
+Interactive 3D React Native (Expo + TypeScript + `three` / `expo-gl`) Android companion app in [mobile/](mobile/) with real BLE control (`react-native-ble-plx`) and a built-in Sim Mode fallback:
+
+- **STUDIO:** Procedural 3D Btalk 3 GPS watch (drag to orbit, tap for pulse, **EXPLODE** / **WIRE** / **PULSE** modes), live telemetry bento grid, and `SYNC TIME` / `FIND` / `READ` actions.
+- **CONTROL:** Horizontal carousel of all 7 installed watch faces (re-themes the 3D watch dynamically and sends `0x0016`), brightness/timeout/wrist-raise/AOD controls (`0x0009`), test notification (`0x0113`), and weather push (`0x0012`).
+- **ORBIT:** Full-bleed interactive 3D kinetic playground (`Chrono Knot`, `Prism Core`, `Quantum Rings`, switchable materials, **SCATTER** / **IMPLODE** particle physics).
+- **LAB:** Raw Creek BLE frame console with presets, custom hex TX, CRC-16 badges, and decoded protobuf JSON.
+
+```bash
+cd mobile
+npm install
+npx expo run:android   # builds and installs on a connected Android device
+```
+
 ## Cross-Platform Setup (Linux, macOS, Windows)
 
 Requires Python **3.10+**.
