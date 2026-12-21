@@ -135,7 +135,8 @@ impl MmioState {
             self.nvic_iser0 &= !(value as u32);
         } else if (0x4007_0000..0x4009_0000).contains(&addr)
             && (value & 3) == 0
-            && ((0x3800_0000..0x3880_0000).contains(&value)
+            && ((0x3400_0000..0x3480_0000).contains(&value)
+                || (0x3800_0000..0x3880_0000).contains(&value)
                 || (0x2ff0_0000..0x3010_0000).contains(&value))
         {
             let changed = self.fb_addr != Some(value);

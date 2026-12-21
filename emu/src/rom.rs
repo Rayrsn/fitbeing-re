@@ -165,6 +165,26 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
     let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
 
     match slot_addr {
+        0x0000_7030 => {
+            if r0 != 0 && r1 != 0 {
+                let mut bytes = Vec::new();
+                let mut b = [0u8; 1];
+                for i in 0..4096u64 {
+                    if uc.mem_read(r1 as u64 + i, &mut b).is_err() {
+                        break;
+                    }
+                    bytes.push(b[0]);
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+                if !bytes.ends_with(&[0]) {
+                    bytes.push(0);
+                }
+                let _ = uc.mem_write(r0 as u64, &bytes);
+            }
+            None
+        }
         0x0000_7034 => {
             let len = (r2 as usize).min(MAX_MEMSET_LEN);
             if len > 0 {

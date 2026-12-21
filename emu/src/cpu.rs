@@ -16,6 +16,8 @@ const ALIAS1_BASE: u64 = 0x0100_0000;
 const ALIAS1_SIZE: u64 = 1024 * 1024;
 const FLASH_SIZE: u64 = 4 * 1024 * 1024;
 const SRAM_SIZE: u64 = 2 * 1024 * 1024;
+const PSRAM_UNCACHED_BASE: u64 = 0x3400_0000;
+const PSRAM_UNCACHED_SIZE: u64 = 8 * 1024 * 1024;
 const PSRAM_BASE: u64 = 0x3800_0000;
 const PSRAM_SIZE: u64 = 8 * 1024 * 1024;
 const MMIO_BASE: u64 = 0x4000_0000;
@@ -212,6 +214,8 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
 
     uc.mem_map(SRAM_BASE, SRAM_SIZE, Prot::ALL)
         .map_err(|e| anyhow!("mem_map SRAM failed: {e:?}"))?;
+    uc.mem_map(PSRAM_UNCACHED_BASE, PSRAM_UNCACHED_SIZE, Prot::ALL)
+        .map_err(|e| anyhow!("mem_map uncached PSRAM failed: {e:?}"))?;
     uc.mem_map(PSRAM_BASE, PSRAM_SIZE, Prot::ALL)
         .map_err(|e| anyhow!("mem_map PSRAM failed: {e:?}"))?;
     uc.mem_map(0x3100_0000, 64 * 1024, Prot::ALL)
@@ -1015,6 +1019,30 @@ pub fn print_report(report: &RunReport) {
     }
     if let Some(fb) = report.fb_addr {
         println!("  Framebuffer: 0x{fb:08x} ({} frame updates)", report.fb_frame_count);
+    }
+    let milestones: Vec<&String> = report
+        .rom_calls
+        .iter()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("[gpu]")
+                || low.contains("lvgl")
+                || low.contains("launcher")
+                || low.contains("display")
+                || low.contains("lcd")
+                || low.contains("resfile")
+                || low.contains("font")
+                || low.contains("main")
+                || low.contains("kriki")
+                || low.contains("[disp]")
+                || low.contains("app_manager")
+        })
+        .collect();
+    if !milestones.is_empty() {
+        println!("  UI/GPU milestones ({}):", milestones.len());
+        for line in milestones.iter().take(40) {
+            println!("    {line}");
+        }
     }
     if report.stop_reason.contains("unicorn error") || report.stop_reason.contains("HardFault") {
         if !report.recent_pcs.is_empty() {
