@@ -21,6 +21,7 @@ import {
 import {
   CloudSession,
   DEFAULT_GITHUB_DIAL_REPO,
+  FirmwareUpdateInfo,
   OnlineDial,
   resolveDialCatalogMeta,
 } from "../cloud/fitbeingCloud";
@@ -1021,6 +1022,13 @@ export function FacesGalleryScreen({
 
 export function GeneralScreen({
   watchName,
+  cloudSession,
+  watchBattery,
+  isConnected,
+  simMode,
+  onOpenSignIn,
+  onCheckFirmware,
+  onInstallFirmware,
   onRenameWatch,
   onSyncTime,
   onOpenDiagnostics,
@@ -1029,6 +1037,16 @@ export function GeneralScreen({
   onBack,
 }: {
   watchName: string;
+  cloudSession: CloudSession | null;
+  watchBattery: number;
+  isConnected: boolean;
+  simMode: boolean;
+  onOpenSignIn: () => void;
+  onCheckFirmware: (recoverFlag?: number) => Promise<FirmwareUpdateInfo | null>;
+  onInstallFirmware: (
+    info: FirmwareUpdateInfo,
+    onProgress: (pct: number, stage: string) => void
+  ) => Promise<void>;
   onRenameWatch: (name: string) => void;
   onSyncTime: () => void;
   onOpenDiagnostics: () => void;
@@ -1037,6 +1055,77 @@ export function GeneralScreen({
   onBack: () => void;
 }) {
   const [name, setName] = useState(watchName);
+  const [fwChecking, setFwChecking] = useState(false);
+  const [fwChecked, setFwChecked] = useState(false);
+  const [fwError, setFwError] = useState("");
+  const [fwInfo, setFwInfo] = useState<FirmwareUpdateInfo | null>(null);
+  const [fwProgress, setFwProgress] = useState<{ pct: number; stage: string } | null>(null);
+
+  const handleCheckFw = async () => {
+    if (!cloudSession) {
+      Alert.alert(
+        "Sign in required",
+        "Sign in to your FitBeing account to check Creek's cloud server for firmware updates.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Sign In", onPress: onOpenSignIn },
+        ]
+      );
+      return;
+    }
+    setFwChecking(true);
+    setFwError("");
+    try {
+      const result = await onCheckFirmware(0);
+      setFwInfo(result);
+      setFwChecked(true);
+    } catch (err) {
+      setFwError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFwChecking(false);
+    }
+  };
+
+  const handleStartOta = (info: FirmwareUpdateInfo) => {
+    if (!simMode && !isConnected) {
+      Alert.alert("Watch disconnected", "Connect to your watch via Bluetooth before installing firmware.");
+      return;
+    }
+    if (!simMode && watchBattery < info.minWatchBattery) {
+      Alert.alert(
+        "Battery too low",
+        `Watch battery is ${watchBattery}%. Please charge it to at least ${info.minWatchBattery}% before flashing v${info.version}.`
+      );
+      return;
+    }
+    Alert.alert(
+      `Install Firmware v${info.version}?`,
+      `This will download ${info.otaFileName}, verify hardware ID 4058 (0x0fda), and flash your watch over BLE.\n\nKeep Bluetooth on and keep the watch close until it finishes rebooting.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Download & Install",
+          onPress: async () => {
+            setFwError("");
+            setFwProgress({ pct: 1, stage: "Downloading firmware…" });
+            try {
+              await onInstallFirmware(info, (pct, stage) => setFwProgress({ pct, stage }));
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+              Alert.alert(
+                "Firmware Sent",
+                `v${info.version} has been transferred and verified. Your watch should reboot to complete the update.`
+              );
+            } catch (err) {
+              setFwError(err instanceof Error ? err.message : String(err));
+              Alert.alert("Update Failed", err instanceof Error ? err.message : String(err));
+            } finally {
+              setFwProgress(null);
+            }
+          },
+        },
+      ]
+    );
+  };
 
   const confirmSys = (action: SystemAction, label: string, destructive = false) => {
     Alert.alert(label, `Send remote command '${action}' (0x0006) to your watch?`, [
@@ -1068,6 +1157,68 @@ export function GeneralScreen({
         <SettingsRow title="Bluetooth" rightText={WATCH_DEFAULTS.mac} />
         <SettingsRow title="Serial Number" rightText={WATCH_DEFAULTS.serial} />
         <SettingsRow title="Version" rightText={WATCH_DEFAULTS.osVersion} isLast />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="Firmware Update (OTA)"
+        footer={
+          fwError
+            ? `Error: ${fwError}`
+            : fwInfo
+            ? `${fwInfo.otaFileName} · min ${fwInfo.minWatchBattery}% battery · otaFrame v${fwInfo.otaFrameVersion}`
+            : "Checks Creek cloud (appFrameVersion=3, hardware ID 4058) and verifies 0x0fda before flashing."
+        }
+      >
+        <SettingsRow
+          icon="cloud-download-outline"
+          iconBg={fwInfo ? COLORS.green : COLORS.blue}
+          title={fwChecking ? "Checking for updates…" : "Check for Firmware Update"}
+          subtitle={
+            fwInfo
+              ? `Update available: v${fwInfo.version}`
+              : fwChecked
+              ? `Up to date (${WATCH_DEFAULTS.osVersion})`
+              : cloudSession
+              ? `Current: ${WATCH_DEFAULTS.osVersion}`
+              : "Sign in to check Creek cloud"
+          }
+          rightText={fwChecking ? "" : fwInfo ? `v${fwInfo.version}` : ""}
+          showChevron={!fwChecking}
+          isLast={!fwInfo && !fwProgress}
+          onPress={() => {
+            if (!fwChecking && !fwProgress) void handleCheckFw();
+          }}
+        />
+        {fwInfo ? (
+          <View style={styles.otaCard}>
+            <Text style={styles.otaTitle}>v{fwInfo.version} available</Text>
+            {fwInfo.releaseNotes ? (
+              <Text style={styles.otaNotes}>{fwInfo.releaseNotes}</Text>
+            ) : null}
+            <Text style={styles.otaMeta}>
+              Package: {fwInfo.otaFileName} · Watch battery: {watchBattery}%
+            </Text>
+            {fwProgress ? (
+              <View style={styles.otaProgressWrap}>
+                <View style={styles.otaProgressTrack}>
+                  <View style={[styles.otaProgressFill, { width: `${fwProgress.pct}%` }]} />
+                </View>
+                <Text style={styles.otaProgressText}>
+                  {fwProgress.stage} ({fwProgress.pct}%)
+                </Text>
+              </View>
+            ) : (
+              <TouchableOpacity
+                activeOpacity={0.85}
+                onPress={() => handleStartOta(fwInfo)}
+                style={styles.otaBtn}
+              >
+                <Ionicons name="download-outline" size={16} color="#090A0C" />
+                <Text style={styles.otaBtnText}>Download & Install v{fwInfo.version}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        ) : null}
       </SettingsGroup>
 
       <SettingsGroup title="System & Engineering">
@@ -1612,6 +1763,61 @@ const styles = StyleSheet.create({
     marginBottom: 16,
     borderWidth: 1,
     borderColor: "rgba(59,130,246,0.35)",
+  },
+  otaCard: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: "rgba(255,255,255,0.08)",
+  },
+  otaTitle: {
+    color: COLORS.ink,
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  otaNotes: {
+    color: COLORS.inkSecondary,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  otaMeta: {
+    color: COLORS.inkMuted,
+    fontSize: 12,
+  },
+  otaBtn: {
+    marginTop: 4,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    backgroundColor: COLORS.green,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  otaBtnText: {
+    color: "#090A0C",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  otaProgressWrap: {
+    marginTop: 4,
+    gap: 6,
+  },
+  otaProgressTrack: {
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: "rgba(255,255,255,0.12)",
+    overflow: "hidden",
+  },
+  otaProgressFill: {
+    height: "100%",
+    borderRadius: 3,
+    backgroundColor: COLORS.green,
+  },
+  otaProgressText: {
+    color: COLORS.inkSecondary,
+    fontSize: 12,
   },
   authCard: {
     backgroundColor: COLORS.card,

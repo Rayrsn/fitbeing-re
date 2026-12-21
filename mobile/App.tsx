@@ -6,8 +6,11 @@ import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import {
   CloudSession,
+  FirmwareUpdateInfo,
   OnlineDial,
+  checkFirmwareUpdate,
   clearCloudAuth,
+  downloadAndExtractFirmwareOta,
   downloadDialZip,
   fetchGitHubDials,
   fetchOnlineDials,
@@ -620,6 +623,35 @@ function MainApp() {
       {route === "general" && (
         <GeneralScreen
           watchName={watchName}
+          cloudSession={cloudSession}
+          watchBattery={deviceInfo.batteryPct}
+          isConnected={connected}
+          simMode={simMode}
+          onOpenSignIn={() => setAuthOpen(true)}
+          onCheckFirmware={async (recoverFlag = 0) => {
+            if (!cloudSession) {
+              throw new Error("Sign in to FitBeing Cloud first");
+            }
+            return checkFirmwareUpdate(cloudSession, {
+              firmwareId: WATCH_DEFAULTS.deviceId,
+              currentVersion: WATCH_DEFAULTS.osVersion,
+              macId: WATCH_DEFAULTS.mac,
+              recoverFlag,
+            });
+          }}
+          onInstallFirmware={async (info: FirmwareUpdateInfo, onProgress) => {
+            onProgress(2, "Downloading firmware zip…");
+            const { fileName, otaBytes } = await downloadAndExtractFirmwareOta(
+              info.firmwareUrl,
+              info.otaFileName,
+              (pct) => onProgress(Math.max(2, Math.round(pct * 0.25)), `Downloading firmware ${pct}%…`)
+            );
+            onProgress(26, `Verified ${fileName} (0x0fda). Flashing…`);
+            await creekBle.uploadFirmwareOta(otaBytes, fileName, (pct, stage) => {
+              const mapped = 26 + Math.round(pct * 0.74);
+              onProgress(Math.min(100, mapped), stage);
+            });
+          }}
           onRenameWatch={setWatchName}
           onSyncTime={handleSyncTime}
           onOpenDiagnostics={async () => {

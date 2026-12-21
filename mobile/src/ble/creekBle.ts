@@ -805,6 +805,92 @@ export class CreekBleService {
     }
     onProgress?.(100, "Installed on watch");
   }
+
+  async uploadFirmwareOta(
+    otaBytes: Uint8Array,
+    remoteFileName: string,
+    onProgress?: (pct: number, stage: string) => void
+  ): Promise<void> {
+    const prn = 8;
+    const startPkt = buildFileStartPacket(remoteFileName, otaBytes.length, prn, 0);
+    const midPkts = buildFileMiddlePackets(otaBytes, 244);
+    const endPkt = buildFileEndPacket(otaBytes, 0, 0);
+
+    this.emit({
+      dir: "TX",
+      cmdHex: "0x00d1",
+      crcValid: null,
+      hex: bytesToHex(startPkt),
+      decoded: `OTA start ${remoteFileName} (${otaBytes.length} B, ${midPkts.length} chunks)`,
+    });
+
+    if (this.simMode || !this.device) {
+      for (let i = 1; i <= 10; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const pct = i * 10;
+        onProgress?.(pct, pct < 100 ? `Sim flashing firmware ${pct}%…` : "Update transferred — watch rebooting");
+      }
+      this.emit({
+        dir: "RX",
+        cmdHex: "0x00d4",
+        crcValid: true,
+        hex: bytesToHex(endPkt),
+        decoded: JSON.stringify({ simulated: true, ok: true, remoteFileName, bytes: otaBytes.length }),
+      });
+      return;
+    }
+
+    // 1. Start (0xD1)
+    onProgress?.(1, "Starting OTA transfer…");
+    const startAckPromise = this.waitForUploadAck(FILE_OP_START, 10000);
+    await this.device.writeCharacteristicWithoutResponseForService(
+      CREEK_SERVICE_UUID,
+      CREEK_TX_CHAR_UUID,
+      Buffer.from(startPkt).toString("base64")
+    );
+    await startAckPromise;
+
+    // 2. Middle chunks (0xD2) in windows of `prn`
+    for (let i = 0; i < midPkts.length; i++) {
+      const isWindowEnd = (i + 1) % prn === 0 || i === midPkts.length - 1;
+      const midAckPromise = isWindowEnd ? this.waitForUploadAck(FILE_OP_MIDDLE, 5000) : null;
+      await this.device.writeCharacteristicWithoutResponseForService(
+        CREEK_SERVICE_UUID,
+        CREEK_TX_CHAR_UUID,
+        Buffer.from(midPkts[i]).toString("base64")
+      );
+      if (midAckPromise) {
+        await midAckPromise;
+      } else {
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      const pct = Math.min(98, Math.round(((i + 1) / Math.max(1, midPkts.length)) * 96) + 2);
+      if (isWindowEnd || i === 0) {
+        onProgress?.(pct, `Flashing firmware ${pct}%…`);
+      }
+    }
+
+    // 3. End (0xD4) with CRC-16/CCITT-FALSE (30s timeout while watch validates 2 MB image & reboots)
+    onProgress?.(99, "Verifying CRC & rebooting watch…");
+    this.emit({
+      dir: "TX",
+      cmdHex: "0x00d4",
+      crcValid: null,
+      hex: bytesToHex(endPkt),
+      decoded: `OTA end ${remoteFileName}`,
+    });
+    const endAckPromise = this.waitForUploadAck(FILE_OP_END, 30000);
+    await this.device.writeCharacteristicWithoutResponseForService(
+      CREEK_SERVICE_UUID,
+      CREEK_TX_CHAR_UUID,
+      Buffer.from(endPkt).toString("base64")
+    );
+    const endAck = await endAckPromise;
+    if (endAck && endAck.length >= 3 && endAck[2] !== 0) {
+      throw new Error(`Watch rejected OTA firmware (status ${endAck[2]})`);
+    }
+    onProgress?.(100, "Update transferred — watch rebooting");
+  }
 }
 
 export const creekBle = new CreekBleService();

@@ -9,6 +9,7 @@
 
 import bcrypt from "bcryptjs";
 import * as SecureStore from "expo-secure-store";
+import { unzipSync } from "fflate";
 import forge from "node-forge";
 
 const CLOUD_AUTH_KEY = "krono_fitbeing_cloud_auth_v1";
@@ -375,4 +376,125 @@ export function resolveDialCatalogMeta(
     previewUrl: match.previewUrl,
     category: match.category,
   };
+}
+
+export interface FirmwareUpdateInfo {
+  version: string;
+  firmwareUrl: string;
+  releaseNotes: string;
+  otaFileName: string;
+  otaFrameVersion: string;
+  minWatchBattery: number;
+}
+
+const UPGRADE_CHECK_PATH = "/service-device/v1/upgrade";
+
+export async function checkFirmwareUpdate(
+  session: CloudSession,
+  opts: {
+    firmwareId?: number;
+    currentVersion: string;
+    macId: string;
+    recoverFlag?: number;
+  }
+): Promise<FirmwareUpdateInfo | null> {
+  const normalizedVer =
+    opts.currentVersion.replace(/^.*?v?\s*/i, (m) => (/\d/.test(m) ? m : "")).replace(/[^0-9.]/g, "") ||
+    "1.0.4";
+  const body = {
+    appName: "Fitbeing",
+    appVersion: "2.8.15",
+    firmwareId: opts.firmwareId ?? 4058,
+    firmwareVersion: normalizedVer,
+    libraryVersion: "",
+    macId: opts.macId,
+    phoneModel: "Android",
+    phoneSystem: "Android",
+    recoverFlag: opts.recoverFlag ?? 0,
+    appFrameVersion: 3,
+    popupNum: 0,
+  };
+
+  const resp = await fetch(`${session.domain.replace(/\/+$/, "")}${UPGRADE_CHECK_PATH}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "Lang-Code": "en",
+      "User-Agent": "FitBeing/2.8.15 (Android)",
+      Authorization: session.token,
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Firmware check failed (HTTP ${resp.status})`);
+  }
+  const json = await resp.json();
+  if (json?.code !== 0 && json?.code !== 200) {
+    throw new Error(json?.message ? String(json.message) : `Upgrade API error (code ${json?.code})`);
+  }
+  const d = json?.data;
+  if (!d || typeof d !== "object" || typeof d.firmwareUrl !== "string" || !d.firmwareUrl) {
+    return null;
+  }
+
+  let otaFileName = "upload.ota";
+  let otaFrameVersion = "2";
+  let minWatchBattery = 30;
+  if (typeof d.extendJson === "string" && d.extendJson.trim()) {
+    try {
+      const ext = JSON.parse(d.extendJson);
+      if (ext?.otaFrameVersion != null) otaFrameVersion = String(ext.otaFrameVersion);
+      if (ext?.otaWatchBatteryRequire != null) {
+        const parsed = Number(ext.otaWatchBatteryRequire);
+        if (Number.isFinite(parsed) && parsed > 0) minWatchBattery = parsed;
+      }
+      if (Array.isArray(ext?.rule) && typeof ext.rule[0]?.name === "string" && ext.rule[0].name) {
+        otaFileName = ext.rule[0].name;
+      }
+    } catch {
+      // keep defaults if extendJson cannot be parsed
+    }
+  }
+
+  return {
+    version: String(d.firmwareVersion ?? "").replace(/^v/i, ""),
+    firmwareUrl: d.firmwareUrl,
+    releaseNotes: typeof d.upgradeIntroduce === "string" ? d.upgradeIntroduce : "",
+    otaFileName,
+    otaFrameVersion,
+    minWatchBattery,
+  };
+}
+
+export async function downloadAndExtractFirmwareOta(
+  firmwareUrl: string,
+  expectedOtaName?: string,
+  onProgress?: (pct: number) => void
+): Promise<{ fileName: string; otaBytes: Uint8Array }> {
+  const zipBytes = await downloadDialZip(firmwareUrl, onProgress);
+  const files = unzipSync(zipBytes);
+  const names = Object.keys(files);
+  const targetKey =
+    (expectedOtaName
+      ? names.find((k) => k === expectedOtaName || k.endsWith(`/${expectedOtaName}`))
+      : undefined) ?? names.find((k) => k.toLowerCase().endsWith(".ota"));
+
+  if (!targetKey) {
+    throw new Error("No .ota firmware image found inside downloaded archive");
+  }
+  const otaBytes = files[targetKey];
+  if (!otaBytes || otaBytes.length < 32) {
+    throw new Error("Extracted .ota firmware image is invalid or truncated");
+  }
+  const view = new DataView(otaBytes.buffer, otaBytes.byteOffset, otaBytes.byteLength);
+  const hwId = view.getUint32(0x10, true);
+  if (hwId !== 4058) {
+    throw new Error(
+      `Firmware hardware ID mismatch: expected 4058 (0x0fda), got ${hwId} (0x${hwId.toString(16)})`
+    );
+  }
+  const fileName = targetKey.includes("/") ? targetKey.slice(targetKey.lastIndexOf("/") + 1) : targetKey;
+  return { fileName, otaBytes };
 }
