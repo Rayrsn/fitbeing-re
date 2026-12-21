@@ -541,9 +541,9 @@ export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
     }
     if (typeof scr[3]?.[0] === "number") screenRadius = scr[3][0];
   }
-  const fwMaj = typeof parsed[3]?.[0] === "number" ? parsed[3][0] : 1;
-  const fwMin = typeof parsed[4]?.[0] === "number" ? parsed[4][0] : 0;
-  const fwMic = typeof parsed[5]?.[0] === "number" ? parsed[5][0] : 4;
+  const fwMaj = typeof parsed[2]?.[0] === "number" ? parsed[2][0] : 1;
+  const fwMin = typeof parsed[3]?.[0] === "number" ? parsed[3][0] : 0;
+  const fwMic = typeof parsed[4]?.[0] === "number" ? parsed[4][0] : 0;
   const fMaj = typeof parsed[13]?.[0] === "number" ? parsed[13][0] : 1;
   const fMin = typeof parsed[14]?.[0] === "number" ? parsed[14][0] : 0;
   const fMic = typeof parsed[15]?.[0] === "number" ? parsed[15][0] : 109;
@@ -1070,6 +1070,7 @@ export function buildStandingRemindSetPayload(state: StandingRemindState): Uint8
     pbFieldVarint(4, state.startMinute),
     pbFieldVarint(5, state.endHour),
     pbFieldVarint(6, state.endMinute),
+    pbFieldBytes(7, new Uint8Array([1, 1, 1, 1, 1, 1, 1])),
   ]);
   return concatBytes([pbFieldVarint(1, OPERATE_SET), pbFieldBytes(2, sub)]);
 }

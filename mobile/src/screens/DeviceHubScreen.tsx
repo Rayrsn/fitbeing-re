@@ -321,14 +321,6 @@ export function DeviceHubScreen({
             onPress={() => onNavigate("display")}
           />
           <SettingsRow
-            icon="layers-outline"
-            iconBg="#6366F1"
-            title="Quick Cards"
-            subtitle="Swipe widgets (0x001a)"
-            showChevron
-            onPress={() => onNavigate("quickcards")}
-          />
-          <SettingsRow
             icon="radio-button-on-outline"
             iconBg={COLORS.orange}
             title="Crown & Side Button"

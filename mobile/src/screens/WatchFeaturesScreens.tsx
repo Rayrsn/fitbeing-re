@@ -739,6 +739,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 12,
     borderRadius: 12,
+    minWidth: 108,
+    flexShrink: 0,
   },
   secondaryBtnText: {
     color: COLORS.ink,
