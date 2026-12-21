@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_BASE_URL = "https://cloud-global.creekcould.com"
+DEFAULT_BASE_URL = "https://cloud-frankfurt.creekcould.com"
 DEFAULT_PATH = "/service-device/v1/upgrade"
 
 
@@ -67,7 +67,7 @@ def build_request(
         "User-Agent": f"FitBeing/{app_version} (Android)",
     }
     if token:
-        headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+        headers["Authorization"] = token
     if key_id:
         headers["keyId"] = key_id
 

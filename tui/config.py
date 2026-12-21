@@ -77,8 +77,9 @@ THEMES: dict[str, Theme] = {
 THEME_ORDER = list(THEMES.keys())
 
 BASE_URLS = [
-    "https://cloud-global.creekcould.com",
     "https://cloud-frankfurt.creekcould.com",
+    "https://cloud-ohio.creekcould.com",
+    "https://cloud-global.creekcould.com",
     "https://cloud-hk.creekcould.com/fitbeing",
     "https://open.creekcould.com",
 ]
@@ -91,7 +92,7 @@ METHODS = ["POST", "GET"]
 @dataclass
 class TuiConfig:
     theme: str = "bubblegum"
-    base_url: str = "https://cloud-global.creekcould.com"
+    base_url: str = "https://cloud-frankfurt.creekcould.com"
     firmware_id: str = "4058"
     firmware_version: str = ""
     watch_mac: str = "F4:4E:FD:A2:F2:6F"

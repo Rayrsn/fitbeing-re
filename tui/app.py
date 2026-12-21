@@ -310,8 +310,11 @@ class FitBeingTUI:
             self.tool_out_ok = res.ok
             if res.ok and res.token:
                 self.session_token = res.token
+                if res.domain:
+                    self.config.base_url = res.domain.rstrip("/")
+                    self.config.save()
                 self._refresh_actions()
-                self.status = f"Signed in as {email}"
+                self.status = f"Signed in ({res.country_code or 'ok'})"
                 self.status_ok = True
             else:
                 self.status = "Login failed (see Tools)"

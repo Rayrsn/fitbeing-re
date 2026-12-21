@@ -12,7 +12,7 @@ Implements the client-side AuthLoginRequestModel contract recovered from FitBein
       "customerCode": "",
       "key": bcrypt(FITBEING_APP_KEY),
       "mobileId": "<uuid>",
-      "password": base64(RSA_PKCS1v15(FITBEING_RSA_PUBLIC_KEY, md5(pw)[:18] + sha256(sha256(pw))[-18:]))
+      "password": base64(RSA_PKCS1v15(FITBEING_RSA_PUBLIC_KEY, md5(pw)[:18] + sha256(pw)[-18:]))
     }
 
 Supply FITBEING_APP_KEY and FITBEING_RSA_PUBLIC_KEY via environment variables
@@ -31,7 +31,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_BASE_URL = "https://cloud-global.creekcould.com"
+DEFAULT_BASE_URL = "https://cloud-frankfurt.creekcould.com"
 AUTH_LOGIN_PATH = "/service-user/v2/authManager/login"
 LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "local_config.json"
 
@@ -55,6 +55,8 @@ class AuthResult:
     ok: bool
     message: str
     token: str | None = None
+    domain: str | None = None
+    country_code: str | None = None
     raw_response: dict | None = None
 
 
@@ -72,10 +74,9 @@ def load_crypto_config() -> tuple[str | None, str | None]:
 
 
 def encrypt_password(raw_password: str, rsa_public_key_pem: str) -> str:
-    md5_hex = hashlib.md5(raw_password.encode("utf-8")).hexdigest()[:18]
-    sha1 = hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
-    sha2 = hashlib.sha256(sha1.encode("utf-8")).hexdigest()
-    combined = (md5_hex + sha2[-18:]).encode("utf-8")
+    md5_18 = hashlib.md5(raw_password.encode("utf-8")).hexdigest()[:18]
+    sha_18 = hashlib.sha256(raw_password.encode("utf-8")).hexdigest()[-18:]
+    combined = (md5_18 + sha_18).encode("utf-8")
 
     # Supports either `cryptography` or `pycryptodome` (both commonly available)
     try:
@@ -162,6 +163,8 @@ def login_with_credentials(
     code = data.get("code")
     body = data.get("data")
     token: str | None = None
+    domain: str | None = None
+    country_code: str | None = None
     if isinstance(body, dict):
         tok_info = body.get("tokenInfo") if isinstance(body.get("tokenInfo"), dict) else body
         token = (
@@ -169,9 +172,19 @@ def login_with_credentials(
             or tok_info.get("token")
             or tok_info.get("access_token")
         )
+        domain = body.get("domain")
+        country_code = body.get("countryCode")
 
     if code in (0, 200) and token:
-        return AuthResult(ok=True, message="Login successful (token stored in memory).", token=token, raw_response=data)
+        msg = f"Login successful (region={country_code or 'unknown'}, domain={domain or base_url})."
+        return AuthResult(
+            ok=True,
+            message=msg,
+            token=token,
+            domain=domain,
+            country_code=country_code,
+            raw_response=data,
+        )
     return AuthResult(
         ok=False,
         message=f"Login failed (code={code}): {data.get('message')}",
