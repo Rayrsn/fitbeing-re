@@ -1,11 +1,14 @@
 /**
- * Real Android BLE client (react-native-ble-plx) with verified Sim Mode fallback
- * so the 3D companion app works both live with the Btalk 3 GPS and offline.
+ * Real Android BLE client (react-native-ble-plx) with:
+ * - Already-connected Creek (0ff0) device auto-attach
+ * - Direct Android MAC connect (works for bonded/cached watches not advertising)
+ * - Nearby BLE radar scanner + one-tap connect
+ * - Verified Sim Mode fallback
  */
 
 import { Buffer } from "buffer";
 import { PermissionsAndroid, Platform } from "react-native";
-import { BleManager, Device, Subscription } from "react-native-ble-plx";
+import { BleManager, Device, State, Subscription } from "react-native-ble-plx";
 import {
   CREEK_RX_CHAR_UUID,
   CREEK_SERVICE_UUID,
@@ -49,6 +52,14 @@ export interface BleLogEntry {
   decoded: string;
 }
 
+export interface ScannedDevice {
+  id: string;
+  name: string;
+  rssi: number | null;
+  isBtalk: boolean;
+  alreadyConnected?: boolean;
+}
+
 export const SIM_DIALS: WatchDialsReply = {
   installedCount: 7,
   maxSlots: 12,
@@ -82,6 +93,17 @@ export const SIM_SCREEN: ScreenSettings = {
   aodSwitch: true,
 };
 
+function isBtalkMatch(dev: Device, targetMac = WATCH_DEFAULTS.mac): boolean {
+  const macMatch = dev.id.toUpperCase() === targetMac.toUpperCase();
+  const label = (dev.name ?? dev.localName ?? "").toLowerCase();
+  const nameMatch =
+    label.includes("btalk") || label.includes("zeblaze") || label.includes("leopard");
+  const svcMatch = (dev.serviceUUIDs ?? []).some((u) =>
+    u.toLowerCase().includes("0ff0")
+  );
+  return macMatch || nameMatch || svcMatch;
+}
+
 export class CreekBleService {
   private manager: BleManager | null = null;
   private device: Device | null = null;
@@ -114,7 +136,9 @@ export class CreekBleService {
       cmdHex: "MODE",
       crcValid: null,
       hex: "",
-      decoded: enabled ? "Switched to SIM mode (verified Btalk 3 GPS profile)" : "Switched to LIVE BLE mode",
+      decoded: enabled
+        ? "Switched to SIM mode (verified Btalk 3 GPS profile)"
+        : "Switched to LIVE BLE mode",
     });
   }
 
@@ -153,7 +177,7 @@ export class CreekBleService {
     return loc === "granted";
   }
 
-  async connect(targetMac: string = WATCH_DEFAULTS.mac): Promise<boolean> {
+  private async ensureReady(): Promise<BleManager | null> {
     const ok = await this.requestPermissions();
     if (!ok) {
       this.emit({
@@ -161,12 +185,113 @@ export class CreekBleService {
         cmdHex: "PERM",
         crcValid: null,
         hex: "",
-        decoded: "Bluetooth permissions denied. Staying in SIM mode.",
+        decoded: "Bluetooth permissions denied. Grant Nearby Devices & Location.",
       });
-      return false;
+      return null;
+    }
+    const mgr = this.getManager();
+    const state = await mgr.state();
+    if (state !== State.PoweredOn) {
+      this.emit({
+        dir: "SYS",
+        cmdHex: "BT",
+        crcValid: false,
+        hex: "",
+        decoded: "Bluetooth is off — turn on Bluetooth and retry.",
+      });
+      return null;
+    }
+    return mgr;
+  }
+
+  private async _attachDevice(connected: Device): Promise<void> {
+    await connected.discoverAllServicesAndCharacteristics();
+    this.device = connected;
+    this.simMode = false;
+
+    this.notifySub?.remove();
+    this.notifySub = connected.monitorCharacteristicForService(
+      CREEK_SERVICE_UUID,
+      CREEK_RX_CHAR_UUID,
+      (err, char) => {
+        if (err || !char?.value) return;
+        const raw = new Uint8Array(Buffer.from(char.value, "base64"));
+        const frame = this.reassembler.feed(raw);
+        if (!frame) return;
+        const cmdHex = `0x${frame.cmdId.toString(16).padStart(4, "0")}`;
+        const decoded = frame.payload.length ? pbPretty(frame.payload) : {};
+        this.emit({
+          dir: "RX",
+          cmdHex,
+          crcValid: frame.crcValid,
+          hex: bytesToHex(frame.payload),
+          decoded: JSON.stringify(decoded, null, 2),
+        });
+        const resolver =
+          this.pending.get(frame.cmdId) ?? this.pending.get(frame.cmdId & 0xff);
+        if (resolver) {
+          this.pending.delete(frame.cmdId);
+          resolver(frame);
+        }
+      }
+    );
+
+    this.emit({
+      dir: "SYS",
+      cmdHex: "CONN",
+      crcValid: true,
+      hex: "",
+      decoded: `Connected live to ${connected.name ?? connected.id} (${connected.id})`,
+    });
+  }
+
+  async connectSmart(targetMac: string = WATCH_DEFAULTS.mac): Promise<boolean> {
+    const mgr = await this.ensureReady();
+    if (!mgr) return false;
+    mgr.stopDeviceScan();
+
+    // Path A: Already connected to this Android phone (e.g. via FitBeing or OS bond)
+    try {
+      const existing = await mgr.connectedDevices([CREEK_SERVICE_UUID]);
+      if (existing.length > 0) {
+        const match =
+          existing.find((d) => d.id.toUpperCase() === targetMac.toUpperCase()) ??
+          existing[0];
+        this.emit({
+          dir: "SYS",
+          cmdHex: "ATCH",
+          crcValid: null,
+          hex: "",
+          decoded: `Attaching to connected watch ${match.name ?? match.id}...`,
+        });
+        const conn = await match.connect({ requestMTU: 247 });
+        await this._attachDevice(conn);
+        return true;
+      }
+    } catch {
+      // fall through to direct MAC connect
     }
 
-    const mgr = this.getManager();
+    // Path B: Direct Android MAC connect (works for bonded/cached watches not advertising)
+    try {
+      this.emit({
+        dir: "SYS",
+        cmdHex: "DIR",
+        crcValid: null,
+        hex: "",
+        decoded: `Connecting directly to ${targetMac}...`,
+      });
+      const conn = await mgr.connectToDevice(targetMac, {
+        timeout: 6000,
+        requestMTU: 247,
+      });
+      await this._attachDevice(conn);
+      return true;
+    } catch {
+      // fall through to BLE scan
+    }
+
+    // Path C: Fallback BLE scan
     this.emit({
       dir: "SYS",
       cmdHex: "SCAN",
@@ -179,7 +304,11 @@ export class CreekBleService {
       const found = await new Promise<Device>((resolve, reject) => {
         const timer = setTimeout(() => {
           mgr.stopDeviceScan();
-          reject(new Error("Scan timeout (10s). Ensure watch is nearby & disconnected from FitBeing."));
+          reject(
+            new Error(
+              "Watch not found. Keep it awake & close FitBeing, or pick it from Nearby Radar."
+            )
+          );
         }, 10000);
 
         mgr.startDeviceScan(null, { allowDuplicates: false }, (err, dev) => {
@@ -189,10 +318,7 @@ export class CreekBleService {
             reject(err);
             return;
           }
-          if (!dev) return;
-          const matchMac = dev.id.toUpperCase() === targetMac.toUpperCase();
-          const matchName = (dev.name ?? dev.localName ?? "").toLowerCase().includes("btalk");
-          if (matchMac || matchName) {
+          if (dev && isBtalkMatch(dev, targetMac)) {
             clearTimeout(timer);
             mgr.stopDeviceScan();
             resolve(dev);
@@ -200,55 +326,110 @@ export class CreekBleService {
         });
       });
 
-      const connected = await found.connect({ requestMTU: 247 });
-      await connected.discoverAllServicesAndCharacteristics();
-      this.device = connected;
-      this.simMode = false;
-
-      this.notifySub?.remove();
-      this.notifySub = connected.monitorCharacteristicForService(
-        CREEK_SERVICE_UUID,
-        CREEK_RX_CHAR_UUID,
-        (err, char) => {
-          if (err || !char?.value) return;
-          const raw = new Uint8Array(Buffer.from(char.value, "base64"));
-          const frame = this.reassembler.feed(raw);
-          if (!frame) return;
-          const cmdHex = `0x${frame.cmdId.toString(16).padStart(4, "0")}`;
-          const decoded = frame.payload.length ? pbPretty(frame.payload) : {};
-          this.emit({
-            dir: "RX",
-            cmdHex,
-            crcValid: frame.crcValid,
-            hex: bytesToHex(frame.payload),
-            decoded: JSON.stringify(decoded, null, 2),
-          });
-          const resolver = this.pending.get(frame.cmdId) ?? this.pending.get(frame.cmdId & 0xff);
-          if (resolver) {
-            this.pending.delete(frame.cmdId);
-            resolver(frame);
-          }
-        }
-      );
-
-      this.emit({
-        dir: "SYS",
-        cmdHex: "CONN",
-        crcValid: true,
-        hex: "",
-        decoded: `Connected live to ${connected.name ?? targetMac} (${connected.id})`,
-      });
+      const conn = await found.connect({ requestMTU: 247 });
+      await this._attachDevice(conn);
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       this.emit({
         dir: "SYS",
         cmdHex: "ERR",
         crcValid: false,
         hex: "",
-        decoded: msg,
+        decoded: err instanceof Error ? err.message : String(err),
       });
       return false;
+    }
+  }
+
+  async connect(targetMac: string = WATCH_DEFAULTS.mac): Promise<boolean> {
+    return this.connectSmart(targetMac);
+  }
+
+  async connectById(deviceId: string): Promise<boolean> {
+    const mgr = await this.ensureReady();
+    if (!mgr) return false;
+    mgr.stopDeviceScan();
+
+    try {
+      this.emit({
+        dir: "SYS",
+        cmdHex: "CONN",
+        crcValid: null,
+        hex: "",
+        decoded: `Connecting to ${deviceId}...`,
+      });
+      const conn = await mgr.connectToDevice(deviceId, {
+        timeout: 10000,
+        requestMTU: 247,
+      });
+      await this._attachDevice(conn);
+      return true;
+    } catch (err) {
+      this.emit({
+        dir: "SYS",
+        cmdHex: "ERR",
+        crcValid: false,
+        hex: "",
+        decoded: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async scanDevices(onUpdate: (devices: ScannedDevice[]) => void): Promise<void> {
+    const mgr = await this.ensureReady();
+    if (!mgr) return;
+    mgr.stopDeviceScan();
+
+    const map = new Map<string, ScannedDevice>();
+    const publish = () => {
+      const list = Array.from(map.values()).sort((a, b) => {
+        const scoreA = (a.alreadyConnected ? 4 : 0) + (a.isBtalk ? 2 : 0);
+        const scoreB = (b.alreadyConnected ? 4 : 0) + (b.isBtalk ? 2 : 0);
+        if (scoreA !== scoreB) return scoreB - scoreA;
+        return (b.rssi ?? -999) - (a.rssi ?? -999);
+      });
+      onUpdate(list);
+    };
+
+    try {
+      const existing = await mgr.connectedDevices([CREEK_SERVICE_UUID]);
+      for (const dev of existing) {
+        map.set(dev.id, {
+          id: dev.id,
+          name: dev.name ?? dev.localName ?? "Creek Watch",
+          rssi: dev.rssi,
+          isBtalk: true,
+          alreadyConnected: true,
+        });
+      }
+      if (map.size > 0) publish();
+    } catch {
+      // ignore if connectedDevices fails
+    }
+
+    mgr.startDeviceScan(null, { allowDuplicates: true }, (err, dev) => {
+      if (err || !dev) return;
+      const btalk = isBtalkMatch(dev);
+      const name = dev.name ?? dev.localName ?? "";
+      if (!name && !btalk && !map.has(dev.id)) return;
+      const prev = map.get(dev.id);
+      map.set(dev.id, {
+        id: dev.id,
+        name: name || prev?.name || "Unnamed BLE",
+        rssi: dev.rssi ?? prev?.rssi ?? null,
+        isBtalk: btalk || Boolean(prev?.isBtalk),
+        alreadyConnected: prev?.alreadyConnected,
+      });
+      publish();
+    });
+  }
+
+  stopScan(): void {
+    try {
+      this.manager?.stopDeviceScan();
+    } catch {
+      // ignore
     }
   }
 
@@ -374,8 +555,16 @@ export class CreekBleService {
     await this.sendRaw(CMD_MESSAGE, buildNotifyPushPayload(title, content));
   }
 
-  async pushWeather(curTemp = 22, maxTemp = 26, minTemp = 16, city = "Local"): Promise<void> {
-    await this.sendRaw(CMD_WEATHER, buildWeatherPushPayload({ curTemp, maxTemp, minTemp, city }));
+  async pushWeather(
+    curTemp = 22,
+    maxTemp = 26,
+    minTemp = 16,
+    city = "Local"
+  ): Promise<void> {
+    await this.sendRaw(
+      CMD_WEATHER,
+      buildWeatherPushPayload({ curTemp, maxTemp, minTemp, city })
+    );
   }
 }
 

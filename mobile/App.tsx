@@ -8,8 +8,10 @@ import {
   SIM_DEVICE_INFO,
   SIM_DIALS,
   SIM_SCREEN,
+  ScannedDevice,
   creekBle,
 } from "./src/ble/creekBle";
+import { ConnectModal } from "./src/components/ConnectModal";
 import { DeviceInfo, ScreenSettings, hexToBytes } from "./src/protocol/creekProto";
 import { ControlScreen } from "./src/screens/ControlScreen";
 import { LabScreen } from "./src/screens/LabScreen";
@@ -40,6 +42,10 @@ function MainApp() {
   const [pulseTrigger, setPulseTrigger] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
   const [logs, setLogs] = useState<BleLogEntry[]>([]);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [connectStatus, setConnectStatus] = useState("");
+  const [scanned, setScanned] = useState<ScannedDevice[]>([]);
 
   const accentColor = DIAL_PALETTES[activeDial]?.accent ?? COLORS.mint;
 
@@ -55,35 +61,74 @@ function MainApp() {
     setTimeout(() => setStatusMsg((cur) => (cur === msg ? "" : cur)), 3200);
   };
 
-  const handleToggleConnect = async () => {
-    if (connected) {
-      await creekBle.disconnect();
-      setConnected(false);
-      setSimMode(true);
-      flash("Disconnected · SIM mode active");
-      return;
-    }
-    flash("Scanning for Btalk 3 GPS...");
-    const ok = await creekBle.connect(WATCH_DEFAULTS.mac);
-    setConnected(ok);
-    setSimMode(!ok);
+  const afterConnected = async () => {
+    setConnected(true);
+    setSimMode(false);
+    setPulseTrigger((n) => n + 1);
+    setConnectOpen(false);
+    creekBle.stopScan();
+    flash("Connected live to Btalk 3 GPS");
+    const [info, d, s, m] = await Promise.all([
+      creekBle.getDeviceInfo(),
+      creekBle.getDials(),
+      creekBle.getScreen(),
+      creekBle.getMtu(),
+    ]);
+    setDeviceInfo(info);
+    setDials(d.dials);
+    if (d.active) setActiveDial(d.active);
+    setScreen(s);
+    setMtu(m);
+  };
+
+  const startRadar = () => {
+    setScanned([]);
+    setConnectStatus("Scanning nearby Bluetooth devices…");
+    creekBle.scanDevices((list) => setScanned(list));
+  };
+
+  const handleToggleConnect = () => {
+    setConnectStatus(connected ? "Connected live to watch" : "");
+    setConnectOpen(true);
+    if (!connected) startRadar();
+  };
+
+  const handleCloseConnect = () => {
+    creekBle.stopScan();
+    setConnectOpen(false);
+  };
+
+  const handleQuickConnect = async () => {
+    setConnectBusy(true);
+    setConnectStatus("Trying connected → direct MAC → scan…");
+    const ok = await creekBle.connectSmart(WATCH_DEFAULTS.mac);
+    setConnectBusy(false);
     if (ok) {
-      setPulseTrigger((n) => n + 1);
-      flash("Connected live to Btalk 3 GPS");
-      const [info, d, s, m] = await Promise.all([
-        creekBle.getDeviceInfo(),
-        creekBle.getDials(),
-        creekBle.getScreen(),
-        creekBle.getMtu(),
-      ]);
-      setDeviceInfo(info);
-      setDials(d.dials);
-      if (d.active) setActiveDial(d.active);
-      setScreen(s);
-      setMtu(m);
+      await afterConnected();
     } else {
-      flash("Watch not found · staying in SIM mode");
+      setConnectStatus("Not found yet. Pick from Nearby Devices below or close FitBeing.");
+      startRadar();
     }
+  };
+
+  const handleSelectDevice = async (deviceId: string) => {
+    setConnectBusy(true);
+    setConnectStatus(`Connecting to ${deviceId}…`);
+    const ok = await creekBle.connectById(deviceId);
+    setConnectBusy(false);
+    if (ok) {
+      await afterConnected();
+    } else {
+      setConnectStatus("Could not connect to that device. Try again.");
+    }
+  };
+
+  const handleDisconnect = async () => {
+    await creekBle.disconnect();
+    setConnected(false);
+    setSimMode(true);
+    setConnectStatus("Disconnected · SIM mode active");
+    flash("Disconnected · SIM mode active");
   };
 
   const handleRefresh = async () => {
@@ -199,6 +244,26 @@ function MainApp() {
       </View>
 
       {/* Floating Glass Bottom Pill Dock */}
+      <ConnectModal
+        visible={connectOpen}
+        connected={connected}
+        simMode={simMode}
+        accentColor={accentColor}
+        busy={connectBusy}
+        statusText={connectStatus}
+        devices={scanned}
+        onClose={handleCloseConnect}
+        onQuickConnect={handleQuickConnect}
+        onRescan={startRadar}
+        onSelectDevice={handleSelectDevice}
+        onDisconnect={handleDisconnect}
+        onToggleSim={() => {
+          handleToggleSim();
+          setConnectOpen(false);
+          creekBle.stopScan();
+        }}
+      />
+
       <View style={styles.dockWrap} pointerEvents="box-none">
         <View style={styles.dock}>
           {TABS.map((t) => {
