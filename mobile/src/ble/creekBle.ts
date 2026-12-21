@@ -764,10 +764,11 @@ export class CreekBleService {
     );
     await startAckPromise;
 
-    // 2. Middle chunks (0xD2) in windows of `prn`
+    // 2. Middle chunks (0xD2) in windows of `prn` (watch only ACKs full `prn` windows)
     for (let i = 0; i < midPkts.length; i++) {
-      const isWindowEnd = (i + 1) % prn === 0 || i === midPkts.length - 1;
-      const midAckPromise = isWindowEnd ? this.waitForUploadAck(FILE_OP_MIDDLE, 3000) : null;
+      const isFullWindowEnd = (i + 1) % prn === 0;
+      const isLastChunk = i === midPkts.length - 1;
+      const midAckPromise = isFullWindowEnd ? this.waitForUploadAck(FILE_OP_MIDDLE, 3000) : null;
       await this.device.writeCharacteristicWithoutResponseForService(
         CREEK_SERVICE_UUID,
         CREEK_TX_CHAR_UUID,
@@ -776,10 +777,10 @@ export class CreekBleService {
       if (midAckPromise) {
         await midAckPromise;
       } else {
-        await new Promise((r) => setTimeout(r, 12));
+        await new Promise((r) => setTimeout(r, isLastChunk ? 30 : 12));
       }
       const pct = Math.min(98, Math.round(((i + 1) / Math.max(1, midPkts.length)) * 96) + 2);
-      if (isWindowEnd || i === 0) {
+      if (isFullWindowEnd || isLastChunk || i === 0) {
         onProgress?.(pct, `Uploading ${pct}%…`);
       }
     }
@@ -856,10 +857,11 @@ export class CreekBleService {
       throw new Error(`OTA aborted: watch rejected start (status ${startAck[2]})`);
     }
 
-    // 2. Middle chunks (0xD2) in windows of `prn`
+    // 2. Middle chunks (0xD2) in windows of `prn` (watch only ACKs full `prn` windows)
     for (let i = 0; i < midPkts.length; i++) {
-      const isWindowEnd = (i + 1) % prn === 0 || i === midPkts.length - 1;
-      const midAckPromise = isWindowEnd ? this.waitForUploadAck(FILE_OP_MIDDLE, 5000) : null;
+      const isFullWindowEnd = (i + 1) % prn === 0;
+      const isLastChunk = i === midPkts.length - 1;
+      const midAckPromise = isFullWindowEnd ? this.waitForUploadAck(FILE_OP_MIDDLE, 5000) : null;
       await this.device.writeCharacteristicWithoutResponseForService(
         CREEK_SERVICE_UUID,
         CREEK_TX_CHAR_UUID,
@@ -876,10 +878,10 @@ export class CreekBleService {
           );
         }
       } else {
-        await new Promise((r) => setTimeout(r, 12));
+        await new Promise((r) => setTimeout(r, isLastChunk ? 30 : 12));
       }
       const pct = Math.min(98, Math.round(((i + 1) / Math.max(1, midPkts.length)) * 96) + 2);
-      if (isWindowEnd || i === 0) {
+      if (isFullWindowEnd || isLastChunk || i === 0) {
         onProgress?.(pct, `Flashing firmware ${pct}%…`);
       }
     }
