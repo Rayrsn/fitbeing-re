@@ -14,6 +14,7 @@ from rich.layout import Layout
 from rich.live import Live
 
 from tui.actions import ToolAction, get_tool_actions, run_action
+from tui.auth import login_with_credentials
 from tui.data import WorkspaceData, load_workspace
 from tui.views import (
     TABS,
@@ -227,13 +228,29 @@ class FitBeingTUI:
     def _prompt_token(self, fd: int, old_attrs: list) -> None:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
         try:
-            entered = getpass.getpass("Paste FitBeing Authorization token (empty to clear): ").strip()
-            self.session_token = entered or None
-            self.actions = get_tool_actions(self.session_token)
-            self.status = "Token loaded in memory" if self.session_token else "Token cleared"
-            self.status_ok = True
+            email = input("FitBeing Email (empty to sign out): ").strip()
+            if not email:
+                self.session_token = None
+                self.actions = get_tool_actions(None)
+                self.status = "Signed out (session cleared)"
+                self.status_ok = True
+                return
+            password = getpass.getpass("FitBeing Password: ")
+            res = login_with_credentials(email, password)
+            self.tool_out_title = "✓ Login" if res.ok else "✗ Login"
+            self.tool_out_body = res.message
+            self.tool_out_ok = res.ok
+            if res.ok and res.token:
+                self.session_token = res.token
+                self.actions = get_tool_actions(self.session_token)
+                self.status = f"Signed in as {email}"
+                self.status_ok = True
+            else:
+                self.status = "Login failed (see Tools output)"
+                self.status_ok = False
+                self.active_tab = 5
         except (EOFError, KeyboardInterrupt):
-            self.status = "Token prompt cancelled"
+            self.status = "Login cancelled"
             self.status_ok = False
         finally:
             tty.setcbreak(fd)

@@ -50,9 +50,9 @@ def render_header(active_tab: int, search_query: str, searching: bool, has_token
 
     right = Text()
     if has_token:
-        right.append(" ● token set ", style=f"bold {GREEN}")
+        right.append(" ● signed in ", style=f"bold {GREEN}")
     else:
-        right.append(" ○ no token ", style=MUTED)
+        right.append(" ○ signed out ", style=MUTED)
     if searching:
         right.append("  / ", style=f"bold #1a1b26 on {YELLOW}")
         right.append(f" {search_query}_", style=f"bold {YELLOW}")
@@ -75,7 +75,7 @@ def render_footer(status: str, status_ok: bool = True) -> Panel:
         ("1-7 / Tab", "Switch tab"),
         ("↑/↓ / j/k", "Scroll"),
         ("/", "Search"),
-        ("t", "Set token"),
+        ("t", "Sign in"),
         ("Enter", "Run / Open"),
         ("r", "Reload"),
         ("q", "Quit"),
@@ -294,12 +294,12 @@ def render_auth_flow(has_token: bool) -> RenderableType:
     state.add_column("Key", style=MUTED, width=18)
     state.add_column("Value", style=FG)
     state.add_row(
-        "Session Token",
-        Text("● Loaded in memory" if has_token else "○ Not set (press 't' to paste)", style=GREEN if has_token else YELLOW),
+        "Session",
+        Text("● Signed in (memory only)" if has_token else "○ Signed out (press 't' to sign in)", style=GREEN if has_token else YELLOW),
     )
     state.add_row("Persistence", "Memory only (never written to disk)")
-    state.add_row("Clear Token", "Press 't' then submit empty input")
-    state.add_row("App Helpers", "login.dart · encrypt_util.dart · global.dart")
+    state.add_row("Sign Out", "Press 't' then submit empty email")
+    state.add_row("Crypto Config", "Env vars or tui/local_config.json (gitignored)")
     state.add_row("Unauth Result", "HTTP 200 {code: 401, message: \"Unauthorized, Please login.\"}")
     state.add_row("OpenSDK Result", "HTTP 200 {code: 517, message: \"keyId不能为空\"}")
 

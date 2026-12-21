@@ -24,3 +24,7 @@ __pycache__/
 
 # OS / editor
 .DS_Store
+
+# Local untracked crypto/app config (never commit secrets)
+tui/local_config.json
+.env
