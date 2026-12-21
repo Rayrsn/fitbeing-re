@@ -328,9 +328,9 @@ fn attach_code_hook(
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
             if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
-                // Only enter PendSV if _kernel.ready_q.cache is non-NULL
+                // Only enter PendSV if _kernel.ready_q.cache ([_kernel + 0x1c]) is non-NULL
                 let mut cache_ptr = [0u8; 4];
-                let has_next = uc.mem_read(0x3800_a13c, &mut cache_ptr).is_ok()
+                let has_next = uc.mem_read(0x3800_a158, &mut cache_ptr).is_ok()
                     && u32::from_le_bytes(cache_ptr) != 0;
                 mmio.borrow_mut().pendsv_pending = false;
                 if has_next {
