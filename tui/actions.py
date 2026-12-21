@@ -112,6 +112,36 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
             command=_cq("timezones"),
         ),
         ToolAction(
+            key="ephemeris_realtime",
+            title="AGNSS Realtime Ephemeris (UC6228CI)",
+            description="GET /service-device/v2/ephemeris/realTime?ephemerisType=UC6228CI.",
+            command=_cq("ephemeris-realtime", ["--ephemeris-type", "UC6228CI"]),
+        ),
+        ToolAction(
+            key="dial_classify",
+            title="Watch Face Categories (classify/pb/list)",
+            description="POST /service-parts/v1/dial/classify/pb/list for current firmwareId.",
+            command=_cq("dial-classify"),
+        ),
+        ToolAction(
+            key="health_goal",
+            title="Cloud Health Goals (GET /goal)",
+            description="Fetch configured activity / sleep goals from cloud.",
+            command=_cq("health-goal"),
+        ),
+        ToolAction(
+            key="health_sport",
+            title="Cloud Workouts (sport/getSportPage)",
+            description="Fetch first page of synced workout records.",
+            command=_cq("health-sport"),
+        ),
+        ToolAction(
+            key="weather_search",
+            title="Weather Location Search",
+            description="GET /service-device/v1/weather/location/search?keyword=London.",
+            command=_cq("weather-search", ["--keyword", "London"]),
+        ),
+        ToolAction(
             key="parse_btsnoop",
             title="Parse Latest BTSnoop Capture",
             description=f"Reassemble Creek frames & verify CRC-16 on {Path(latest_cap).name}.",
