@@ -218,38 +218,42 @@ def paste_vault_boy_crt(bg_img: Image.Image, cx: float, cy: float, target_h: int
 
 
 def make_radar_sweep_hand(
-    radius: int,
-    trail_deg: float,
     color: tuple[int, int, int],
     *,
-    peak_alpha: int = 120,
-    beam_alpha: int = 230,
+    w: int = 48,
+    h: int = 224,
+    cx: int = 44,
+    cy: int = 214,
+    beam_len: float = 208.0,
+    peak_alpha: int = 128,
+    beam_alpha: int = 235,
 ) -> Image.Image:
-    """Create a square RGBA phosphor radar sweep hand (leading edge at 12 o'clock)."""
-    dim = radius * 2
-    yy, xx = np.mgrid[0:dim, 0:dim].astype(np.float32)
-    dx = xx - radius
-    dy = yy - radius
+    """Compact 48x224 (42 KB raw ARGB8888) phosphor radar sweep pointer strip.
+
+    All stock Btalk 3 GPS pointer sprites are <= 48x288 (54 KB raw). Keeping
+    this sprite at 48x224 avoids watch RAM OOM / reboot while still drawing a
+    smooth glowing radar beam + exponential trailing phosphor wake!
+    """
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    dx = xx - cx  # negative to the left (trailing behind leading beam)
+    dy = yy - cy  # negative upward toward 12 o'clock
     dist = np.sqrt(dx * dx + dy * dy)
-    # Angle measured counter-clockwise behind 12 o'clock (0..360)
-    ang = (np.degrees(np.arctan2(dy, dx)) + 90.0) % 360.0
-    behind = (360.0 - ang) % 360.0
 
-    in_r = dist <= (radius - 2.0)
-    fade_r = np.clip((radius - 2.0 - dist) / 2.0, 0.0, 1.0)
-    # Exponential phosphor decay wedge behind leading beam
-    wedge = (behind <= trail_deg) & in_r
-    alpha = np.zeros((dim, dim), dtype=np.float32)
-    alpha[wedge] = peak_alpha * np.exp(-behind[wedge] / (trail_deg * 0.36)) * fade_r[wedge]
+    in_r = (dist <= beam_len) & (dy <= 0.0) & (dx <= 0.0)
+    # Horizontal exponential decay behind leading beam (fades smoothly to 0 before x=0)
+    edge_fade = np.clip(xx / 8.0, 0.0, 1.0)
+    tip_fade = np.clip((beam_len - dist) / 3.0, 0.0, 1.0)
+    trail = np.exp(dx / 15.0) * edge_fade * tip_fade * in_r
+    alpha = trail * peak_alpha
 
-    # Bright leading radar beam along 12 o'clock axis (dx≈0, dy<0)
-    beam_mask = (np.abs(dx) <= 1.6) & (dy <= 0.0) & (dist <= (radius - 2.0))
+    # Bright crisp leading radar beam along x=cx (straight up to 12 o'clock)
+    beam_mask = (np.abs(dx) <= 1.5) & (dy <= 0.0) & (dist <= beam_len)
     alpha = np.maximum(alpha, beam_mask * beam_alpha)
-    # Center glowing dot
-    dot_mask = dist <= 4.5
-    alpha = np.maximum(alpha, dot_mask * 210.0)
+    # Small glowing pivot cap at (cx, cy)
+    dot_mask = dist <= 3.6
+    alpha = np.maximum(alpha, dot_mask * 220.0)
 
-    rgba = np.zeros((dim, dim, 4), dtype=np.uint8)
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
     rgba[:, :, 0] = color[0]
     rgba[:, :, 1] = color[1]
     rgba[:, :, 2] = color[2]
@@ -294,7 +298,7 @@ def build_pipboy_green() -> dict[str, Any]:
     d.text((340 * SS, 352 * SS), "RAD", font=f_lb, fill=grn, anchor="mm")
     bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
-    radar_hand = make_radar_sweep_hand(206, 42.0, (34, 255, 102), peak_alpha=72, beam_alpha=180)
+    radar_hand = make_radar_sweep_hand((34, 255, 102), beam_len=196.0, peak_alpha=88, beam_alpha=200)
 
     prev = bg.convert("RGBA")
     pd = ImageDraw.Draw(prev, "RGBA")
@@ -308,7 +312,7 @@ def build_pipboy_green() -> dict[str, Any]:
     pd.text((126, 322), "88%", font=fv, fill=grn, anchor="mm")
     pd.text((233, 322), "6420", font=fv, fill=grn, anchor="mm")
     pd.text((340, 322), "418", font=fv, fill=grn, anchor="mm")
-    paste_rotated(prev, radar_hand, 206, 206, 38)
+    paste_rotated(prev, radar_hand, 44, 214, 38)
 
     def assets(fw: Path):
         render_digits(fw / "Hr", "Hr", 52, 84, 72, grn, font_path=FONT_MONO, include_pct=False)
@@ -326,13 +330,13 @@ def build_pipboy_green() -> dict[str, Any]:
         {"widget": "text", "type": "battery", "x": 92, "y": 310, "w": 68, "h": 24, "fontnum": 11, "font": "Sm", "unit_count": 10, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "step", "x": 189, "y": 310, "w": 88, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "calorie", "x": 300, "y": 310, "w": 80, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
-        pointer_item("second", "Seconds_8888.png", 412, 412, 206, 206, 38),
+        pointer_item("second", "Seconds_8888.png", 48, 224, 44, 214, 38),
     ]
     fade = [
         {"widget": "text", "type": "hour", "x": 52, "y": 152, "w": 104, "h": 84, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "min", "x": 176, "y": 152, "w": 104, "h": 84, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
     ]
-    return package_face("Krono_PipBoy3000_01", "Krono Pip-Boy 3000", 1, bg, prev, items, fade, ["Hr", "Sm", "Week"], ["Hr"], assets)
+    return package_face("Krono_PipBoy3000_01", "Krono Pip-Boy 3000", 2, bg, prev, items, fade, ["Hr", "Sm", "Week"], ["Hr"], assets)
 
 
 # ── 2. Krono New Vegas Pip (Warm Amber CRT) ───────────────────────────────────
@@ -720,7 +724,7 @@ def build_pipboy_radar() -> dict[str, Any]:
     d.text((340 * SS, 366 * SS), "RAD", font=f_lb, fill=grn, anchor="mm")
     bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
-    radar_hand = make_radar_sweep_hand(214, 62.0, (34, 255, 102), peak_alpha=128, beam_alpha=240)
+    radar_hand = make_radar_sweep_hand((34, 255, 102), beam_len=210.0, peak_alpha=145, beam_alpha=245)
 
     prev = bg.convert("RGBA")
     pd = ImageDraw.Draw(prev, "RGBA")
@@ -734,7 +738,7 @@ def build_pipboy_radar() -> dict[str, Any]:
     pd.text((126, 336), "88%", font=fv, fill=grn, anchor="mm")
     pd.text((233, 336), "6420", font=fv, fill=grn, anchor="mm")
     pd.text((340, 336), "418", font=fv, fill=grn, anchor="mm")
-    paste_rotated(prev, radar_hand, 214, 214, 54)
+    paste_rotated(prev, radar_hand, 44, 214, 54)
 
     def assets(fw: Path):
         render_digits(fw / "Hr", "Hr", 60, 92, 84, grn, font_path=FONT_MONO, include_pct=False)
@@ -752,13 +756,13 @@ def build_pipboy_radar() -> dict[str, Any]:
         {"widget": "text", "type": "battery", "x": 92, "y": 324, "w": 68, "h": 24, "fontnum": 11, "font": "Sm", "unit_count": 10, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "step", "x": 189, "y": 324, "w": 88, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "calorie", "x": 300, "y": 324, "w": 80, "h": 24, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "center"},
-        pointer_item("second", "Seconds_8888.png", 428, 428, 214, 214, 54),
+        pointer_item("second", "Seconds_8888.png", 48, 224, 44, 214, 54),
     ]
     fade = [
         {"widget": "text", "type": "hour", "x": 88, "y": 174, "w": 120, "h": 92, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
         {"widget": "text", "type": "min", "x": 258, "y": 174, "w": 120, "h": 92, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
     ]
-    return package_face("Krono_PipRadar_01", "Krono Pip-Boy Radar", 1, bg, prev, items, fade, ["Hr", "Sm", "Week"], ["Hr"], assets)
+    return package_face("Krono_PipRadar_01", "Krono Pip-Boy Radar", 2, bg, prev, items, fade, ["Hr", "Sm", "Week"], ["Hr"], assets)
 
 
 def main() -> None:
