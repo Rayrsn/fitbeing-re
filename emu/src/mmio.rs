@@ -61,6 +61,7 @@ impl MmioState {
                         .copied()
                         .unwrap_or(0)
                         .wrapping_add(self.timer_ticks)
+                        & 0xffff_ffff
                 }
                 0xe000_e010 => self.regs.get(&addr).copied().unwrap_or(0) | 0x0001_0000,
                 0xe000_e018 => {
