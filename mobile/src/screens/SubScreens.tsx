@@ -18,7 +18,7 @@ import {
   SubScreenShell,
   WatchFaceThumb,
 } from "../components/UiKit";
-import { CloudSession, OnlineDial } from "../cloud/fitbeingCloud";
+import { CloudSession, DEFAULT_GITHUB_DIAL_REPO, OnlineDial } from "../cloud/fitbeingCloud";
 import {
   APP_LIST_NAMES,
   DeviceInfo,
@@ -408,10 +408,14 @@ export function FacesGalleryScreen({
   freeBytes,
   cloudSession,
   onlineDials,
+  githubDials,
+  githubLoading,
+  githubError,
   installProgress,
   onCloudLogin,
   onCloudLogout,
   onRefreshOnlineDials,
+  onRefreshGitHubDials,
   onInstallOnlineDial,
   onSelectDial,
   onDeleteDial,
@@ -423,6 +427,9 @@ export function FacesGalleryScreen({
   freeBytes: number;
   cloudSession: CloudSession | null;
   onlineDials: OnlineDial[];
+  githubDials: OnlineDial[];
+  githubLoading: boolean;
+  githubError: string;
   installProgress: { dialName: string; stage: string; pct: number } | null;
   onCloudLogin: (
     email: string,
@@ -431,12 +438,13 @@ export function FacesGalleryScreen({
   ) => Promise<{ ok: boolean; message: string }>;
   onCloudLogout: () => void;
   onRefreshOnlineDials: () => Promise<void>;
+  onRefreshGitHubDials: () => Promise<void>;
   onInstallOnlineDial: (dial: OnlineDial) => Promise<void>;
   onSelectDial: (name: string) => void;
   onDeleteDial: (name: string) => void;
   onBack: () => void;
 }) {
-  const [tab, setTab] = useState<"installed" | "store">("installed");
+  const [tab, setTab] = useState<"installed" | "github" | "store">("installed");
   const [editing, setEditing] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -447,6 +455,12 @@ export function FacesGalleryScreen({
   const [storeFilter, setStoreFilter] = useState<"all" | 1 | 2 | 6>("all");
   const [search, setSearch] = useState("");
 
+  useEffect(() => {
+    if (tab === "github" && githubDials.length === 0 && !githubLoading && !githubError) {
+      onRefreshGitHubDials().catch(() => {});
+    }
+  }, [tab]);
+
   const usedPct = Math.max(
     4,
     Math.min(100, Math.round(((totalBytes - freeBytes) / Math.max(1, totalBytes)) * 100))
@@ -454,14 +468,18 @@ export function FacesGalleryScreen({
 
   const installedNames = new Set(dials.map((d) => d.name.toLowerCase()));
 
-  const filteredOnline = onlineDials.filter((d) => {
-    if (storeFilter !== "all" && d.type !== storeFilter) return false;
-    if (search.trim()) {
-      const q = search.trim().toLowerCase();
-      return d.name.toLowerCase().includes(q) || d.fileName.toLowerCase().includes(q);
-    }
-    return true;
-  });
+  const filterCatalog = (list: OnlineDial[]) =>
+    list.filter((d) => {
+      if (storeFilter !== "all" && d.type !== storeFilter) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        return d.name.toLowerCase().includes(q) || d.fileName.toLowerCase().includes(q);
+      }
+      return true;
+    });
+
+  const filteredOnline = filterCatalog(onlineDials);
+  const filteredGitHub = filterCatalog(githubDials);
 
   const confirmDelete = (name: string) => {
     Alert.alert("Delete Watch Face", `Remove ${name} from watch storage?`, [
@@ -521,7 +539,7 @@ export function FacesGalleryScreen({
               {editing ? "Done" : "Edit"}
             </Text>
           </TouchableOpacity>
-        ) : cloudSession ? (
+        ) : tab === "store" && cloudSession ? (
           <TouchableOpacity onPress={onCloudLogout}>
             <Text style={{ color: COLORS.inkSecondary, fontSize: 13, fontWeight: "600" }}>
               Sign out
@@ -548,6 +566,20 @@ export function FacesGalleryScreen({
         </TouchableOpacity>
         <TouchableOpacity
           activeOpacity={0.85}
+          onPress={() => setTab("github")}
+          style={[styles.segmentBtn, tab === "github" && styles.segmentBtnActive]}
+        >
+          <Ionicons
+            name="logo-github"
+            size={15}
+            color={tab === "github" ? COLORS.ink : COLORS.inkSecondary}
+          />
+          <Text style={[styles.segmentText, tab === "github" && styles.segmentTextActive]}>
+            GitHub
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          activeOpacity={0.85}
           onPress={() => setTab("store")}
           style={[styles.segmentBtn, tab === "store" && styles.segmentBtnActive]}
         >
@@ -557,7 +589,7 @@ export function FacesGalleryScreen({
             color={tab === "store" ? COLORS.ink : COLORS.inkSecondary}
           />
           <Text style={[styles.segmentText, tab === "store" && styles.segmentTextActive]}>
-            Online Store
+            Cloud
           </Text>
         </TouchableOpacity>
       </View>
@@ -642,6 +674,125 @@ export function FacesGalleryScreen({
               );
             })}
           </View>
+        </>
+      ) : tab === "github" ? (
+        <>
+          <View style={styles.storeHeaderRow}>
+            <Ionicons name="logo-github" size={20} color={COLORS.ink} />
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: COLORS.ink, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+                {DEFAULT_GITHUB_DIAL_REPO}
+              </Text>
+              <Text style={{ color: COLORS.inkSecondary, fontSize: 11 }}>
+                {filteredGitHub.length} faces · no sign-in · {(freeBytes / 1024).toFixed(0)} KB free
+              </Text>
+            </View>
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={onRefreshGitHubDials}
+              style={styles.miniBtn}
+            >
+              {githubLoading ? (
+                <ActivityIndicator size="small" color={COLORS.ink} />
+              ) : (
+                <Ionicons name="refresh" size={16} color={COLORS.ink} />
+              )}
+            </TouchableOpacity>
+          </View>
+
+          {githubError ? (
+            <View style={styles.authCard}>
+              <Text style={styles.authError}>{githubError}</Text>
+              <TouchableOpacity
+                activeOpacity={0.85}
+                onPress={onRefreshGitHubDials}
+                style={styles.whitePillBtnRow}
+              >
+                <Ionicons name="refresh" size={17} color="#090A0C" />
+                <Text style={styles.whitePillText}>Retry</Text>
+              </TouchableOpacity>
+            </View>
+          ) : githubLoading && githubDials.length === 0 ? (
+            <View style={{ alignItems: "center", paddingVertical: 48, gap: 10 }}>
+              <ActivityIndicator size="large" color={COLORS.ink} />
+              <Text style={{ color: COLORS.inkSecondary, fontSize: 13 }}>
+                Loading faces from GitHub…
+              </Text>
+            </View>
+          ) : (
+            <>
+              <View style={styles.searchWrap}>
+                <Ionicons name="search-outline" size={16} color={COLORS.inkMuted} />
+                <TextInput
+                  value={search}
+                  onChangeText={setSearch}
+                  placeholder="Search GitHub faces…"
+                  placeholderTextColor={COLORS.inkMuted}
+                  style={styles.searchFlexInput}
+                />
+                {search.length > 0 ? (
+                  <TouchableOpacity onPress={() => setSearch("")} hitSlop={8}>
+                    <Ionicons name="close-circle" size={17} color={COLORS.inkMuted} />
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+
+              <View style={styles.filterRow}>
+                {STORE_FILTERS.map((f) => {
+                  const active = storeFilter === f.key;
+                  return (
+                    <TouchableOpacity
+                      key={String(f.key)}
+                      activeOpacity={0.8}
+                      onPress={() => setStoreFilter(f.key)}
+                      style={[styles.filterPill, active && styles.filterPillActive]}
+                    >
+                      <Ionicons
+                        name={f.icon}
+                        size={13}
+                        color={active ? "#090A0C" : COLORS.inkSecondary}
+                      />
+                      <Text style={[styles.filterText, active && styles.filterTextActive]}>
+                        {f.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <View style={styles.faceGrid}>
+                {filteredGitHub.map((d) => {
+                  const isInstalled =
+                    installedNames.has(`${d.fileName}.bin`.toLowerCase()) ||
+                    installedNames.has(d.fileName.toLowerCase());
+                  return (
+                    <TouchableOpacity
+                      key={d.id}
+                      activeOpacity={0.8}
+                      disabled={Boolean(installProgress)}
+                      onPress={() => confirmInstall(d)}
+                      style={[styles.faceGridItem, installProgress && { opacity: 0.55 }]}
+                    >
+                      <View style={[styles.onlineThumbWrap, isInstalled && styles.onlineThumbInstalled]}>
+                        <Image source={{ uri: d.previewUrl }} style={styles.onlineThumbImg} />
+                        {isInstalled ? (
+                          <View style={styles.installedBadge}>
+                            <Ionicons name="checkmark" size={11} color="#090A0C" />
+                          </View>
+                        ) : null}
+                      </View>
+                      <Text style={styles.faceGridLabel} numberOfLines={1}>
+                        {d.name}
+                      </Text>
+                      <Text style={styles.onlineSizeLabel}>
+                        {Math.round(d.packageSizeKb)} KB
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </>
+          )}
         </>
       ) : !cloudSession ? (
         <View style={styles.authCard}>

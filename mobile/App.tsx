@@ -9,6 +9,7 @@ import {
   OnlineDial,
   clearCloudAuth,
   downloadDialZip,
+  fetchGitHubDials,
   fetchOnlineDials,
   loadCloudAuth,
   loginFitBeing,
@@ -82,6 +83,9 @@ function MainApp() {
   const [authOpen, setAuthOpen] = useState(false);
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(null);
   const [onlineDials, setOnlineDials] = useState<OnlineDial[]>([]);
+  const [githubDials, setGithubDials] = useState<OnlineDial[]>([]);
+  const [githubLoading, setGithubLoading] = useState(false);
+  const [githubError, setGithubError] = useState("");
   const [installProgress, setInstallProgress] = useState<{
     dialName: string;
     stage: string;
@@ -391,6 +395,22 @@ function MainApp() {
     }
   };
 
+  const handleRefreshGitHubDials = async () => {
+    setGithubLoading(true);
+    setGithubError("");
+    try {
+      const list = await fetchGitHubDials();
+      setGithubDials(list);
+      flash(`Loaded ${list.length} faces from GitHub`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load GitHub catalog";
+      setGithubError(msg);
+      flash(msg);
+    } finally {
+      setGithubLoading(false);
+    }
+  };
+
   const handleInstallOnlineDial = async (dial: OnlineDial) => {
     if (installProgress) return;
     try {
@@ -487,10 +507,14 @@ function MainApp() {
           freeBytes={freeBytes}
           cloudSession={cloudSession}
           onlineDials={onlineDials}
+          githubDials={githubDials}
+          githubLoading={githubLoading}
+          githubError={githubError}
           installProgress={installProgress}
           onCloudLogin={handleCloudLogin}
           onCloudLogout={handleCloudLogout}
           onRefreshOnlineDials={handleRefreshOnlineDials}
+          onRefreshGitHubDials={handleRefreshGitHubDials}
           onInstallOnlineDial={handleInstallOnlineDial}
           onSelectDial={handleSelectDial}
           onDeleteDial={handleDeleteDial}

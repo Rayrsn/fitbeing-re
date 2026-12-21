@@ -301,3 +301,40 @@ export async function downloadDialZip(
   onProgress?.(100);
   return new Uint8Array(buf);
 }
+
+export const DEFAULT_GITHUB_DIAL_REPO = "Rayrsn/btalk3-gps-watchfaces";
+
+export async function fetchGitHubDials(
+  repoSlug: string = DEFAULT_GITHUB_DIAL_REPO,
+  branch = "main"
+): Promise<OnlineDial[]> {
+  const rawBase = `https://raw.githubusercontent.com/${repoSlug}/${branch}`;
+  const resp = await fetch(`${rawBase}/catalog.json`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!resp.ok) {
+    throw new Error(`GitHub catalog error (HTTP ${resp.status})`);
+  }
+  const list = await resp.json();
+  if (!Array.isArray(list)) {
+    throw new Error("Unexpected GitHub catalog format");
+  }
+  const out: OnlineDial[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const type = Number(item.type ?? 1);
+    const folder = typeof item.folder === "string" ? item.folder : "";
+    if (!item.hasZip || !item.hasPreview || !folder || type === 5) continue;
+    const zipName = folder.length > 4 ? folder.slice(4) : String(item.fileName ?? folder);
+    out.push({
+      id: `gh-${item.id ?? folder}`,
+      name: String(item.name ?? item.fileName ?? "Watch Face"),
+      fileName: String(item.fileName ?? zipName),
+      packageSizeKb: Number(item.packageSize ?? 0),
+      type,
+      previewUrl: `${rawBase}/${folder}/preview.png`,
+      packageUrl: `${rawBase}/${folder}/${zipName}.zip`,
+    });
+  }
+  return out;
+}
