@@ -266,7 +266,7 @@ fn attach_code_hook(
     mmio: Rc<RefCell<MmioState>>,
 ) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-        if addr == 0x100f_7520 {
+        if addr == 0x100f_7524 {
             let _ = uc.reg_write(RegisterARM::R0, 0);
             let mut st = state.borrow_mut();
             st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
