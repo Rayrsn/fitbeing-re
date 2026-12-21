@@ -81,13 +81,14 @@ impl KronoEmuApp {
         let screen_r = 158.0;
         p.circle_filled(center, screen_r, Color32::from_rgb(2, 4, 8));
 
+        let booted = self.session.logs.iter().any(|l| l.contains("uart:~$"));
         let accent = if !self.session.boot_ok {
             Color32::from_rgb(248, 113, 113)
         } else if self.session.loop_pc.is_some() {
             Color32::from_rgb(251, 191, 36)
         } else if self.session.stop_reason.is_some() {
             Color32::from_rgb(248, 113, 113)
-        } else if self.session.running {
+        } else if booted || self.session.running {
             Color32::from_rgb(52, 211, 153)
         } else {
             Color32::from_rgb(96, 165, 250)
@@ -126,6 +127,8 @@ impl KronoEmuApp {
             "POLL STALL"
         } else if self.session.stop_reason.is_some() {
             "CPU HALTED"
+        } else if booted {
+            "OS BOOTED"
         } else if self.session.running {
             "BOOTING..."
         } else if self.session.total_steps == 0 {
@@ -142,10 +145,15 @@ impl KronoEmuApp {
         );
 
         // Brand subtitle
+        let subtitle = if booted {
+            "Zephyr OS · uart:~$"
+        } else {
+            "Kriki OS · ATS3085S (466×466)"
+        };
         p.text(
             Pos2::new(center.x, center.y - 22.0),
             Align2::CENTER_CENTER,
-            "Kriki OS · ATS3085S (466×466)",
+            subtitle,
             FontId::monospace(11.0),
             Color32::from_rgb(148, 163, 184),
         );

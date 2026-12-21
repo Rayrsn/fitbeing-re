@@ -116,10 +116,11 @@ impl MmioState {
         } else if addr == 0xe000_ed04 {
             if (value & (1 << 28)) != 0 {
                 self.pendsv_pending = true;
-            }
-            if (value & (1 << 27)) != 0 {
+            } else if (value & (1 << 27)) != 0 {
                 self.pendsv_pending = false;
             }
+            // Write-only PENDSVCLR/PENDSVSET bits never stick in ICSR reads
+            self.regs.insert(addr, if self.pendsv_pending { 1 << 28 } else { 0 });
         } else if addr == 0xe000_e100 {
             self.nvic_iser0 |= value as u32;
         } else if addr == 0xe000_e180 {
