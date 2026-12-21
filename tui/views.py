@@ -12,7 +12,7 @@ from rich.text import Text
 
 from tui.actions import ToolAction
 from tui.config import TuiConfig, Theme
-from tui.data import WorkspaceData
+from tui.data import CapturedFrame, WorkspaceData
 
 TABS = [
     ("1", "Overview"),
@@ -23,6 +23,7 @@ TABS = [
     ("6", "Tools"),
     ("7", "Docs"),
     ("8", "Settings"),
+    ("9", "Frames"),
 ]
 
 SETTINGS_ITEMS = [
@@ -88,9 +89,19 @@ def render_footer(active_tab: int, status: str, status_ok: bool, th: Theme) -> P
             ("t", "Sign in"),
             ("q", "Quit"),
         ]
+    elif active_tab == 5:
+        binds = [
+            ("1-9 / Tab", "Tabs"),
+            ("↑/↓", "Scroll"),
+            ("o", "Focus Output"),
+            ("Enter", "Run"),
+            ("y/n", "Confirm"),
+            ("c", "Theme"),
+            ("q", "Quit"),
+        ]
     else:
         binds = [
-            ("1-8 / Tab", "Tabs"),
+            ("1-9 / Tab", "Tabs"),
             ("↑/↓ / j/k", "Scroll"),
             ("/", "Search"),
             ("c", "Theme"),
@@ -358,39 +369,69 @@ def render_tools(
     output_title: str,
     output_body: str,
     output_ok: bool,
+    output_scroll: int,
+    focus_output: bool,
+    confirm_action: ToolAction | None,
     th: Theme,
-) -> RenderableType:
+) -> tuple[RenderableType, int]:
     menu = Table(box=box.SIMPLE, show_header=False, expand=True, padding=(0, 1))
     menu.add_column("Item", ratio=1)
     for idx, act in enumerate(actions):
         is_sel = idx == selected
         t = Text()
+        badge = " [BLE]" if act.requires_confirm else ""
         if is_sel:
             t.append("▸ ", style=f"bold {th.bg_dark}")
-            t.append(act.title, style=f"bold {th.bg_dark}")
+            t.append(act.title + badge, style=f"bold {th.bg_dark}")
             row_style = f"on {th.primary}"
         else:
             t.append("  ", style=th.muted)
             t.append(act.title, style=f"bold {th.fg}")
+            if badge:
+                t.append(badge, style=th.warning)
             row_style = ""
         t.append(f"\n   {act.description}", style=th.bg_dark if is_sel else th.muted)
         menu.add_row(t, style=row_style)
 
-    out_color = th.success if output_ok else th.danger
-    out_panel = Panel(
-        Text(output_body or "Press Enter to run the selected read-only tool.", style=th.fg if output_body else th.muted),
-        title=f"[bold {out_color}]{output_title or 'Output'}[/]",
-        border_style=out_color if output_body else th.muted,
-        box=box.ROUNDED,
-        padding=(0, 1),
-    )
+    if confirm_action is not None:
+        msg = Text()
+        msg.append("Confirm BLE / live device action?\n\n", style=f"bold {th.warning}")
+        msg.append(f"  {confirm_action.title}\n", style=f"bold {th.fg}")
+        msg.append(f"  {confirm_action.description}\n\n", style=th.muted)
+        msg.append("  Press ", style=th.muted)
+        msg.append(" y ", style=f"bold {th.bg_dark} on {th.success}")
+        msg.append(" to run  ·  ", style=th.muted)
+        msg.append(" n ", style=f"bold {th.bg_dark} on {th.danger}")
+        msg.append(" to cancel", style=th.muted)
+        out_panel = Panel(
+            msg,
+            title=f"[bold {th.warning}]⚠ Confirmation Required[/]",
+            border_style=th.warning,
+            box=box.ROUNDED,
+            padding=(1, 1),
+        )
+    else:
+        lines = (output_body or "Press Enter to run the selected tool.").splitlines()
+        max_scroll = max(0, len(lines) - 10)
+        output_scroll = max(0, min(output_scroll, max_scroll))
+        visible = "\n".join(lines[output_scroll : output_scroll + 80])
+        out_color = th.success if output_ok else th.danger
+        scroll_hint = f" [dim](line {output_scroll + 1}/{len(lines)})[/]" if len(lines) > 15 else ""
+        focus_mark = " ◆" if focus_output else ""
+        out_panel = Panel(
+            Text(visible, style=th.fg if output_body else th.muted),
+            title=f"[bold {out_color}]{output_title or 'Output'}{focus_mark}[/]{scroll_hint}",
+            border_style=th.primary if focus_output else (out_color if output_body else th.muted),
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
 
     layout = Layout()
     layout.split_row(
-        Layout(Panel(menu, title=f"[bold {th.primary}]Read-Only Tools (Enter to Run)[/]", border_style=th.accent, box=box.ROUNDED), ratio=2),
+        Layout(Panel(menu, title=f"[bold {th.primary}]Tools (Enter Run · o Output)[/]", border_style=th.muted if focus_output else th.accent, box=box.ROUNDED), ratio=2),
         Layout(out_panel, ratio=3),
     )
-    return layout
+    return layout, output_scroll
 
 
 def render_docs(
@@ -461,3 +502,75 @@ def render_settings(config: TuiConfig, selected: int) -> RenderableType:
         Layout(Panel(hint, border_style=th.secondary, box=box.ROUNDED, padding=(0, 1)), size=3),
     )
     return layout
+
+
+def render_frames(
+    frames: list[CapturedFrame],
+    query: str,
+    selected: int,
+    scroll: int,
+    visible_rows: int,
+    th: Theme,
+) -> tuple[RenderableType, int, int]:
+    q = query.strip().lower()
+    items = [
+        f
+        for f in frames
+        if not q
+        or q in f.cmd_id.lower()
+        or q in f.direction.lower()
+        or q in f.decoded_json.lower()
+    ]
+    total = len(items)
+    selected = max(0, min(selected, max(0, total - 1)))
+    if selected < scroll:
+        scroll = selected
+    elif selected >= scroll + visible_rows:
+        scroll = selected - visible_rows + 1
+    scroll = max(0, scroll)
+
+    table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
+    table.add_column("#", style=th.muted, width=5, justify="right")
+    table.add_column("Dir", width=4, justify="center")
+    table.add_column("Cmd", style=th.primary, width=8)
+    table.add_column("Len", style=th.muted, width=5, justify="right")
+    table.add_column("CRC", width=4, justify="center")
+
+    for offset, f in enumerate(items[scroll : scroll + visible_rows]):
+        idx = scroll + offset
+        is_sel = idx == selected
+        row_style = f"bold {th.bg_dark} on {th.accent}" if is_sel else ""
+        crc_txt = "✓" if f.crc_valid is True else ("✗" if f.crc_valid is False else "·")
+        table.add_row(str(f.frame_no), f.direction, f.cmd_id, str(f.length), crc_txt, style=row_style)
+
+    detail = "No btsnoop frames loaded (check captures/ and tshark)."
+    title = "Decoded Protobuf Payload"
+    if items:
+        chosen = items[selected]
+        flag = "  [unsupported]" if chosen.unsupported else ""
+        title = f"Frame #{chosen.frame_no}  {chosen.direction}  {chosen.cmd_id}{flag}"
+        detail = chosen.decoded_json
+
+    layout = Layout()
+    layout.split_row(
+        Layout(
+            Panel(
+                table,
+                title=f"[bold {th.primary}]BTSnoop Frames[/] [dim]({total} matching)[/]",
+                border_style=th.accent,
+                box=box.ROUNDED,
+            ),
+            size=38,
+        ),
+        Layout(
+            Panel(
+                Text(detail, style=th.fg if items else th.muted),
+                title=f"[bold {th.secondary}]{title}[/]",
+                border_style=th.secondary,
+                box=box.ROUNDED,
+                padding=(0, 1),
+            ),
+            ratio=1,
+        ),
+    )
+    return layout, selected, scroll

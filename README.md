@@ -23,9 +23,9 @@ Launch the keyboard-driven **FitBeing / Btalk 3 GPS Explorer** (built with `rich
 python3 -m tui
 ```
 
-Tabs: `Overview` · `CmdIds` (searchable 142/143 table) · `GATT` · `Cloud` · `Auth` (email/password flow, in-memory session) · `Tools` (run read-only scripts inline) · `Docs` (Markdown viewer) · `Settings` (region, firmware ID/version, MAC, language, HTTP method, color theme).  
+Tabs: `Overview` · `CmdIds` (searchable 142/143 table) · `GATT` · `Cloud` · `Auth` (email/password flow, in-memory session) · `Tools` (run scripts inline, scrollable output with `o`, `y`/`n` confirmation for BLE actions) · `Docs` (Markdown viewer) · `Settings` (region, firmware ID/version, MAC, language, HTTP method, color theme) · `Frames` (interactive `btsnoop` frame & protobuf inspector).  
 Themes (`c` to cycle live): `bubblegum` (default) · `catppuccin` · `tokyonight` · `gruvbox`.  
-Keys: `1-8` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `←/→` cycle setting · `/` search · `c` theme · `t` sign in · `Enter` run/edit · `r` reload · `q` quit.
+Keys: `1-9` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `o` focus Tools output · `y/n` confirm BLE · `←/→` cycle setting · `/` search · `c` theme · `t` sign in · `Enter` run/edit · `r` reload · `q` quit.
 
 ## Helper Scripts
 
@@ -33,7 +33,10 @@ Keys: `1-8` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `←/→` cycle 
 |--------|---------|
 | [scripts/btalk_gatt_info.py](scripts/btalk_gatt_info.py) | Read-only BlueZ D-Bus GATT inspector for `Btalk 3 GPS` (`F4:4E:FD:A2:F2:6F`) |
 | [scripts/parse_creek_btsnoop.py](scripts/parse_creek_btsnoop.py) | Reassembles Creek BLE frames from `btsnoop_hci` captures, verifies RX CRC-16, and summarizes `cmd_id`s |
+| [scripts/creek_proto.py](scripts/creek_proto.py) | Pure-Python Creek BLE framing (`0xC1`/`0xC2`/`0xC3`), `0xD1`–`0xD8` file transfer framing, `CRC-16/CCITT-FALSE`, protobuf codec, and setter builders |
+| [scripts/creek_ble.py](scripts/creek_ble.py) | Direct BlueZ D-Bus BLE client: getters, setters (`--dry-run`), `health-realtime`, `health-sync`, `listen`, and safe `upload-file` (`--apply` guard) |
 | [scripts/check_firmware_update.py](scripts/check_firmware_update.py) | Queries FitBeing/Creek firmware upgrade endpoints (`/service-device/v1/upgrade` and `open.creekcould.com/v1/upgrade`) using the recovered `DeviceUpgradeRequestModel` schema |
+| [scripts/cloud_query.py](scripts/cloud_query.py) | Cloud API helper for dials, ephemeris, manuals, user info, timezones, weather search, health data, token refresh, and signed S3 asset downloads |
 
 ## Quick Summary
 

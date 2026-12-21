@@ -7,36 +7,10 @@ Everything the FitBeing 2.8.15 app supports (verified from `cmd_id_table.md`, `w
 ## 1. Direct BLE Watch Control (Service `00000ff0`: TX `00000001` / RX `00000002`)
 Right now the TUI only reads standard GATT characteristics via `btalk_gatt_info.py`. It does **not** yet speak the Creek protobuf frame protocol (`0xC1`/`0xC2`/`0xC3` + `CRC-16/CCITT-FALSE` LE) over BLE:
 
-- [ ] **Device & System (`0x0001`–`0x0006`, `0x0018`, `0x0022`, `0x0023`, `0x0035`, `0x0040`, `0x0045`, `0x004c`)**
-  - Read full `device_info` (`0x0001`), battery, firmware version, screen size, GNSS ID
-  - Sync watch date/time/timezone (`0x0002`)
-  - Read/write user profile & daily goals (`0x0003`)
-  - Set watch language (`0x0004`), binding/handshake (`0x0005`), system actions (`0x0006`: reboot, factory reset, shutdown)
-  - Find My Watch / Find My Phone (`0x0018`)
-  - Negotiate BLE MTU (`0x0022`), hotkey/crown mapping (`0x0023`), watch orientation (`0x0035`), volume adjust (`0x0040`), passcode (`0x004c`)
-- [ ] **Display, Focus & Reminders (`0x0007`–`0x000d`, `0x0017`, `0x001b`, `0x0025`, `0x002e`, `0x003b`, `0x003e`, `0x0043`, `0x0047`)**
-  - Alarms CRUD (`0x0007`)
-  - Do Not Disturb / Focus & Sleep modes (`0x0008`, `0x0025`)
-  - Screen brightness, `showInterval` duration, night auto-adjust, raise-to-wake, AOD schedule (`0x0009`)
-  - Health monitoring toggles (`0x000a`), sleep monitor (`0x000b`), water/hydration reminders (`0x000c`, `0x0030`, `0x0043`), standing reminders (`0x000d`)
-  - Schedule/calendar sync (`0x0017`, `0x0037`), world clock cities (`0x001b`), morning greetings (`0x002e`), gestures (`0x003b`), medicine reminders (`0x003e`), prayer times (`0x0047`)
-- [ ] **Live Health Sync & Realtime Sensors (`0x000e`, `0x0010`, `0x0021`, `0x0032`, `0x0036`, `0x0038`, `0x003d`, `0x003f`, `0x0044`, `0x010e`)**
-  - Query pending health sync counts (`0x000e`) and pull bulk health records (`0x010e`): activity, steps, HR, HRV, SpO2, sleep, stress, noise, respiratory, temperature
-  - Listen for unsolicited `EVENT_ID_SYNC_DATA` notifications (`0x0010`)
-  - Realtime health streaming (`0x0044`), one-key measure (`0x0036`), health snapshot (`0x0038`), sensor raw data (`0x0021`, `0x0032`), HR broadcast switch (`0x0049`)
-- [ ] **Workouts, Sports & GPS (`0x0015`, `0x0027`, `0x003a`, `0x0048`, `0x004a`)**
-  - Read supported sports & sort order (`0x0015`), HR zones, auto-recognition, targets, VO2 max, courses, live workout control
-  - Upload AGNSS `.agnss` offline ephemeris files (`0x0042` / `fileTran`)
-  - Offline map & route management (`0x003a`, `0x0048`, `0x004a`)
-- [ ] **Watch Faces, Files & OTA (`0x0016`, `0x0034`, `0x003c`, `0x0042`)**
-  - List installed watch faces & free storage (`0x0016`), switch active watch face, delete a dial
-  - Upload new watch face `.bin` files (`0x0042` / `fileTran`) and build custom photo/video dials (`libcreekActRes.so` / `libindexconvert.so`)
-  - Push OTA firmware updates (`0x003c` / `activeOta`)
-  - Transfer fonts (`0x0034`), local music files (`0x0033`), watch logs (`0x0020`)
-- [ ] **Notifications, Calls, Contacts & Music (`0x0011`–`0x0014`, `0x001c`, `0x001f`, `0x0113`)**
-  - Forward push notifications (`0x0113`), configure per-app notification switches & quick replies (`0x0013`)
-  - Call reminders & call control (`0x0014`), frequent/SOS contacts (`0x001c`, `0x001f`)
-  - Music playback control (`0x0011`), weather push (`0x0012`)
+- [x] **Device & System** — `device-info` (`0x0001`), `sync-time` (`0x0002`), `user-info` (`0x0003`), `find-watch` (`0x0018`, fixed `SET=2`), `mtu` (`0x0022`), `table` (`0x001e`) in `scripts/creek_ble.py` *(remaining: language, binding, reboot/reset, hotkey, orientation, volume, passcode)*
+- [x] **Display, Focus & Alarms** — `screen`/`set-screen` (`0x0009`), `alarms`/`set-alarm` (`0x0007`), `disturb`/`set-disturb` (`0x0008`) with `--dry-run` *(remaining: monitor, sleep/water/standing, calendar, world clock, medicine, prayer)*
+- [x] **Live Health Sync & Realtime Sensors** — `health-sizes` (`0x000e`), `health-realtime` (`0x0044`), `health-sync` (`0x010e`), and `listen` (`0x0010`/`0x001d`/`0x0044` JSONL stream) in `scripts/creek_ble.py`
+- [x] **Watch Faces, Files & Notifications** — `dials`/`set-dial`/`delete-dial` (`0x0016`), `push-weather` (`0x0012`), `push-notify` (`0x0113`), and `0xD1`–`0xD8` file transfer framing (`upload-file` with `--dry-run` / `--apply` guard for `.agnss` / `.bin`) *(remaining: live transfer verification, OTA `0x003c`, fonts/music/logs)*
 - [ ] **Cards, QR, NFC & Voice/AI (`0x0019`, `0x001a`, `0x0028`, `0x002a`, `0x002b`, `0x002d`, `0x0041`, `0x0050`)**
   - Quick cards (`0x001a`), QR code list (`0x0041`), NFC cards (`0x0050`), mini-programs (`0x0028`)
   - Alexa (`0x0019`), voice assistant & translation (`0x002a`), skills (`0x002b`), Alipay (`0x002d`)
@@ -61,9 +35,9 @@ Currently wired: `login`, `upgrade`, `dial/listFirmware`, `ephemeris/offLineTime
 - [ ] **Account & Social Features (`/service-user/v1..v4/...`)**
   - Token refresh (`/v1/auth/token/refresh`), profile editing, password change, logout/delete account
   - Courses, training plans, teams, leaderboards, activity challenges, community feed/posts (`dynamic/*`), feedback/support chat
-- [ ] **TUI UX / Tooling Improvements**
-  - Download & verify `.agnss` / watch face `.zip` files directly from signed S3 URLs
-  - Live `adb logcat` / `btsnoop` capture launcher inside the TUI
-  - Searchable/interactive protobuf payload inspector for captured `btsnoop` frames
-  - Token refresh & auto-save of optional `domainLarge` / `countryCode` in session state
-  - Interactive editing of watch face / firmware check responses when an update *is* available
+- [x] **Cloud API & Asset Download Helpers (`scripts/cloud_query.py`)**
+  - `dial-classify`, `dial-classify-update`, `dial-pages`, `ephemeris-realtime`, `config-update-time`, `model-color`, `weather-search`, `health-activity`, `health-hr`, `health-hrv`, `health-sleep`, `health-spo2`, `health-sport`, `health-goal`, `token-refresh`, and `download` (signed S3 `.agnss`/`.zip` with SHA-256)
+- [x] **TUI UX / Tooling Polish**
+  - Scrollable `[6] Tools` output pane (`o` focus toggle + `j`/`k`/`PgUp`/`PgDn` + line indicator)
+  - Inline `y`/`n` confirmation prompt before `requires_confirm` BLE actions
+  - Interactive `[9] Frames` `btsnoop` frame & protobuf payload viewer tab (reuses `creek_proto.FrameReassembler` + `pb_pretty`)

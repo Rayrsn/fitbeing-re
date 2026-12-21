@@ -23,7 +23,7 @@ from tui.config import (
     THEME_ORDER,
     TuiConfig,
 )
-from tui.data import WorkspaceData, load_workspace
+from tui.data import CapturedFrame, WorkspaceData, load_btsnoop_frames, load_workspace
 from tui.views import (
     SETTINGS_ITEMS,
     TABS,
@@ -32,6 +32,7 @@ from tui.views import (
     render_cmd_ids,
     render_docs,
     render_footer,
+    render_frames,
     render_gatt,
     render_header,
     render_overview,
@@ -105,9 +106,15 @@ class FitBeingTUI:
         self.tool_out_title = "Output"
         self.tool_out_body = ""
         self.tool_out_ok = True
+        self.tool_out_scroll = 0
+        self.tool_focus_output = False
+        self.confirm_action: ToolAction | None = None
         self.doc_sel = 0
         self.doc_scroll = 0
         self.settings_sel = 0
+        self.frames: list[CapturedFrame] | None = None
+        self.frame_sel = 0
+        self.frame_scroll = 0
 
     def _visible_rows(self) -> int:
         return max(8, self.console.size.height - 13)
@@ -134,20 +141,29 @@ class FitBeingTUI:
         elif self.active_tab == 4:
             body = render_auth_flow(bool(self.session_token), self.config)
         elif self.active_tab == 5:
-            body = render_tools(
+            body, self.tool_out_scroll = render_tools(
                 self.actions,
                 self.tool_sel,
                 self.tool_out_title,
                 self.tool_out_body,
                 self.tool_out_ok,
+                self.tool_out_scroll,
+                self.tool_focus_output,
+                self.confirm_action,
                 th,
             )
         elif self.active_tab == 6:
             body, self.doc_sel, self.doc_scroll = render_docs(
                 self.data, self.doc_sel, self.doc_scroll, th
             )
-        else:
+        elif self.active_tab == 7:
             body = render_settings(self.config, self.settings_sel)
+        else:
+            if self.frames is None:
+                self.frames = load_btsnoop_frames()
+            body, self.frame_sel, self.frame_scroll = render_frames(
+                self.frames, self.search_query, self.frame_sel, self.frame_scroll, vis, th
+            )
 
         root.split_column(
             Layout(render_header(self.active_tab, self.search_query, self.searching, bool(self.session_token), self.config), size=4),
@@ -179,6 +195,17 @@ class FitBeingTUI:
     def _handle_key(self, key: str) -> bool:
         if key == "CTRL_C":
             return False
+
+        if self.confirm_action is not None:
+            if key in ("y", "Y", "ENTER"):
+                act = self.confirm_action
+                self.confirm_action = None
+                self._execute_action(act)
+            elif key in ("n", "N", "ESC"):
+                self.confirm_action = None
+                self.status = "Cancelled"
+                self.status_ok = True
+            return True
 
         if self.searching:
             if key in ("ENTER", "ESC"):
@@ -225,7 +252,12 @@ class FitBeingTUI:
         if key == "t":
             self.pending_prompt = "login"
             return True
-        if key in ("1", "2", "3", "4", "5", "6", "7", "8"):
+        if key == "o" and self.active_tab == 5:
+            self.tool_focus_output = not self.tool_focus_output
+            self.status = "Output scroll focused" if self.tool_focus_output else "Tool list focused"
+            self.status_ok = True
+            return True
+        if key in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
             self.active_tab = int(key) - 1
             self.status = TABS[self.active_tab][1]
             self.status_ok = True
@@ -263,7 +295,10 @@ class FitBeingTUI:
         elif self.active_tab == 3:
             self.cloud_sel += delta
         elif self.active_tab == 5:
-            self.tool_sel = (self.tool_sel + delta) % max(1, len(self.actions))
+            if self.tool_focus_output or abs(delta) >= 10:
+                self.tool_out_scroll = max(0, self.tool_out_scroll + delta)
+            else:
+                self.tool_sel = (self.tool_sel + delta) % max(1, len(self.actions))
         elif self.active_tab == 6:
             if abs(delta) >= 10:
                 self.doc_scroll = max(0, self.doc_scroll + delta)
@@ -272,17 +307,28 @@ class FitBeingTUI:
                 self.doc_scroll = 0
         elif self.active_tab == 7:
             self.settings_sel = (self.settings_sel + delta) % len(SETTINGS_ITEMS)
+        elif self.active_tab == 8:
+            self.frame_sel += delta
+
+    def _execute_action(self, action: ToolAction) -> None:
+        self.status = f"Running {action.title}..."
+        ok, out = run_action(action)
+        self.tool_out_title = f"{'✓' if ok else '✗'} {action.title}"
+        self.tool_out_body = out
+        self.tool_out_ok = ok
+        self.tool_out_scroll = 0
+        self.status = f"{'Done' if ok else 'Failed'}: {action.title}"
+        self.status_ok = ok
 
     def _activate(self) -> None:
         if self.active_tab == 5 and self.actions:
             action = self.actions[self.tool_sel]
-            self.status = f"Running {action.title}..."
-            ok, out = run_action(action)
-            self.tool_out_title = f"{'✓' if ok else '✗'} {action.title}"
-            self.tool_out_body = out
-            self.tool_out_ok = ok
-            self.status = f"{'Done' if ok else 'Failed'}: {action.title}"
-            self.status_ok = ok
+            if action.requires_confirm:
+                self.confirm_action = action
+                self.status = "Press y to confirm or n to cancel"
+                self.status_ok = True
+                return
+            self._execute_action(action)
         elif self.active_tab == 6:
             self.doc_scroll += 12
         elif self.active_tab == 7:

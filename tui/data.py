@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -151,6 +154,80 @@ def load_captures() -> list[Path]:
     for ext in ("*.cfa", "*.log", "*.pcap", "*.pcapng"):
         found.extend(CAPTURES_DIR.rglob(ext))
     return sorted(found, key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    frame_no: int
+    direction: str
+    cmd_id: str
+    length: int
+    crc_valid: bool | None
+    unsupported: bool
+    decoded_json: str
+
+
+def load_btsnoop_frames(path: Path | None = None, tx_h: str = "0x0026", rx_h: str = "0x0028") -> list[CapturedFrame]:
+    """Reassemble Creek BLE frames from a btsnoop capture using tshark + creek_proto."""
+    if path is None:
+        caps = [p for p in load_captures() if p.suffix in (".cfa", ".pcap", ".pcapng")]
+        if not caps:
+            return []
+        path = caps[0]
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    try:
+        from creek_proto import FrameReassembler, pb_pretty
+
+        r = subprocess.run(
+            [
+                "tshark",
+                "-r",
+                str(path),
+                "-Y",
+                f"(btatt.handle == {tx_h} || btatt.handle == {rx_h}) && btatt.value",
+                "-T",
+                "fields",
+                "-e",
+                "frame.number",
+                "-e",
+                "btatt.handle",
+                "-e",
+                "btatt.value",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if r.returncode != 0:
+            return []
+        reasm_tx = FrameReassembler()
+        reasm_rx = FrameReassembler()
+        out: list[CapturedFrame] = []
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3 or not parts[2]:
+                continue
+            fno, hdl, val = int(parts[0]), parts[1], bytes.fromhex(parts[2])
+            is_tx = hdl == tx_h
+            frame = (reasm_tx if is_tx else reasm_rx).feed(val)
+            if not frame:
+                continue
+            decoded = pb_pretty(frame.payload) if frame.payload else {}
+            out.append(
+                CapturedFrame(
+                    frame_no=fno,
+                    direction="TX" if is_tx else "RX",
+                    cmd_id=f"0x{frame.cmd_id:04x}",
+                    length=frame.total_len,
+                    crc_valid=frame.crc_valid,
+                    unsupported=(len(frame.reserved) >= 3 and frame.reserved[2] == 1),
+                    decoded_json=json.dumps(decoded, indent=2, ensure_ascii=False),
+                )
+            )
+        return out
+    except Exception:
+        return []
 
 
 def load_workspace() -> WorkspaceData:
