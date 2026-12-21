@@ -146,19 +146,6 @@ export function lz4CompressBlock(src: Uint8Array): Uint8Array {
 
 // ── Byte helpers ──────────────────────────────────────────────────────────────
 
-function align4(len: number): number {
-  const rem = len & 3;
-  return rem === 0 ? len : len + (4 - rem);
-}
-
-function pad4(bytes: Uint8Array): Uint8Array {
-  const target = align4(bytes.length);
-  if (target === bytes.length) return bytes;
-  const out = new Uint8Array(target);
-  out.set(bytes, 0);
-  return out;
-}
-
 function char30(str: string): Uint8Array {
   const out = new Uint8Array(30);
   const enc = encodeUtf8(str);
@@ -379,13 +366,13 @@ export function compileDialZipToBin(
   // Prefix folder (usually "firmware/")
   const fwPrefix = dialJsonKey.slice(0, dialJsonKey.length - "dial.json".length);
 
-  // Collect JSON files first
+  // Collect JSON files first (exact unpadded lengths — DialTool::encode does NOT pad4)
   const jsonEntries: Array<{ name: string; body: Uint8Array }> = [
-    { name: "dial.json", body: pad4(dialJsonBytes) },
+    { name: "dial.json", body: dialJsonBytes },
   ];
   const fileJsonKey = `${fwPrefix}file.json`;
   if (files[fileJsonKey]) {
-    jsonEntries.push({ name: "file.json", body: pad4(files[fileJsonKey]) });
+    jsonEntries.push({ name: "file.json", body: files[fileJsonKey] });
   }
 
   // Collect sprite image files under firmware/ (skip app_preview.png)
@@ -404,7 +391,7 @@ export function compileDialZipToBin(
     const key = imageKeys[i];
     const bname = basename(key);
     const encoded = encodeWatchImage(bname, files[key], compressLz4);
-    imageEntries.push({ name: bname, body: pad4(encoded) });
+    imageEntries.push({ name: bname, body: encoded });
   }
 
   const allEntries = [...jsonEntries, ...imageEntries];
@@ -420,9 +407,9 @@ export function compileDialZipToBin(
     new Uint8Array([compressionType & 0xff]),
   ]);
 
-  // 4-byte aligned file table (38 bytes per entry)
-  const tableLenAligned = align4(fileCount * 38);
-  let dataOffset = header.length + 4 + tableLenAligned;
+  // Exact unpadded file table (38 bytes per entry, matching DialTool::encode)
+  const tableLen = fileCount * 38;
+  let dataOffset = header.length + 4 + tableLen;
   const tableParts: Uint8Array[] = [];
   const bodyParts: Uint8Array[] = [];
 
@@ -432,8 +419,8 @@ export function compileDialZipToBin(
     dataOffset += entry.body.length;
   }
 
-  const tableAligned = pad4(concatBytes(tableParts));
-  const payload = concatBytes([tableAligned, ...bodyParts]);
+  const table = concatBytes(tableParts);
+  const payload = concatBytes([table, ...bodyParts]);
   const crc = crc32Ieee(payload);
 
   const bin = concatBytes([header, u32Le(crc), payload]);
