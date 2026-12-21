@@ -328,13 +328,23 @@ fn attach_code_hook(
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
             if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                // Only enter PendSV if _kernel.ready_q.cache is non-NULL
+                let mut cache_ptr = [0u8; 4];
+                let has_next = uc.mem_read(0x3800_a13c, &mut cache_ptr).is_ok()
+                    && u32::from_le_bytes(cache_ptr) != 0;
                 mmio.borrow_mut().pendsv_pending = false;
-                st.pending_exception = Some(14);
-                let _ = uc.emu_stop();
-                return;
+                if has_next {
+                    st.pending_exception = Some(14);
+                    let _ = uc.emu_stop();
+                    return;
+                }
             }
         }
-        if !st.in_handler && total_steps % 20_000 == 0 && (mmio.borrow().nvic_iser0 & (1 << 2)) != 0 {
+        if !st.in_handler
+            && total_steps >= 1_850_000
+            && total_steps % 50_000 == 0
+            && (mmio.borrow().nvic_iser0 & (1 << 2)) != 0
+        {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);

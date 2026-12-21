@@ -62,7 +62,7 @@ impl MmioState {
                 _ => self.regs.get(&addr).copied().unwrap_or(0),
             };
 
-            if self.auto_unblock {
+            if self.auto_unblock && !(0x4000_c000..=0x4000_cfff).contains(&addr) {
                 let cnt = {
                     let e = self.poll_counts.entry((pc, addr)).or_insert(0);
                     *e += 1;
