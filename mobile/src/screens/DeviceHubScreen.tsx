@@ -10,8 +10,9 @@ import { Ionicons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { WatchScene3D } from "../components/WatchScene3D";
 import { SettingsGroup, SettingsRow, WatchFaceThumb } from "../components/UiKit";
+import { OnlineDial, resolveDialCatalogMeta } from "../cloud/fitbeingCloud";
 import { DeviceInfo, WatchDialInfo } from "../protocol/creekProto";
-import { COLORS } from "../theme";
+import { COLORS, DIAL_PALETTES } from "../theme";
 
 export type RouteKey =
   | "hub"
@@ -39,6 +40,8 @@ interface DeviceHubScreenProps {
   deviceInfo: DeviceInfo;
   dials: WatchDialInfo[];
   activeDial: string;
+  githubDials: OnlineDial[];
+  onlineDials: OnlineDial[];
   connected: boolean;
   simMode: boolean;
   exploded: boolean;
@@ -62,6 +65,8 @@ export function DeviceHubScreen({
   deviceInfo,
   dials,
   activeDial,
+  githubDials,
+  onlineDials,
   connected,
   simMode,
   exploded,
@@ -195,15 +200,36 @@ export function DeviceHubScreen({
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.facesRow}
           >
-            {dials.map((d) => (
-              <WatchFaceThumb
-                key={d.name}
-                name={d.name}
-                size={96}
-                active={d.name === activeDial}
-                onPress={() => onSelectDial(d.name)}
-              />
-            ))}
+            {dials.map((d) => {
+              const resolved = resolveDialCatalogMeta(d.name, githubDials, onlineDials);
+              const isActive = d.name === activeDial;
+              const label =
+                resolved?.label ?? DIAL_PALETTES[d.name]?.label ?? d.name.replace(/\.bin$/i, "");
+              return (
+                <View key={d.name} style={{ alignItems: "center", width: 96 }}>
+                  <WatchFaceThumb
+                    name={d.name}
+                    previewUrl={resolved?.previewUrl}
+                    size={96}
+                    active={isActive}
+                    onPress={() => onSelectDial(d.name)}
+                  />
+                  <Text
+                    style={{
+                      width: 96,
+                      fontSize: 11,
+                      fontWeight: isActive ? "600" : "500",
+                      color: isActive ? COLORS.ink : COLORS.inkSecondary,
+                      textAlign: "center",
+                      marginTop: 6,
+                    }}
+                    numberOfLines={1}
+                  >
+                    {label}
+                  </Text>
+                </View>
+              );
+            })}
           </ScrollView>
         </View>
 

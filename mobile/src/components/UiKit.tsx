@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
+  Image,
   ScrollView,
   StyleSheet,
   Switch,
@@ -162,15 +163,23 @@ export function SettingsRow({
  */
 export function WatchFaceThumb({
   name,
+  previewUrl,
   size = 86,
   active = false,
   onPress,
 }: {
   name: string;
+  previewUrl?: string;
   size?: number;
   active?: boolean;
   onPress?: () => void;
 }) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [previewUrl]);
+
   const meta = DIAL_PALETTES[name] ?? {
     label: name.replace(".bin", ""),
     accent: "#22C55E",
@@ -178,6 +187,7 @@ export function WatchFaceThumb({
     style: "minimal" as const,
   };
   const r = size / 2;
+  const innerSize = size - 4;
 
   const face = (
     <View
@@ -193,7 +203,20 @@ export function WatchFaceThumb({
         },
       ]}
     >
-      {meta.style === "bold" && (
+      {previewUrl && !imgFailed ? (
+        <Image
+          source={{ uri: previewUrl }}
+          onError={() => setImgFailed(true)}
+          style={{
+            width: innerSize,
+            height: innerSize,
+            borderRadius: innerSize / 2,
+          }}
+          resizeMode="cover"
+        />
+      ) : (
+        <>
+          {meta.style === "bold" && (
         <View style={styles.thumbCenter}>
           <Text
             style={{
@@ -403,6 +426,8 @@ export function WatchFaceThumb({
             </View>
           </View>
         </View>
+      )}
+        </>
       )}
     </View>
   );

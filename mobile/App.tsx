@@ -13,6 +13,7 @@ import {
   fetchOnlineDials,
   loadCloudAuth,
   loginFitBeing,
+  resolveDialCatalogMeta,
   saveCloudAuth,
 } from "./src/cloud/fitbeingCloud";
 import { CloudAuthModal } from "./src/components/CloudAuthModal";
@@ -101,6 +102,28 @@ function MainApp() {
     return creekBle.onLog((entry) => {
       setLogs((prev) => [entry, ...prev].slice(0, 60));
     });
+  }, []);
+
+  // Preload public GitHub watch face catalog on launch so installed faces show real names & previews
+  useEffect(() => {
+    let cancelled = false;
+    setGithubLoading(true);
+    fetchGitHubDials()
+      .then((list) => {
+        if (!cancelled) {
+          setGithubDials(list);
+          setGithubError("");
+        }
+      })
+      .catch((e: any) => {
+        if (!cancelled) setGithubError(e?.message || "Failed to load GitHub catalog");
+      })
+      .finally(() => {
+        if (!cancelled) setGithubLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Auto-restore encrypted FitBeing Cloud session & preload watch face catalog
@@ -273,7 +296,11 @@ function MainApp() {
     setActiveDial(name);
     await creekBle.setDial(name);
     setPulseTrigger((n) => n + 1);
-    flash(`Watch face → ${DIAL_PALETTES[name]?.label ?? name}`);
+    const label =
+      resolveDialCatalogMeta(name, githubDials, onlineDials)?.label ??
+      DIAL_PALETTES[name]?.label ??
+      name.replace(/\.bin$/i, "");
+    flash(`Watch face → ${label}`);
   };
 
   const handleApplyScreen = async (next: ScreenSettings) => {
@@ -476,6 +503,8 @@ function MainApp() {
           deviceInfo={deviceInfo}
           dials={dials}
           activeDial={activeDial}
+          githubDials={githubDials}
+          onlineDials={onlineDials}
           connected={connected}
           simMode={simMode}
           exploded={exploded}

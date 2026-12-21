@@ -18,7 +18,12 @@ import {
   SubScreenShell,
   WatchFaceThumb,
 } from "../components/UiKit";
-import { CloudSession, DEFAULT_GITHUB_DIAL_REPO, OnlineDial } from "../cloud/fitbeingCloud";
+import {
+  CloudSession,
+  DEFAULT_GITHUB_DIAL_REPO,
+  OnlineDial,
+  resolveDialCatalogMeta,
+} from "../cloud/fitbeingCloud";
 import {
   APP_LIST_NAMES,
   DeviceInfo,
@@ -457,10 +462,10 @@ export function FacesGalleryScreen({
   const [search, setSearch] = useState("");
 
   useEffect(() => {
-    if (tab === "github" && githubDials.length === 0 && !githubLoading && !githubError) {
+    if (githubDials.length === 0 && !githubLoading && !githubError) {
       onRefreshGitHubDials().catch(() => {});
     }
-  }, [tab]);
+  }, []);
 
   const usedPct = Math.max(
     4,
@@ -485,8 +490,8 @@ export function FacesGalleryScreen({
   const filteredOnline = filterCatalog(onlineDials);
   const filteredGitHub = filterCatalog(githubDials, githubCategory);
 
-  const confirmDelete = (name: string) => {
-    Alert.alert("Delete Watch Face", `Remove ${name} from watch storage?`, [
+  const confirmDelete = (name: string, label?: string) => {
+    Alert.alert("Delete Watch Face", `Remove ${label ?? name} from watch storage?`, [
       { text: "Cancel", style: "cancel" },
       { text: "Delete", style: "destructive", onPress: () => onDeleteDial(name) },
     ]);
@@ -654,25 +659,33 @@ export function FacesGalleryScreen({
           <View style={styles.faceGrid}>
             {dials.map((d) => {
               const meta = DIAL_PALETTES[d.name];
+              const catalogMeta = resolveDialCatalogMeta(d.name, githubDials, onlineDials);
+              const displayLabel =
+                catalogMeta?.label ?? meta?.label ?? d.name.replace(/\.bin$/i, "");
               const isActive = d.name === activeDial;
               return (
                 <View key={d.name} style={styles.faceGridItem}>
                   <WatchFaceThumb
                     name={d.name}
+                    previewUrl={catalogMeta?.previewUrl}
                     size={98}
                     active={isActive}
-                    onPress={() => (editing && !isActive ? confirmDelete(d.name) : onSelectDial(d.name))}
+                    onPress={() =>
+                      editing && !isActive
+                        ? confirmDelete(d.name, displayLabel)
+                        : onSelectDial(d.name)
+                    }
                   />
                   {editing && !isActive ? (
                     <TouchableOpacity
-                      onPress={() => confirmDelete(d.name)}
+                      onPress={() => confirmDelete(d.name, displayLabel)}
                       style={styles.deleteBadge}
                     >
                       <Ionicons name="close" size={13} color="#FFFFFF" />
                     </TouchableOpacity>
                   ) : null}
                   <Text style={styles.faceGridLabel} numberOfLines={1}>
-                    {meta?.label ?? d.name.replace(".bin", "")}
+                    {displayLabel}
                   </Text>
                 </View>
               );

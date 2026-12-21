@@ -207,52 +207,255 @@ def package_face(
     return {"name": display_name, "fileName": dial_name, "type": dial_type, "kb": kb, "sz": sz, "_preview": prev}
 
 
-# ── 1. Krono Flow (Liquid Glass Aurora + Giant Stacked Time) ──────────────────
+# ── 1. Krono Flow (True 3D Refractive Liquid Glass Numerals) ──────────────────
+
+def _bilinear_rgb(src: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Vectorized bilinear sample of an HxWx3 float32 image."""
+    h, w, _ = src.shape
+    xc = np.clip(x, 0.0, w - 1.001)
+    yc = np.clip(y, 0.0, h - 1.001)
+    x0 = np.floor(xc).astype(np.int32)
+    y0 = np.floor(yc).astype(np.int32)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    dx = (xc - x0)[:, :, None]
+    dy = (yc - y0)[:, :, None]
+    return (
+        src[y0, x0] * (1.0 - dx) * (1.0 - dy)
+        + src[y0, x1] * dx * (1.0 - dy)
+        + src[y1, x0] * (1.0 - dx) * dy
+        + src[y1, x1] * dx * dy
+    )
+
+
+def _render_liquid_glass_digit(
+    ch: str,
+    bg_hi: np.ndarray,
+    qx: int,
+    qy: int,
+    w: int,
+    h: int,
+    font_hi: ImageFont.FreeTypeFont,
+) -> Image.Image:
+    """Render a single position-aware 3D refractive Liquid Glass numeral.
+
+    Refracts the exact swirling fluid patch behind (qx, qy) with RGB chromatic
+    dispersion, Fresnel glowing bevel rims, dual studio specular highlights,
+    a crisp wet-edge caustic rim, and a soft floating drop shadow.
+    """
+    ss = 2
+    sw, sh = w * ss, h * ss
+    sx0, sy0 = qx * ss, qy * ss
+
+    # Crisp base glyph alpha mask
+    mask_img = Image.new("L", (sw, sh), 0)
+    ImageDraw.Draw(mask_img).text((sw / 2, sh / 2), ch, font=font_hi, fill=255, anchor="mm")
+    m_raw = np.asarray(mask_img, dtype=np.float32) / 255.0
+
+    # Pillowy multi-radius 3D glass lens heightmap
+    b1 = np.asarray(mask_img.filter(ImageFilter.GaussianBlur(radius=3.5)), dtype=np.float32) / 255.0
+    b2 = np.asarray(mask_img.filter(ImageFilter.GaussianBlur(radius=10.0)), dtype=np.float32) / 255.0
+    b3 = np.asarray(mask_img.filter(ImageFilter.GaussianBlur(radius=22.0)), dtype=np.float32) / 255.0
+    height = (0.34 * b1 + 0.42 * b2 + 0.24 * b3) * m_raw
+
+    # Surface normals from height gradient
+    gy, gx = np.gradient(height)
+    strength = 18.0
+    nx = -gx * strength
+    ny = -gy * strength
+    nz = np.ones_like(nx)
+    nlen = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
+    nx /= nlen
+    ny /= nlen
+    nz /= nlen
+
+    # Global coords in bg_hi for exact optical refraction
+    yy_l, xx_l = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    gx_bg = xx_l + sx0
+    gy_bg = yy_l + sy0
+
+    # Chromatic dispersion refraction (R/G/B bend differently through crystal)
+    r_samp = _bilinear_rgb(bg_hi, gx_bg - nx * 46.0, gy_bg - ny * 46.0)[:, :, 0]
+    g_samp = _bilinear_rgb(bg_hi, gx_bg - nx * 36.0, gy_bg - ny * 36.0)[:, :, 1]
+    b_samp = _bilinear_rgb(bg_hi, gx_bg - nx * 26.0, gy_bg - ny * 26.0)[:, :, 2]
+    refr = np.stack([r_samp, g_samp, b_samp], axis=-1)
+
+    # Brighten & subtly tint toward ice-crystal like Apple Liquid Glass
+    glass = refr * 1.28 + 20.0
+
+    # Fresnel glowing bevel rim
+    fresnel = np.power(np.clip(1.0 - nz, 0.0, 1.0), 1.9)
+    glass += fresnel[:, :, None] * np.array([210.0, 232.0, 255.0], dtype=np.float32)
+
+    # Dual studio specular highlights (upper-left key light + lower-right bounce)
+    def _spec(lx: float, ly: float, lz: float, power: float, gain: float) -> np.ndarray:
+        ll = math.sqrt(lx * lx + ly * ly + lz * lz)
+        lx, ly, lz = lx / ll, ly / ll, lz / ll
+        # Half-vector with view (0, 0, 1)
+        hx, hy, hz = lx, ly, lz + 1.0
+        hl = math.sqrt(hx * hx + hy * hy + hz * hz)
+        ndh = np.clip((nx * hx + ny * hy + nz * hz) / hl, 0.0, 1.0)
+        return np.power(ndh, power) * gain
+
+    spec1 = _spec(-0.55, -0.65, 0.52, 34.0, 245.0)
+    spec2 = _spec(0.50, 0.60, 0.45, 16.0, 115.0)
+    glass += (spec1 + spec2)[:, :, None]
+
+    # Internal wet-edge caustic stroke right along the perimeter
+    eroded = np.asarray(mask_img.filter(ImageFilter.MinFilter(5)), dtype=np.float32) / 255.0
+    rim_line = np.clip(m_raw - eroded, 0.0, 1.0)
+    glass = glass * (1.0 - rim_line[:, :, None] * 0.72) + 255.0 * rim_line[:, :, None] * 0.72
+
+    glass = np.clip(glass, 0.0, 255.0)
+
+    # Soft floating drop shadow underneath the glass numeral
+    sh_img = Image.new("L", (sw, sh), 0)
+    sh_img.paste(mask_img, (4 * ss, 8 * ss))
+    sh_blur = np.asarray(sh_img.filter(ImageFilter.GaussianBlur(radius=9.0)), dtype=np.float32) / 255.0
+    sh_a = np.clip(sh_blur * 0.44 * (1.0 - m_raw), 0.0, 1.0)
+
+    # Alpha-composite glass over shadow
+    fg_a = np.clip(m_raw * 0.96, 0.0, 1.0)
+    out_a = fg_a + sh_a * (1.0 - fg_a)
+    safe_a = np.maximum(out_a, 1e-5)
+    out_rgb = (glass * fg_a[:, :, None]) / safe_a[:, :, None]
+
+    rgba = np.zeros((sh, sw, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.clip(out_rgb, 0, 255).astype(np.uint8)
+    rgba[:, :, 3] = np.clip(out_a * 255.0, 0, 255).astype(np.uint8)
+    return Image.fromarray(rgba, "RGBA").resize((w, h), Image.Resampling.LANCZOS)
+
 
 def build_flow() -> dict[str, Any]:
-    xx, yy, r, theta = radial_coords()
-    nx = (xx - HC) / HC
-    ny = (yy - HC) / HC
+    ss = 2
+    hi = SIZE * ss
+    hc = CENTER * ss
+    yy, xx = np.mgrid[0:hi, 0:hi].astype(np.float32)
+    nx = (xx - hc) / hc
+    ny = (yy - hc) / hc
+    r = np.sqrt(nx * nx + ny * ny)
 
-    # Multi-lobe swirling liquid-glass domain warp
-    wx = nx + 0.35 * np.sin(ny * 3.1 + 0.6) + 0.18 * np.cos(nx * 4.2 - ny * 2.5)
-    wy = ny + 0.35 * np.cos(nx * 2.8 - 0.4) + 0.18 * np.sin(ny * 3.8 + nx * 2.1)
-    wave1 = 0.5 + 0.5 * np.sin(wx * 3.6 + wy * 2.4)
-    wave2 = 0.5 + 0.5 * np.cos(wy * 4.1 - wx * 2.7 + 1.2)
-    caustic = np.power(0.5 + 0.5 * np.sin((wx * 5.5 + wy * 4.2) + 2.0 * np.sin(wx * 2.2 - wy * 3.1)), 3.0)
+    # Deep obsidian-navy troughs + vivid swirling iridescent ribbons for refraction
+    wx = nx + 0.48 * np.sin(ny * 2.8 + 0.4) + 0.24 * np.cos(nx * 3.7 - ny * 2.3)
+    wy = ny + 0.48 * np.cos(nx * 2.5 - 0.5) + 0.24 * np.sin(ny * 3.4 + nx * 2.2)
+    ribbon1 = np.power(0.5 + 0.5 * np.sin(wx * 4.2 + wy * 2.6 + 0.4), 2.2)
+    ribbon2 = np.power(0.5 + 0.5 * np.cos(wy * 3.9 - wx * 3.1 + 1.1), 2.0)
+    ribbon3 = np.power(0.5 + 0.5 * np.sin((wx - wy) * 5.0 + 1.8 * np.sin(wx * 2.1 + wy * 1.9)), 3.2)
 
-    # Iridescent liquid-glass palette (cobalt, turquoise, violet, magenta, warm gold highlight)
-    rgb = np.zeros((HI, HI, 3), dtype=np.float32)
-    rgb[:, :, 0] = 28 + 150 * wave1 * (1.0 - wave2 * 0.4) + 85 * caustic
-    rgb[:, :, 1] = 42 + 175 * wave2 * (0.7 + 0.3 * np.sin(theta * 2.0)) + 55 * caustic
-    rgb[:, :, 2] = 115 + 135 * (0.6 * (1.0 - wave1) + 0.4 * wave2) + 35 * caustic
+    bg_hi = np.zeros((hi, hi, 3), dtype=np.float32)
+    # Rich cobalt / cyan / magenta / amber liquid ribbons against deep indigo
+    bg_hi[:, :, 0] = 10 + 195 * ribbon1 * (0.85 - 0.4 * ribbon2) + 120 * ribbon3
+    bg_hi[:, :, 1] = 16 + 200 * ribbon2 * (0.55 + 0.45 * ribbon1) + 55 * ribbon3
+    bg_hi[:, :, 2] = 42 + 210 * np.clip(0.65 * ribbon2 + 0.55 * (1.0 - ribbon1), 0, 1) + 65 * ribbon3
+    bg_hi = np.clip(bg_hi, 0.0, 255.0)
+    # Subtle outer vignette inside bezel
+    vign = np.clip(1.08 - r * r * 0.32, 0.65, 1.0)
+    bg_hi *= vign[:, :, None]
+    bg_hi[r > 0.992] = 0.0
 
-    # Glossy glass dome rim highlight
-    rim = np.exp(-((r - 0.90) ** 2) * 85.0) * (0.4 + 0.6 * np.clip(-ny, 0, 1))
-    rgb += rim[:, :, None] * 65.0
-    rgb[r > 0.992] = 0
-    bg = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), "RGB").resize((SIZE, SIZE), Image.Resampling.LANCZOS)
+    bg = Image.fromarray(bg_hi.astype(np.uint8), "RGB").resize((SIZE, SIZE), Image.Resampling.LANCZOS)
+
+    out_dir = CUSTOM_ROOT / "Krono_Flow_01"
+    fw_dir = out_dir / "extracted" / "firmware"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    bg.save(fw_dir / "BG_0565.bmp", format="BMP")
+
+    slots: list[tuple[str, int, int, int, int, int]] = [
+        ("hourhi", 91, 54, 140, 174, 3),
+        ("hourlo", 235, 54, 140, 174, 10),
+        ("minhi", 91, 238, 140, 174, 6),
+        ("minlo", 235, 238, 140, 174, 10),
+    ]
+    font_hi = ImageFont.truetype(FONT_HEAVY, 162 * ss)
+    prev_digits = {"hourhi": 1, "hourlo": 0, "minhi": 0, "minlo": 9}
+    prev_sprites: dict[str, Image.Image] = {}
+
+    items: list[dict[str, Any]] = [
+        {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
+    ]
+    fade_items: list[dict[str, Any]] = []
+    folders: list[str] = []
+
+    for q_idx, (q_name, qx, qy, qw, qh, count) in enumerate(slots):
+        q_dir = fw_dir / q_name
+        q_dir.mkdir(parents=True, exist_ok=True)
+        for d in range(count):
+            sp = _render_liquid_glass_digit(str(d), bg_hi, qx, qy, qw, qh, font_hi)
+            sp.save(q_dir / f"{q_name}_{d}_8888.png")
+            if d == prev_digits[q_name]:
+                prev_sprites[q_name] = sp
+        items.append({
+            "widget": "text",
+            "type": q_name,
+            "serial_number": 7 + q_idx,
+            "x": qx,
+            "y": qy,
+            "w": qw,
+            "h": qh,
+            "fontnum": count,
+            "font": q_name,
+            "enable_font": 0,
+            "align": "center",
+        })
+        fade_items.append({
+            "widget": "text",
+            "type": q_name,
+            "serial_number": 7 + q_idx,
+            "x": qx,
+            "y": qy,
+            "w": qw,
+            "h": qh,
+            "fontnum": count,
+            "font": q_name,
+            "enable_font": 0,
+            "display_opa": 35,
+            "align": "center",
+        })
+        folders.append(q_name)
 
     prev = bg.convert("RGBA")
-    pd = ImageDraw.Draw(prev, "RGBA")
-    fh = ImageFont.truetype(FONT_HEAVY, 136)
-    pd.text((233, 152), "10", font=fh, fill=(255, 255, 255, 232), anchor="mm")
-    pd.text((233, 304), "09", font=fh, fill=(255, 255, 255, 215), anchor="mm")
+    for q_name, qx, qy, _, _, _ in slots:
+        prev.alpha_composite(prev_sprites[q_name], (qx, qy))
+    prev = circular_mask(prev)
+    prev.save(out_dir / "preview.png")
 
-    def assets(fw: Path):
-        render_digits(fw / "Hr", "Hr", 96, 140, 136, (255, 255, 255, 232), font_path=FONT_HEAVY)
-        render_digits(fw / "Mn", "Mn", 96, 140, 136, (255, 255, 255, 215), font_path=FONT_HEAVY)
+    prev_rgb = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
+    prev_rgb.paste(prev, (0, 0), prev)
+    prev_rgb.resize((260, 260), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
 
-    items = [
-        {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
-        {"widget": "text", "type": "hour", "x": 137, "y": 82, "w": 192, "h": 140, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-        {"widget": "text", "type": "min", "x": 137, "y": 234, "w": 192, "h": 140, "fontnum": 10, "font": "Mn", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-    ]
-    fade = [
-        {"widget": "text", "type": "hour", "x": 137, "y": 82, "w": 192, "h": 140, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-        {"widget": "text", "type": "min", "x": 137, "y": 234, "w": 192, "h": 140, "fontnum": 10, "font": "Mn", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-    ]
-    return package_face("Krono_Flow_01", "Krono Flow", 1, bg, prev, items, fade, ["Hr", "Mn"], ["Hr", "Mn"], assets)
+    dial_json = {
+        "frame_version": 1,
+        "dial_version": 1,
+        "name": "Krono_Flow_01",
+        "preview": "preview_0565.bmp",
+        "dial_type": 1,
+        "resolution_ratio": "466x466",
+        "platform": "ats3085s",
+        "size": 240,
+        "describe_name": "Krono Flow",
+        "enable_pic_compress": 0,
+        "item": items,
+        "fade_item": fade_items,
+    }
+    file_json = {
+        "item": [{"name": n, "format": "png"} for n in folders],
+        "fade_item": [],
+    }
+    (fw_dir / "dial.json").write_text(json.dumps(dial_json, indent=2), encoding="utf-8")
+    (fw_dir / "file.json").write_text(json.dumps(file_json, indent=2), encoding="utf-8")
+
+    zip_path = out_dir / "Krono_Flow_01.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(fw_dir.rglob("*")):
+            if p.is_file():
+                zf.write(p, arcname=str(p.relative_to(out_dir / "extracted")))
+
+    sz = zip_path.stat().st_size
+    kb = max(40, sz // 1024)
+    print(f"  Built {'Krono Flow':22s} -> {zip_path.name} ({kb} KB, {sz} bytes)")
+    return {"name": "Krono Flow", "fileName": "Krono_Flow_01", "type": 1, "kb": kb, "sz": sz, "_preview": prev}
 
 
 # ── 2. Krono Flux (Split Rising Color-Field + Figure-Ground Flip) ─────────────

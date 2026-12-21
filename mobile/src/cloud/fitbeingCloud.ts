@@ -346,3 +346,25 @@ export async function fetchGitHubDials(
   }
   return out;
 }
+
+export function resolveDialCatalogMeta(
+  rawDialName: string,
+  githubDials: OnlineDial[],
+  onlineDials: OnlineDial[]
+): { label: string; previewUrl?: string; category?: "custom" | "stock" } | null {
+  const key = rawDialName.replace(/\.bin$/i, "").trim().toLowerCase();
+  if (!key) return null;
+  const matchFrom = (list: OnlineDial[]) =>
+    list.find(
+      (d) =>
+        d.fileName.replace(/\.bin$/i, "").trim().toLowerCase() === key ||
+        d.name.trim().toLowerCase() === key
+    );
+  const match = matchFrom(githubDials) ?? matchFrom(onlineDials);
+  if (!match) return null;
+  return {
+    label: match.name,
+    previewUrl: match.previewUrl,
+    category: match.category,
+  };
+}
