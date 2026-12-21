@@ -612,6 +612,54 @@ def draw_mouse_character(d: ImageDraw.ImageDraw, *, is_minnie: bool) -> None:
 
 # ── 3 & 4. Krono Classic Mouse (Mickey) & Krono Polka Mouse (Minnie) ──────────
 
+def draw_cartoon_glove_arm(
+    w: int,
+    h: int,
+    px: int,
+    py: int,
+    *,
+    sleeve_w: float,
+    glove_scale: float,
+) -> Image.Image:
+    """High-craft classic cartoon white-gloved pointing arm (12 o'clock upright)."""
+    def _draw(dr: ImageDraw.ImageDraw, cx: int, cy: int):
+        sw = sleeve_w * SS
+        blk = (14, 14, 18, 255)
+        wht = (255, 255, 255, 255)
+        shd = (224, 228, 236, 255)
+        outline = (20, 22, 28, 255)
+        out_w = int(2.4 * SS)
+
+        cuff_y = int(52 * glove_scale * SS)
+        # Round black shoulder cap + tapered sleeve with crisp rim highlight on dark dial
+        dr.rounded_rectangle([cx - sw, cuff_y - 2 * SS, cx + sw, cy + sw], radius=sw, fill=blk, outline=(245, 245, 250, 165), width=int(1.6 * SS))
+        dr.ellipse([cx - sw * 1.12, cy - sw * 1.12, cx + sw * 1.12, cy + sw * 1.12], fill=blk)
+
+        # Folded white glove cuff (firmly connected to sleeve & palm)
+        cw = sw * 1.55
+        palm_cy = cuff_y - 16 * glove_scale * SS
+        dr.rounded_rectangle([cx - cw, cuff_y - 12 * glove_scale * SS, cx + cw, cuff_y + 8 * glove_scale * SS], radius=8 * SS, fill=shd, outline=outline, width=out_w)
+        # Plump palm overlapping the cuff top with zero gap
+        pr = cw * 1.24
+        dr.ellipse([cx - pr, palm_cy - pr * 0.85, cx + pr, palm_cy + pr * 0.90], fill=wht, outline=outline, width=out_w)
+        # Curled fingers on right side
+        dr.ellipse([cx + pr * 0.35, palm_cy - pr * 0.65, cx + pr * 1.16, palm_cy + pr * 0.25], fill=shd, outline=outline, width=int(2.0 * SS))
+        # Side thumb stub on left side
+        dr.ellipse([cx - pr * 1.16, palm_cy - pr * 0.25, cx - pr * 0.35, palm_cy + pr * 0.55], fill=wht, outline=outline, width=int(2.0 * SS))
+        # Long pointing index finger straight up
+        fw = 6.4 * glove_scale * SS
+        dr.rounded_rectangle([cx - fw, 6 * SS, cx + fw, palm_cy + 4 * SS], radius=fw, fill=wht, outline=outline, width=out_w)
+        # Smooth white interior so finger, palm, and cuff join seamlessly
+        dr.ellipse([cx - pr * 0.80, palm_cy - pr * 0.62, cx + pr * 0.80, palm_cy + pr * 0.65], fill=wht)
+        dr.line([(cx - cw + 4 * SS, cuff_y - 8 * glove_scale * SS), (cx + cw - 4 * SS, cuff_y - 8 * glove_scale * SS)], fill=shd, width=int(3.0 * SS))
+        # Iconic 3 black dorsal lines on back of glove
+        for off in (-6.0, 0.0, 6.0):
+            ox = cx + off * glove_scale * SS
+            dr.line([(ox, palm_cy - 1 * SS), (ox, palm_cy + 10 * glove_scale * SS)], fill=outline, width=int(1.9 * SS))
+
+    return make_hand(w, h, px, py, _draw)
+
+
 def build_mouse_face(*, is_minnie: bool) -> dict[str, Any]:
     _, _, r, _ = radial_coords()
     rgb = np.zeros((HI, HI, 3), dtype=np.float32)
@@ -635,41 +683,40 @@ def build_mouse_face(*, is_minnie: bool) -> dict[str, Any]:
         a = math.radians(hr * 30 - 90)
         d.text((HC + math.cos(a) * 190 * SS, HC + math.sin(a) * 190 * SS), str(hr), font=f_num, fill=num_col, anchor="mm")
 
-    # Composite real character artwork centered cleanly inside the numeral ring
-    asset_name = "minnie.png" if is_minnie else "mickey.png"
+    # Composite armless real character positioned so shoulder/chest lands at (HC, HC)
+    asset_name = "minnie_armless.png" if is_minnie else "mickey_armless.png"
     char_img = Image.open(Path(__file__).resolve().parent / "assets" / asset_name).convert("RGBA")
+    # Measure shoulder anchor in raw image coords before cropping
+    raw_pivot = (640.0, 915.0) if is_minnie else (755.0, 745.0)
     bbox = char_img.getbbox()
     if bbox:
         char_img = char_img.crop(bbox)
-    target_h = 268 * SS
+        raw_pivot = (raw_pivot[0] - bbox[0], raw_pivot[1] - bbox[1])
+    target_h = 278 * SS
     scale = target_h / char_img.height
     nw = max(1, int(round(char_img.width * scale)))
     nh = max(1, int(round(char_img.height * scale)))
     char_img = char_img.resize((nw, nh), Image.Resampling.LANCZOS)
-    img.paste(char_img, (int(round(HC - nw / 2)), int(round(HC + 6 * SS - nh / 2))), char_img)
+    px = int(round(HC - raw_pivot[0] * scale))
+    py = int(round(HC - raw_pivot[1] * scale))
+    img.paste(char_img, (px, py), char_img)
 
     bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
-    # Sleek high-contrast outlined watch hands (keeps the character's iconic pose clean)
-    h_hand = make_hand(28, 146, 14, 126, lambda dr, px, py: (
-        dr.polygon([(px, 12 * SS), (px - 8 * SS, 36 * SS), (px - 7 * SS, py + 12 * SS), (px + 7 * SS, py + 12 * SS), (px + 8 * SS, 36 * SS)], fill=(252, 252, 255, 255), outline=(14, 16, 22, 255), width=int(2.4 * SS)),
-        dr.rectangle([px - 2.5 * SS, 30 * SS, px + 2.5 * SS, py - 24 * SS], fill=accent),
-    ))
-    m_hand = make_hand(22, 194, 11, 174, lambda dr, px, py: (
-        dr.polygon([(px, 8 * SS), (px - 6 * SS, 30 * SS), (px - 5 * SS, py + 14 * SS), (px + 5 * SS, py + 14 * SS), (px + 6 * SS, 30 * SS)], fill=(252, 252, 255, 255), outline=(14, 16, 22, 255), width=int(2.2 * SS)),
-        dr.rectangle([px - 2.0 * SS, 28 * SS, px + 2.0 * SS, py - 22 * SS], fill=accent),
-    ))
+    # Rotating classic cartoon white-gloved arms as hour & minute hands
+    h_hand = draw_cartoon_glove_arm(58, 148, 29, 130, sleeve_w=6.8, glove_scale=1.0)
+    m_hand = draw_cartoon_glove_arm(52, 192, 26, 174, sleeve_w=5.8, glove_scale=0.92)
     s_col = (244, 63, 94, 255) if is_minnie else (250, 204, 21, 255)
-    s_hand = make_hand(18, 224, 9, 184, lambda dr, px, py: (
-        dr.line([(px, 10 * SS), (px, py + 24 * SS)], fill=s_col, width=int(2.6 * SS)),
-        dr.ellipse([px - 5 * SS, py - 5 * SS, px + 5 * SS, py + 5 * SS], fill=s_col, outline=(14, 16, 22, 255), width=int(1.6 * SS)),
+    s_hand = make_hand(18, 224, 9, 184, lambda dr, cx, cy: (
+        dr.line([(cx, 10 * SS), (cx, cy + 24 * SS)], fill=s_col, width=int(2.4 * SS)),
+        dr.ellipse([cx - 5 * SS, cy - 5 * SS, cx + 5 * SS, cy + 5 * SS], fill=s_col, outline=(14, 16, 22, 255), width=int(1.6 * SS)),
     ))
-    fh = make_hand(28, 146, 14, 126, lambda dr, px, py: dr.line([(px, 14 * SS), (px, py)], fill=accent, width=int(3.2 * SS)))
-    fm = make_hand(22, 190, 11, 172, lambda dr, px, py: dr.line([(px, 10 * SS), (px, py)], fill=num_col, width=int(2.6 * SS)))
+    fh = make_hand(28, 146, 14, 126, lambda dr, cx, cy: dr.line([(cx, 14 * SS), (cx, cy)], fill=accent, width=int(3.2 * SS)))
+    fm = make_hand(22, 190, 11, 172, lambda dr, cx, cy: dr.line([(cx, 10 * SS), (cx, cy)], fill=num_col, width=int(2.6 * SS)))
 
     prev = bg.convert("RGBA")
-    paste_rotated(prev, h_hand, 14, 126, 300)
-    paste_rotated(prev, m_hand, 11, 174, 60)
+    paste_rotated(prev, h_hand, 29, 130, 300)
+    paste_rotated(prev, m_hand, 26, 174, 60)
     paste_rotated(prev, s_hand, 9, 184, 210)
 
     def assets(fw: Path):
@@ -681,8 +728,8 @@ def build_mouse_face(*, is_minnie: bool) -> dict[str, Any]:
 
     items = [
         {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
-        pointer_item("hour", "Hours_8888.png", 28, 146, 14, 126, 300),
-        pointer_item("min", "Minutes_8888.png", 22, 194, 11, 174, 60),
+        pointer_item("hour", "Hours_8888.png", 58, 148, 29, 130, 300),
+        pointer_item("min", "Minutes_8888.png", 52, 192, 26, 174, 60),
         pointer_item("second", "Seconds_8888.png", 18, 224, 9, 184, 210),
     ]
     fade = [pointer_item("hour", "Fade_Hours_8888.png", 28, 146, 14, 126, 300), pointer_item("min", "Fade_Minutes_8888.png", 22, 190, 11, 172, 60)]
