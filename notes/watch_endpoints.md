@@ -210,13 +210,13 @@ FitBeing communicates with watches using **82 protobuf modules** (`package:creek
 ### `/service-device/` (Device, Firmware, Ephemeris, Weather, Music, AI)
 - `/service-device/v1/device/bind`
 - `/service-device/v1/device/bluetooth`
-- `/service-device/v1/device/isExistInstructions`
+- `/service-device/v1/device/isExistInstructions` *(POST `{"firmwareIdList": [4058]}` → verified `200 OK`)*
 - `/service-device/v1/device/online/music/classify`
 - `/service-device/v1/device/reportMusicCount`
 - `/service-device/v1/device/upgrade/record/reportedDeviceUpgrade`
-- `/service-device/v1/upgrade` *(App API — verified auth: returns HTTP 200 `{"code":401,"message":"Unauthorized, Please login.","data":null}` without `Authorization: Bearer <token>`; `open.creekcould.com/v1/upgrade` is `POST`-only and returns `{"code":517,"message":"keyId不能为空","data":null}` without `keyId`)*
-- `/service-device/v1/model/color`
-- `/service-device/v1/timezone/pages`
+- `/service-device/v1/upgrade` *(POST `DeviceUpgradeRequestModel`, raw `Authorization` token → verified `200 OK` on `cloud-ohio.creekcould.com`)*
+- `/service-device/v1/model/color` *(POST; requires `firmwareId` + `colorSnCode`)*
+- `/service-device/v1/timezone/pages` *(POST `{"pageNo": 1, "pageSize": 5}` → verified `200 OK`)*
 - `/service-device/v1/weather/geocode/geo-`
 - `/service-device/v1/weather/location/search`
 - `/service-device/v1/weather/weatherCollect`
@@ -228,15 +228,15 @@ FitBeing communicates with watches using **82 protobuf modules** (`package:creek
 - `/service-device/v1/sportPrescription/createUser`
 - `/service-device/v1/sportPrescription/reportCollectData`
 - `/service-device/v1/chat` (+ `/agentCourseJson`, `/agentCourseStatus`, `/agentUseRecord`, `/config`, `/history/title`, `/model/list`, `/notice/analyze`, `/notice/analyzeSport`, `/notice/detail`, `/retryTrainingPlanCourse`, `/trainingPlanSurplusNum`)
-- `/service-device/v2/config/updateTime`
-- `/service-device/v2/ephemeris/offLineTime` (AGNSS offline ephemeris)
+- `/service-device/v2/config/updateTime` *(POST `{"firmwareId", "functionType"}`)*
+- `/service-device/v2/ephemeris/offLineTime` *(GET `?ephemerisType=UC6228CI` → verified `200 OK`, returns signed S3 `.agnss` URL)*
 - `/service-device/v2/ephemeris/realTime` (AGNSS real-time ephemeris)
 
 ### `/service-parts/` (Watch Faces / Dials)
-- `/service-parts/v1/dial/classify/isUpdate`
+- `/service-parts/v1/dial/classify/isUpdate` *(POST `{"appFrameVersion", "customerCode", "firmwareFrameVersion", "firmwareId", "lastUpdateTime"}`)*
 - `/service-parts/v1/dial/classify/pb/list`
-- `/service-parts/v1/dial/listFirmware`
-- `/service-parts/v1/dial/pages`
+- `/service-parts/v1/dial/listFirmware` *(POST `{"appFrameVersion", "customerCode", "firmwareFrameVersion", "firmwareId", "snCode"}` → verified `200 OK`, returns dial catalog & S3 `.zip` URLs)*
+- `/service-parts/v1/dial/pages` *(POST `{"appFrameVersion", "customerCode", "dialClassifyId", "firmwareFrameVersion", "pageNum", "pageSize", "snCode"}`)*
 - `/service-parts/v1/dial/profile`
 
 ### `/service-health-data/` (Watch Health & Workout Sync)

@@ -42,6 +42,24 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
 
     fw_dry_cmd = [*fw_base, "--dry-run"]
     fw_live_cmd = [*fw_base, *(["--token", token] if token else [])]
+    def _cq(action: str, extra: list[str] | None = None) -> list[str]:
+        cmd = [
+            "python3",
+            str(SCRIPTS_DIR / "cloud_query.py"),
+            action,
+            "--base-url",
+            cfg.base_url,
+            "--firmware-id",
+            cfg.firmware_id,
+            "--language",
+            cfg.language,
+        ]
+        if extra:
+            cmd.extend(extra)
+        if token:
+            cmd.extend(["--token", token])
+        return cmd
+
     return [
         ToolAction(
             key="fw_dry",
@@ -62,6 +80,36 @@ def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) 
                 else f"Pings {cfg.base_url} without auth (press 't' to sign in)."
             ),
             command=fw_live_cmd,
+        ),
+        ToolAction(
+            key="dial_list",
+            title="Watch Face Catalog (listFirmware)",
+            description=f"List downloadable watch faces for firmwareId={cfg.firmware_id}.",
+            command=_cq("dial-list"),
+        ),
+        ToolAction(
+            key="ephemeris",
+            title="AGNSS Ephemeris URL (UC6228CI)",
+            description="Fetch signed S3 URL for latest UC6228CI .agnss offline ephemeris.",
+            command=_cq("ephemeris", ["--ephemeris-type", "UC6228CI"]),
+        ),
+        ToolAction(
+            key="manual",
+            title="Check Product Manual Exists",
+            description=f"POST /service-device/v1/device/isExistInstructions for {cfg.firmware_id}.",
+            command=_cq("manual"),
+        ),
+        ToolAction(
+            key="user_info",
+            title="User Profile Keys (GET /user/info)",
+            description="Verify session token and list returned profile field names.",
+            command=_cq("user-info"),
+        ),
+        ToolAction(
+            key="timezones",
+            title="Timezone Catalog (timezone/pages)",
+            description="Fetch first page of supported watch timezone entries.",
+            command=_cq("timezones"),
         ),
         ToolAction(
             key="parse_btsnoop",
