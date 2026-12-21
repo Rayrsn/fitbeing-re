@@ -3,7 +3,10 @@ use crate::flash::Slot;
 use crate::mmio::describe_addr;
 use crate::ota::OtaImage;
 use anyhow::{anyhow, Result};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Vec2,
+};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +23,9 @@ struct KronoEmuApp {
     override_addr: String,
     override_val: String,
     override_status: String,
+    fb_texture: Option<TextureHandle>,
+    last_fb_frame: usize,
+    show_hud_overlay: bool,
 }
 
 impl KronoEmuApp {
@@ -33,6 +39,9 @@ impl KronoEmuApp {
             override_addr: String::from("0x40000000"),
             override_val: String::from("0x00000001"),
             override_status: String::new(),
+            fb_texture: None,
+            last_fb_frame: 0,
+            show_hud_overlay: true,
         })
     }
 
@@ -81,6 +90,16 @@ impl KronoEmuApp {
         let screen_r = 158.0;
         p.circle_filled(center, screen_r, Color32::from_rgb(2, 4, 8));
 
+        if let Some(tex) = &self.fb_texture {
+            let fb_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
+            p.image(
+                tex.id(),
+                fb_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
         let booted = self.session.logs.iter().any(|l| l.contains("uart:~$"));
         let accent = if !self.session.boot_ok {
             Color32::from_rgb(248, 113, 113)
@@ -96,6 +115,17 @@ impl KronoEmuApp {
 
         // Subtle boot progress / pulse ring inside AMOLED
         p.circle_stroke(center, screen_r - 6.0, Stroke::new(2.5_f32, accent));
+
+        if self.fb_texture.is_some() && !self.show_hud_overlay {
+            return;
+        }
+        if self.fb_texture.is_some() {
+            p.circle_filled(
+                center,
+                screen_r - 8.0,
+                Color32::from_rgba_unmultiplied(2, 4, 8, 120),
+            );
+        }
 
         // Top bootloader badge
         let slot_label = match self.session.staged_slot {
@@ -429,6 +459,15 @@ impl eframe::App for KronoEmuApp {
             ctx.request_repaint();
         }
 
+        let (fb_addr, fb_frame) = self.session.fb_info();
+        if fb_addr.is_some() && (fb_frame != self.last_fb_frame || self.fb_texture.is_none()) {
+            if let Some(rgba) = self.session.read_framebuffer_rgba(466, 466) {
+                let img = ColorImage::from_rgba_unmultiplied([466, 466], &rgba);
+                self.fb_texture = Some(ctx.load_texture("watch_fb", img, TextureOptions::LINEAR));
+                self.last_fb_frame = fb_frame;
+            }
+        }
+
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Krono Virtual Watch");
@@ -469,9 +508,14 @@ impl eframe::App for KronoEmuApp {
                     }
                 });
                 ui.add_space(8.0);
-                if ui.add_sized([368.0, 30.0], egui::Button::new("↺ Reset Emulator")).clicked() {
-                    let _ = self.session.reset();
-                }
+                ui.horizontal(|ui| {
+                    if ui.add_sized([250.0, 30.0], egui::Button::new("↺ Reset Emulator")).clicked() {
+                        let _ = self.session.reset();
+                        self.fb_texture = None;
+                        self.last_fb_frame = 0;
+                    }
+                    ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay");
+                });
 
                 ui.add_space(14.0);
                 ui.weak(format!(

@@ -20,6 +20,8 @@ pub struct MmioState {
     pub pendsv_pending: bool,
     pub vtor: u64,
     pub nvic_iser0: u32,
+    pub fb_addr: Option<u64>,
+    pub fb_frame_count: usize,
     poll_counts: HashMap<(u64, u64), usize>,
     timer_ticks: u64,
     pub auto_events: Vec<String>,
@@ -38,12 +40,18 @@ impl MmioState {
         }
     }
 
+    pub fn advance_timer(&mut self, delta: u64) {
+        self.timer_ticks = self.timer_ticks.wrapping_add(delta);
+    }
+
     pub fn read(&mut self, pc: u64, addr: u64, size: usize) -> u64 {
         let val = if let Some(&ov) = self.overrides.get(&addr) {
             ov
         } else {
             let base = match addr {
                 0x4000_0100 => self.regs.get(&addr).copied().unwrap_or(0) | 0x1000_0000,
+                0x4000_4208 => (self.regs.get(&0x4000_4200).copied().unwrap_or(0) & 0x00ff_ffff) | 0x0000_00ff,
+                0x4000_420c..=0x4000_423c => 0x0c00,
                 0x4005_c008 => 0x0000_0010,
                 0x4000_c000..=0x4000_cfff => {
                     self.timer_ticks = self.timer_ticks.wrapping_add(64);
@@ -125,6 +133,20 @@ impl MmioState {
             self.nvic_iser0 |= value as u32;
         } else if addr == 0xe000_e180 {
             self.nvic_iser0 &= !(value as u32);
+        } else if (0x4007_0000..0x4009_0000).contains(&addr)
+            && (value & 3) == 0
+            && ((0x3800_0000..0x3880_0000).contains(&value)
+                || (0x2ff0_0000..0x3010_0000).contains(&value))
+        {
+            let changed = self.fb_addr != Some(value);
+            self.fb_addr = Some(value);
+            self.fb_frame_count += 1;
+            if changed && self.auto_events.len() < MAX_AUTO_EVENTS {
+                self.auto_events.push(format!(
+                    "[DISP] Framebuffer ptr=0x{value:08x} @ mmio 0x{addr:08x} ({})",
+                    describe_addr(addr)
+                ));
+            }
         }
         self.poll_counts.retain(|k, _| k.1 != addr);
         *self.write_counts.entry(addr).or_insert(0) += 1;

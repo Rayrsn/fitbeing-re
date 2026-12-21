@@ -43,6 +43,8 @@ pub struct RunReport {
     pub auto_unblocks: Vec<String>,
     pub recent_pcs: Vec<u64>,
     pub lr_bytes: Vec<u8>,
+    pub fb_addr: Option<u64>,
+    pub fb_frame_count: usize,
     pub top_reads: Vec<(u64, usize)>,
     pub top_writes: Vec<(u64, usize)>,
     pub recent_mmio: Vec<MmioAccess>,
@@ -514,7 +516,7 @@ impl EmulatorSession {
             let pending = self.hook_state.borrow_mut().pending_exception.take();
             if let Some(exc_num) = pending {
                 exc_iters += 1;
-                if exc_iters > 2_000 {
+                if exc_iters > 20_000 {
                     self.hook_state.borrow_mut().stop_reason = Some(format!(
                         "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
                     ));
@@ -542,7 +544,7 @@ impl EmulatorSession {
 
             if (cur_pc & 0xffff_ffe0) == 0xffff_ffe0 {
                 exc_iters += 1;
-                if exc_iters > 2_000 {
+                if exc_iters > 20_000 {
                     self.hook_state.borrow_mut().stop_reason = Some(format!(
                         "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
                     ));
@@ -565,6 +567,40 @@ impl EmulatorSession {
                     Err(e) => {
                         self.push_log(format!("[FAULT] EXC_RETURN 0x{cur_pc:08x}: {e}"));
                         break;
+                    }
+                }
+            }
+            if emu_res.is_ok()
+                && remaining > 0
+                && cur_pc != 0xffff_fffe
+                && self.hook_state.borrow().stop_reason.is_none()
+            {
+                let mut insn = [0u8; 2];
+                let was_wfi = self.uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
+                    && insn == [0x30, 0xbf];
+                let in_handler = self.hook_state.borrow().in_handler;
+                let timer_enabled = (self.mmio.borrow().nvic_iser0 & (1 << 2)) != 0;
+                if (was_wfi || !in_handler) && timer_enabled {
+                    exc_iters += 1;
+                    if exc_iters > 20_000 {
+                        self.hook_state.borrow_mut().stop_reason = Some(format!(
+                            "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                        ));
+                        break;
+                    }
+                    let vtor = {
+                        let mut mm = self.mmio.borrow_mut();
+                        mm.advance_timer(320_000);
+                        mm.regs
+                            .entry(0x4000_c100)
+                            .and_modify(|v| *v |= 0x4)
+                            .or_insert(0x4);
+                        mm.vtor
+                    };
+                    if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                        self.hook_state.borrow_mut().in_handler = true;
+                        cur_pc = handler;
+                        continue;
                     }
                 }
             }
@@ -711,6 +747,42 @@ impl EmulatorSession {
         let mm = self.mmio.borrow();
         mm.read_counts.values().sum::<usize>() + mm.write_counts.values().sum::<usize>()
     }
+
+    pub fn fb_info(&self) -> (Option<u64>, usize) {
+        let mm = self.mmio.borrow();
+        (mm.fb_addr, mm.fb_frame_count)
+    }
+
+    pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {
+        let fb_addr = self.mmio.borrow().fb_addr?;
+        let byte_len = width * height * 2;
+        let raw = self.uc.mem_read_as_vec(fb_addr, byte_len).ok()?;
+        let mut rgba = vec![0u8; width * height * 4];
+        let cx = (width as f32) * 0.5;
+        let cy = (height as f32) * 0.5;
+        let r_sq = cx * cx;
+        for y in 0..height {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in 0..width {
+                let dx = (x as f32 + 0.5) - cx;
+                let idx = y * width + x;
+                let out = idx * 4;
+                if dx * dx + dy * dy > r_sq {
+                    rgba[out + 3] = 0;
+                    continue;
+                }
+                let p = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
+                let r = (((p >> 11) & 0x1f) as u32 * 255 / 31) as u8;
+                let g = (((p >> 5) & 0x3f) as u32 * 255 / 63) as u8;
+                let b = ((p & 0x1f) as u32 * 255 / 31) as u8;
+                rgba[out] = r;
+                rgba[out + 1] = g;
+                rgba[out + 2] = b;
+                rgba[out + 3] = 255;
+            }
+        }
+        Some(rgba)
+    }
 }
 
 fn execute_oneshot(
@@ -747,7 +819,7 @@ fn execute_oneshot(
         let pending = hook_state.borrow_mut().pending_exception.take();
         if let Some(exc_num) = pending {
             exc_iters += 1;
-            if exc_iters > 2_000 {
+            if exc_iters > 20_000 {
                 hook_state.borrow_mut().stop_reason = Some(format!(
                     "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
                 ));
@@ -768,7 +840,7 @@ fn execute_oneshot(
 
         if (cur_pc & 0xffff_ffe0) == 0xffff_ffe0 {
             exc_iters += 1;
-            if exc_iters > 2_000 {
+            if exc_iters > 20_000 {
                 hook_state.borrow_mut().stop_reason = Some(format!(
                     "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
                 ));
@@ -787,6 +859,45 @@ fn execute_oneshot(
                 continue;
             }
             break;
+        }
+        if emu_res.is_ok()
+            && remaining > 0
+            && cur_pc != end_pc
+            && hook_state.borrow().stop_reason.is_none()
+        {
+            let mut insn = [0u8; 2];
+            let was_wfi = uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
+                && insn == [0x30, 0xbf];
+            let in_handler = hook_state.borrow().in_handler;
+            let timer_enabled = (mmio.borrow().nvic_iser0 & (1 << 2)) != 0;
+            if (was_wfi || !in_handler) && timer_enabled {
+                exc_iters += 1;
+                if exc_iters > 20_000 {
+                    hook_state.borrow_mut().stop_reason = Some(format!(
+                        "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                    ));
+                    break;
+                }
+                let vtor = {
+                    let mut mm = mmio.borrow_mut();
+                    mm.advance_timer(320_000);
+                    mm.regs
+                        .entry(0x4000_c100)
+                        .and_modify(|v| *v |= 0x4)
+                        .or_insert(0x4);
+                    mm.vtor
+                };
+                if let Ok(handler) = enter_exception(&mut uc, vtor, 18) {
+                    if exc_iters <= 20 {
+                        hook_state.borrow_mut().rom_calls.push(format!(
+                            "[EXC] wfi-wake 18 from 0x{cur_pc:08x} -> 0x{handler:08x}"
+                        ));
+                    }
+                    hook_state.borrow_mut().in_handler = true;
+                    cur_pc = handler;
+                    continue;
+                }
+            }
         }
         break;
     }
@@ -849,6 +960,8 @@ fn execute_oneshot(
         auto_unblocks,
         recent_pcs,
         lr_bytes,
+        fb_addr: mm.fb_addr,
+        fb_frame_count: mm.fb_frame_count,
         top_reads: mm.top_reads(10),
         top_writes: mm.top_writes(10),
         recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
@@ -900,6 +1013,9 @@ pub fn print_report(report: &RunReport) {
     if let Some((pc, count)) = report.loop_pc {
         println!("  Loop PC:     0x{pc:08x} ({count} iterations)");
     }
+    if let Some(fb) = report.fb_addr {
+        println!("  Framebuffer: 0x{fb:08x} ({} frame updates)", report.fb_frame_count);
+    }
     if report.stop_reason.contains("unicorn error") || report.stop_reason.contains("HardFault") {
         if !report.recent_pcs.is_empty() {
             let pcs: Vec<String> = report.recent_pcs.iter().map(|p| format!("0x{p:08x}")).collect();
@@ -911,13 +1027,31 @@ pub fn print_report(report: &RunReport) {
         }
     }
     if !report.rom_calls.is_empty() {
-        println!("  Mask ROM calls ({}):", report.rom_calls.len());
-        let skip = report.rom_calls.len().saturating_sub(80);
+        let mut dedup: Vec<(String, usize)> = Vec::new();
+        for line in &report.rom_calls {
+            if let Some(last) = dedup.last_mut() {
+                if &last.0 == line {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            dedup.push((line.clone(), 1));
+        }
+        println!(
+            "  Mask ROM calls ({} total, {} grouped):",
+            report.rom_calls.len(),
+            dedup.len()
+        );
+        let skip = dedup.len().saturating_sub(80);
         if skip > 0 {
             println!("    ... ({skip} earlier entries omitted) ...");
         }
-        for line in report.rom_calls.iter().skip(skip) {
-            println!("    {line}");
+        for (line, count) in dedup.iter().skip(skip) {
+            if *count > 1 {
+                println!("    {line} (×{count})");
+            } else {
+                println!("    {line}");
+            }
         }
     }
     if !report.auto_unblocks.is_empty() {
