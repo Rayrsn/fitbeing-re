@@ -143,11 +143,11 @@ def render_background() -> Image.Image:
                 fill=(100, 116, 139, 140),
                 width=int(1.2 * SS),
             )
-        f_sub = ImageFont.truetype(FONT_BOLD, 10 * SS)
-        draw.text((cx, cy + 24 * SS), label, font=f_sub, fill=accent, anchor="mm")
+        f_sub = ImageFont.truetype(FONT_BOLD, 14 * SS)
+        draw.text((cx, cy + 26 * SS), label, font=f_sub, fill=accent, anchor="mm")
 
     # 6 o'clock Date & Day Window
-    wx1, wy1, wx2, wy2 = 188 * SS, 326 * SS, 278 * SS, 376 * SS
+    wx1, wy1, wx2, wy2 = 180 * SS, 318 * SS, 286 * SS, 382 * SS
     draw.rounded_rectangle(
         [wx1, wy1, wx2, wy2],
         radius=12 * SS,
@@ -157,14 +157,14 @@ def render_background() -> Image.Image:
     )
 
     # Dial Branding
-    f_brand = ImageFont.truetype(FONT_BOLD, 18 * SS)
-    f_subbrand = ImageFont.truetype(FONT_REG, 9 * SS)
-    draw.text((HC, 140 * SS), "K R O N O", font=f_brand, fill=(226, 232, 240, 235), anchor="mm")
-    draw.text((HC, 159 * SS), "ORBITAL · GPS", font=f_subbrand, fill=(100, 116, 139, 220), anchor="mm")
+    f_brand = ImageFont.truetype(FONT_BOLD, 20 * SS)
+    f_subbrand = ImageFont.truetype(FONT_BOLD, 13 * SS)
+    draw.text((HC, 142 * SS), "K R O N O", font=f_brand, fill=(226, 232, 240, 235), anchor="mm")
+    draw.text((HC, 164 * SS), "ORBITAL · GPS", font=f_subbrand, fill=(100, 116, 139, 225), anchor="mm")
 
     # Small battery label neatly below the 12 o'clock baton & percentage
-    f_bat = ImageFont.truetype(FONT_BOLD, 9 * SS)
-    draw.text((HC, 106 * SS), "PWR", font=f_bat, fill=(52, 211, 153, 210), anchor="mm")
+    f_bat = ImageFont.truetype(FONT_BOLD, 13 * SS)
+    draw.text((HC, 108 * SS), "PWR", font=f_bat, fill=(52, 211, 153, 220), anchor="mm")
 
     return img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
@@ -227,8 +227,8 @@ def render_hand(
 
 def render_digits(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    w, h = 16, 24
-    font = ImageFont.truetype(FONT_BOLD, 19 * SS)
+    w, h = 18, 26
+    font = ImageFont.truetype(FONT_BOLD, 21 * SS)
     chars = [str(i) for i in range(10)] + ["%"]
     for idx, ch in enumerate(chars):
         img = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
@@ -239,8 +239,8 @@ def render_digits(out_dir: Path) -> None:
 
 def render_weekdays(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    w, h = 64, 20
-    font = ImageFont.truetype(FONT_BOLD, 14 * SS)
+    w, h = 70, 24
+    font = ImageFont.truetype(FONT_BOLD, 17 * SS)
     days = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
     for idx, day in enumerate(days):
         img = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
@@ -284,13 +284,14 @@ def render_preview(
     draw.arc([283, 175, 399, 291], start=135, end=292, fill=(251, 146, 60, 255), width=6)
 
     # Sample values in preview
-    f_val = ImageFont.truetype(FONT_BOLD, 17)
-    f_sm = ImageFont.truetype(FONT_BOLD, 13)
-    draw.text((233, 87), "88%", font=f_sm, fill=(241, 245, 249, 255), anchor="mm")
-    draw.text((125, 232), "6420", font=f_val, fill=(241, 245, 249, 255), anchor="mm")
-    draw.text((341, 232), "418", font=f_val, fill=(241, 245, 249, 255), anchor="mm")
-    draw.text((233, 340), "21", font=f_val, fill=(241, 245, 249, 255), anchor="mm")
-    draw.text((233, 362), "MON", font=f_sm, fill=(148, 163, 184, 255), anchor="mm")
+    f_val = ImageFont.truetype(FONT_BOLD, 21)
+    f_bat = ImageFont.truetype(FONT_BOLD, 19)
+    f_sm = ImageFont.truetype(FONT_BOLD, 17)
+    draw.text((233, 88), "88%", font=f_bat, fill=(241, 245, 249, 255), anchor="mm")
+    draw.text((125, 231), "6420", font=f_val, fill=(241, 245, 249, 255), anchor="mm")
+    draw.text((341, 231), "418", font=f_val, fill=(241, 245, 249, 255), anchor="mm")
+    draw.text((233, 338), "21", font=f_val, fill=(241, 245, 249, 255), anchor="mm")
+    draw.text((233, 365), "MON", font=f_sm, fill=(148, 163, 184, 255), anchor="mm")
 
     # Classic watch photography 10:10:36
     paste_rotated(comp, hour_h, 18, 132, 305.0)
@@ -403,10 +404,10 @@ def main() -> None:
             {
                 "widget": "text",
                 "type": "battery",
-                "x": 201,
+                "x": 196,
                 "y": 75,
-                "w": 64,
-                "h": 24,
+                "w": 74,
+                "h": 26,
                 "fontnum": 11,
                 "font": "Num",
                 "unit_count": 10,
@@ -416,10 +417,10 @@ def main() -> None:
             {
                 "widget": "text",
                 "type": "step",
-                "x": 85,
-                "y": 220,
-                "w": 80,
-                "h": 24,
+                "x": 77,
+                "y": 218,
+                "w": 96,
+                "h": 26,
                 "fontnum": 10,
                 "font": "Num",
                 "min_numwidth": 1,
@@ -429,10 +430,10 @@ def main() -> None:
             {
                 "widget": "text",
                 "type": "calorie",
-                "x": 301,
-                "y": 220,
-                "w": 80,
-                "h": 24,
+                "x": 293,
+                "y": 218,
+                "w": 96,
+                "h": 26,
                 "fontnum": 10,
                 "font": "Num",
                 "min_numwidth": 1,
@@ -442,10 +443,10 @@ def main() -> None:
             {
                 "widget": "text",
                 "type": "day",
-                "x": 213,
-                "y": 328,
-                "w": 40,
-                "h": 24,
+                "x": 211,
+                "y": 325,
+                "w": 44,
+                "h": 26,
                 "fontnum": 10,
                 "font": "Num",
                 "min_numwidth": 2,
@@ -455,10 +456,10 @@ def main() -> None:
             {
                 "widget": "array",
                 "type": "week",
-                "x": 201,
+                "x": 198,
                 "y": 353,
-                "w": 64,
-                "h": 20,
+                "w": 70,
+                "h": 24,
                 "count": 7,
                 "array_img": "Week",
             },
