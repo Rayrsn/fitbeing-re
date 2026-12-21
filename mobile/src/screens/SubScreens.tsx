@@ -656,6 +656,18 @@ export function AppMenuScreen({
     >
       {status ? <Text style={styles.helperText}>{status}</Text> : null}
       <SettingsGroup
+        title={`Watch App Menu (0x0026)`}
+        footer="Live-tested on Btalk 3 GPS (Kriki OS V1.0.4): firmware returns rsv[2]=1 (unsupported) for both INQUIRE and SET."
+      >
+        <SettingsRow
+          icon="alert-circle-outline"
+          iconBg={COLORS.amber}
+          title="Firmware Status"
+          rightText="Unsupported (0x0026)"
+          isLast
+        />
+      </SettingsGroup>
+      <SettingsGroup
         title={`Visible on Watch (${order.length}/${appList.maxShow})`}
         footer="Reorder or hide items in the watch launcher menu via Creek 0x0026."
       >
