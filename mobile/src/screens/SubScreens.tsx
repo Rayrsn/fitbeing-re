@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Alert,
   StyleSheet,
@@ -613,16 +613,21 @@ export function GeneralScreen({
 
 export function AppMenuScreen({
   appList,
+  status,
   onRefresh,
   onSave,
   onBack,
 }: {
   appList: WatchAppListReply;
+  status?: string;
   onRefresh: () => void;
   onSave: (ids: number[]) => void;
   onBack: () => void;
 }) {
   const [order, setOrder] = useState<number[]>(appList.appIds);
+  useEffect(() => {
+    setOrder(appList.appIds);
+  }, [appList]);
   const allCandidates = [0, 1, 3, 4, 6, 7, 13, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30];
 
   const move = (idx: number, delta: number) => {
@@ -649,6 +654,7 @@ export function AppMenuScreen({
         </TouchableOpacity>
       }
     >
+      {status ? <Text style={styles.helperText}>{status}</Text> : null}
       <SettingsGroup
         title={`Visible on Watch (${order.length}/${appList.maxShow})`}
         footer="Reorder or hide items in the watch launcher menu via Creek 0x0026."

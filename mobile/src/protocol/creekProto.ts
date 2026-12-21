@@ -694,10 +694,32 @@ export interface WatchAppListReply {
   appIds: number[];
 }
 
+export function decodePackedVarints(buf: Uint8Array): number[] {
+  const out: number[] = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    try {
+      const [val, next] = readVarint(buf, pos);
+      pos = next;
+      out.push(val);
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
 export function decodeAppList(payload: Uint8Array): WatchAppListReply {
   const p = pbDecode(payload) ?? {};
   const raw = p[4] ?? [];
-  const ids = raw.filter((v): v is number => typeof v === "number");
+  const ids: number[] = [];
+  for (const v of raw) {
+    if (typeof v === "number") {
+      ids.push(v);
+    } else if (v instanceof Uint8Array) {
+      ids.push(...decodePackedVarints(v));
+    }
+  }
   return {
     maxShow: typeof p[3]?.[0] === "number" ? p[3][0] : 20,
     appIds: ids.length ? ids : [0, 1, 3, 4, 6, 7, 13, 17, 18, 19, 21, 24, 25, 26, 27, 28, 29],
@@ -705,9 +727,9 @@ export function decodeAppList(payload: Uint8Array): WatchAppListReply {
 }
 
 export function buildAppListSetPayload(appIds: number[]): Uint8Array {
-  const parts: Uint8Array[] = [pbFieldVarint(1, OPERATE_SET)];
-  for (const id of appIds) parts.push(pbFieldVarint(4, id));
-  return concatBytes(parts);
+  // Creek protocol_*_operate encodes repeated enums as packed varints in field 2
+  const packed = concatBytes(appIds.map((id) => pbEncodeVarint(id)));
+  return concatBytes([pbFieldVarint(1, OPERATE_SET), pbFieldBytes(2, packed)]);
 }
 
 export interface SensorAlgoVersions {

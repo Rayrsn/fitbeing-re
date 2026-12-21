@@ -100,11 +100,12 @@ function MainApp() {
   };
 
   const refreshAll = async (silent = false) => {
-    const [info, d, s, g] = await Promise.all([
+    const [info, d, s, g, al] = await Promise.all([
       creekBle.getDeviceInfo(),
       creekBle.getDials(),
       creekBle.getScreen(),
       creekBle.getUserGoals(),
+      creekBle.getAppList(),
     ]);
     setDeviceInfo(info);
     setDials(d.dials);
@@ -113,6 +114,7 @@ function MainApp() {
     if (d.active) setActiveDial(d.active);
     setScreen(s);
     setGoals(g);
+    setAppList(al);
     setPulseTrigger((n) => n + 1);
     if (!silent) flash(connected ? "Synced with watch" : "Simulated telemetry refreshed");
   };
@@ -284,7 +286,12 @@ function MainApp() {
           pulseTrigger={pulseTrigger}
           agpsUpdatedText={agpsUpdatedText}
           statusMsg={statusMsg}
-          onNavigate={setRoute}
+          onNavigate={(next) => {
+            setRoute(next);
+            if (next === "appmenu") {
+              creekBle.getAppList().then((al) => setAppList(al)).catch(() => {});
+            }
+          }}
           onOpenConnect={handleOpenConnect}
           onSyncAll={() => refreshAll(false)}
           onToggleExplode={() => setExploded((v) => !v)}
@@ -309,8 +316,11 @@ function MainApp() {
       {route === "appmenu" && (
         <AppMenuScreen
           appList={appList}
+          status={statusMsg}
           onRefresh={async () => {
-            setAppList(await creekBle.getAppList());
+            const al = await creekBle.getAppList();
+            setAppList(al);
+            flash(connected ? "App list synced from watch" : "Sim: app list refreshed");
           }}
           onSave={async (ids) => {
             setAppList((p) => ({ ...p, appIds: ids }));

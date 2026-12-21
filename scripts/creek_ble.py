@@ -175,6 +175,7 @@ from creek_proto import (  # noqa: E402
     build_system_operate_payload,
     build_time_sync_payload,
     build_weather_push_payload,
+    decode_app_list,
     decode_device_info,
     decode_health_realtime,
     decode_health_sync_head_reply,
@@ -209,6 +210,7 @@ COMMANDS: dict[str, tuple[int, str]] = {
     "push-weather": (CMD_WEATHER, "Push current weather snapshot to watch"),
     "push-notify": (CMD_MESSAGE, "Send a test notification to watch"),
     "app-list": (CMD_APP_LIST, "Inquire watch launcher app list (0x0026)"),
+    "set-app-list": (CMD_APP_LIST, "Set watch launcher app order (0x0026): comma-separated IDs"),
     "sensor-versions": (CMD_SENSOR, "Read firmware sensor algorithm versions (0x0021)"),
     "system": (CMD_SYSTEM, "Remote system op: restart/powerOff/factoryReset/btInfoClean/airplaneMode/otaMode"),
     "pull-log": (CMD_LOG, "Request firmware log (0=NORMAL, 1=REBOOT, 2=COREDUMP)"),
@@ -351,6 +353,8 @@ def format_frame(frame: CreekFrame) -> dict:
         out["data"] = decode_health_sync_head_reply(frame.payload)
     elif frame.cmd_id == CMD_SENSOR:
         out["data"] = decode_sensor_versions(frame.payload)
+    elif frame.cmd_id == CMD_APP_LIST:
+        out["data"] = decode_app_list(frame.payload)
     else:
         out["data"] = pb_pretty(frame.payload) if frame.payload else {}
     return out
@@ -551,6 +555,11 @@ def main() -> None:
             if not cli.args or cli.args[0] not in SYSTEM_ACTION_FIELDS:
                 parser.error(f"'system' requires one of {sorted(SYSTEM_ACTION_FIELDS)}")
             payload = build_system_operate_payload(cli.args[0])
+        elif cli.command == "set-app-list":
+            if not cli.args:
+                parser.error("'set-app-list' requires comma-separated app IDs, e.g. 0,1,3,4,25")
+            ids = [int(x.strip()) for x in cli.args[0].split(",") if x.strip()]
+            payload = build_app_list_set_payload(ids)
         elif cli.command == "pull-log":
             lt = int(cli.args[0]) if cli.args else 0
             if lt not in LOG_TYPE_NAMES:

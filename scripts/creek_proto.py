@@ -786,12 +786,40 @@ def build_log_operate_payload(log_type: int = 0, *, start: bool = True) -> bytes
     return pb_field_varint(1, 0 if start else 1) + pb_field_varint(2, int(log_type))
 
 
+def decode_packed_varints(buf: bytes) -> list[int]:
+    out: list[int] = []
+    pos = 0
+    while pos < len(buf):
+        try:
+            val, pos = pb_read_varint(buf, pos)
+            out.append(val)
+        except Exception:
+            break
+    return out
+
+
+def decode_app_list(payload: bytes) -> dict[str, Any]:
+    """protocol_app_list_inquire_reply (0x0026) — field 4 is packed enum varints."""
+    p = pb_decode(payload) or {}
+    ids: list[int] = []
+    for item in p.get(4, []):
+        if isinstance(item, int):
+            ids.append(item)
+        elif isinstance(item, bytes):
+            ids.extend(decode_packed_varints(item))
+    return {
+        "operate": p.get(1, [None])[0],
+        "func_table": p.get(2, [None])[0],
+        "support_show_num": p.get(3, [None])[0],
+        "app_ids": ids,
+        "apps": [APP_LIST_NAMES.get(i, f"app_{i}") for i in ids],
+    }
+
+
 def build_app_list_set_payload(app_ids: list[int]) -> bytes:
-    """protocol_app_list set payload (0x0026)."""
-    out = bytearray(pb_field_varint(1, OPERATE_SET))
-    for aid in app_ids:
-        out += pb_field_varint(4, int(aid))
-    return bytes(out)
+    """protocol_app_list set payload (0x0026) — packed varints in field 2."""
+    packed = b"".join(pb_encode_varint(int(aid)) for aid in app_ids)
+    return pb_field_varint(1, OPERATE_SET) + pb_field_bytes(2, packed)
 
 
 def decode_sensor_versions(payload: bytes) -> dict[str, Any]:
