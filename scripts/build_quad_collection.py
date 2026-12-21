@@ -322,7 +322,7 @@ def build_face(spec: dict[str, Any]) -> dict[str, Any]:
 
     prev_rgb = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
     prev_rgb.paste(prev, (0, 0), prev)
-    prev_rgb.resize((260, 260), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
+    prev_rgb.resize((256, 256), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
 
     dial_json = {
         "frame_version": 1,

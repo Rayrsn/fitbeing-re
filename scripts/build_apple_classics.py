@@ -172,7 +172,7 @@ def package_face(
 
     prev_rgb = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
     prev_rgb.paste(prev, (0, 0), prev)
-    prev_rgb.resize((260, 260), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
+    prev_rgb.resize((256, 256), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
 
     dial_json = {
         "frame_version": 1,
@@ -423,7 +423,7 @@ def build_flow() -> dict[str, Any]:
 
     prev_rgb = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
     prev_rgb.paste(prev, (0, 0), prev)
-    prev_rgb.resize((260, 260), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
+    prev_rgb.resize((256, 256), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
 
     dial_json = {
         "frame_version": 1,
@@ -766,7 +766,7 @@ def build_num_duo() -> dict[str, Any]:
     prev.save(out_dir / "preview.png")
     prev_rgb = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
     prev_rgb.paste(prev, (0, 0), prev)
-    prev_rgb.resize((260, 260), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
+    prev_rgb.resize((256, 256), Image.Resampling.LANCZOS).save(fw_dir / "preview_0565.bmp", format="BMP")
     dial_json = {
         "frame_version": 1, "dial_version": 1, "name": "Krono_NumDuo_01", "preview": "preview_0565.bmp",
         "dial_type": 1, "resolution_ratio": "466x466", "platform": "ats3085s", "size": 160,

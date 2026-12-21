@@ -333,7 +333,7 @@ def main() -> None:
     # Watch switcher preview BMP (260x260 opaque RGB)
     prev_rgb = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
     prev_rgb.paste(preview, (0, 0), preview)
-    prev_rgb.resize((260, 260), Image.Resampling.LANCZOS).save(FW_DIR / "preview_0565.bmp", format="BMP")
+    prev_rgb.resize((256, 256), Image.Resampling.LANCZOS).save(FW_DIR / "preview_0565.bmp", format="BMP")
 
     dial_json = {
         "frame_version": 1,
