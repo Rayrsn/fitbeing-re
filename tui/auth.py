@@ -35,6 +35,20 @@ DEFAULT_BASE_URL = "https://cloud-global.creekcould.com"
 AUTH_LOGIN_PATH = "/service-user/v2/authManager/login"
 LOCAL_CONFIG_PATH = Path(__file__).resolve().parent / "local_config.json"
 
+# Release client parameters extracted from FitBeing 2.8.15 (overridable via env or local_config.json)
+DEFAULT_APP_KEY = "Creek)EkmkAwRko3u8&PY!"
+DEFAULT_RSA_PUBLIC_KEY = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2pGuOvpyVeYlbiuST465"
+    "mNMiH6lNJPYyMWk4WLE89DjSHIBwqHhc44EDLqxrQh73EU6s7QEObrxSBwOcVmHX"
+    "rsMp7PjzcbYSBH5huTqXyK1Mmz+368eyJA4l6IQ8HvGG0JduD9lltRAY1sBHP1f7"
+    "vrDlLc234IMrOsV6o3Pr3sV14UakiCTq/9GXdnsHodEUySYFJp51GmPLVy4kQOT8"
+    "1xMJK3cS7DtfOyu/Yy8xza58WSEzVhUgEaNWXqT7LA96fK7Vj3IWyHLD7lq44kSF"
+    "DsqPOT10OvIvaVtdo8+hjWZYfk/iKDXcOvptOIPLueyVJS0joRm3gExkPQXXwUUZ"
+    "SwIDAQAB\n"
+    "-----END PUBLIC KEY-----"
+)
+
 
 @dataclass
 class AuthResult:
@@ -54,7 +68,7 @@ def load_crypto_config() -> tuple[str | None, str | None]:
             pub_key = pub_key or cfg.get("rsa_public_key")
         except (OSError, json.JSONDecodeError):
             pass
-    return app_key, pub_key
+    return app_key or DEFAULT_APP_KEY, pub_key or DEFAULT_RSA_PUBLIC_KEY
 
 
 def encrypt_password(raw_password: str, rsa_public_key_pem: str) -> str:
