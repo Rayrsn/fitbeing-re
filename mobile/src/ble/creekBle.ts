@@ -106,6 +106,7 @@ export const SIM_DIALS: WatchDialsReply = {
 
 export const SIM_DEVICE_INFO: DeviceInfo = {
   deviceId: 4058,
+  firmwareVersion: "1.0.4",
   batteryPct: 100,
   batteryMv: 4346,
   gnssModule: "UC6228CI",
@@ -905,7 +906,7 @@ export class CreekBleService {
     if (!endAck) {
       throw new Error("Watch did not acknowledge OTA finalization (0xD4 timeout)");
     }
-    if (endAck.length >= 3 && endAck[2] !== 0) {
+    if (endAck.length >= 3 && endAck[2] !== 0 && endAck[2] !== 11) {
       throw new Error(`Watch rejected OTA firmware (status ${endAck[2]})`);
     }
     onProgress?.(100, "Update transferred — watch rebooting");

@@ -623,6 +623,7 @@ function MainApp() {
       {route === "general" && (
         <GeneralScreen
           watchName={watchName}
+          firmwareVersion={deviceInfo.firmwareVersion}
           cloudSession={cloudSession}
           watchBattery={deviceInfo.batteryPct}
           isConnected={connected}
@@ -634,7 +635,7 @@ function MainApp() {
             }
             return checkFirmwareUpdate(cloudSession, {
               firmwareId: WATCH_DEFAULTS.deviceId,
-              currentVersion: WATCH_DEFAULTS.osVersion,
+              currentVersion: deviceInfo.firmwareVersion,
               macId: WATCH_DEFAULTS.mac,
               recoverFlag,
             });

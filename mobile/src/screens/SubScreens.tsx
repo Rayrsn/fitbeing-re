@@ -1022,6 +1022,7 @@ export function FacesGalleryScreen({
 
 export function GeneralScreen({
   watchName,
+  firmwareVersion,
   cloudSession,
   watchBattery,
   isConnected,
@@ -1037,6 +1038,7 @@ export function GeneralScreen({
   onBack,
 }: {
   watchName: string;
+  firmwareVersion: string;
   cloudSession: CloudSession | null;
   watchBattery: number;
   isConnected: boolean;
@@ -1156,7 +1158,7 @@ export function GeneralScreen({
         <SettingsRow title="Model No." rightText={String(WATCH_DEFAULTS.deviceId)} />
         <SettingsRow title="Bluetooth" rightText={WATCH_DEFAULTS.mac} />
         <SettingsRow title="Serial Number" rightText={WATCH_DEFAULTS.serial} />
-        <SettingsRow title="Version" rightText={WATCH_DEFAULTS.osVersion} isLast />
+        <SettingsRow title="Version" rightText={`Kriki OS V${firmwareVersion}`} isLast />
       </SettingsGroup>
 
       <SettingsGroup
@@ -1177,9 +1179,9 @@ export function GeneralScreen({
             fwInfo
               ? `Update available: v${fwInfo.version}`
               : fwChecked
-              ? `Up to date (${WATCH_DEFAULTS.osVersion})`
+              ? `Up to date (Kriki OS V${firmwareVersion})`
               : cloudSession
-              ? `Current: ${WATCH_DEFAULTS.osVersion}`
+              ? `Current: Kriki OS V${firmwareVersion}`
               : "Sign in to check Creek cloud"
           }
           rightText={fwChecking ? "" : fwInfo ? `v${fwInfo.version}` : ""}

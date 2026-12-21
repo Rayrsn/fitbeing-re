@@ -487,6 +487,7 @@ export function decodeScreenSettings(payload: Uint8Array): ScreenSettings {
 
 export interface DeviceInfo {
   deviceId: number;
+  firmwareVersion: string;
   batteryPct: number;
   batteryMv: number;
   gnssModule: string;
@@ -531,6 +532,9 @@ export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
     }
     if (typeof scr[3]?.[0] === "number") screenRadius = scr[3][0];
   }
+  const fwMaj = typeof parsed[3]?.[0] === "number" ? parsed[3][0] : 1;
+  const fwMin = typeof parsed[4]?.[0] === "number" ? parsed[4][0] : 0;
+  const fwMic = typeof parsed[5]?.[0] === "number" ? parsed[5][0] : 4;
   const fMaj = typeof parsed[13]?.[0] === "number" ? parsed[13][0] : 1;
   const fMin = typeof parsed[14]?.[0] === "number" ? parsed[14][0] : 0;
   const fMic = typeof parsed[15]?.[0] === "number" ? parsed[15][0] : 109;
@@ -541,6 +545,7 @@ export function decodeDeviceInfo(payload: Uint8Array): DeviceInfo {
   }
   return {
     deviceId: typeof parsed[1]?.[0] === "number" ? parsed[1][0] : 4058,
+    firmwareVersion: `${fwMaj}.${fwMin}.${fwMic}`,
     batteryPct,
     batteryMv,
     gnssModule:
