@@ -27,4 +27,5 @@ __pycache__/
 
 # Local untracked crypto/app config (never commit secrets)
 tui/local_config.json
+tui/settings.json
 .env

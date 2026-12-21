@@ -15,8 +15,17 @@ from rich.live import Live
 
 from tui.actions import ToolAction, get_tool_actions, run_action
 from tui.auth import login_with_credentials
+from tui.config import (
+    BASE_URLS,
+    FIRMWARE_IDS,
+    LANGUAGES,
+    METHODS,
+    THEME_ORDER,
+    TuiConfig,
+)
 from tui.data import WorkspaceData, load_workspace
 from tui.views import (
+    SETTINGS_ITEMS,
     TABS,
     render_auth_flow,
     render_cloud,
@@ -26,6 +35,7 @@ from tui.views import (
     render_gatt,
     render_header,
     render_overview,
+    render_settings,
     render_tools,
 )
 
@@ -38,7 +48,6 @@ def _read_key(fd: int, timeout: float = 0.25) -> str | None:
     if not ch:
         return None
     if ch == b"\x1b":
-        # Possible escape sequence
         r2, _, _ = select.select([fd], [], [], 0.03)
         if not r2:
             return "ESC"
@@ -67,20 +76,27 @@ def _read_key(fd: int, timeout: float = 0.25) -> str | None:
         return None
 
 
+def _cycle(options: list[str], current: str, delta: int) -> str:
+    if current in options:
+        idx = (options.index(current) + delta) % len(options)
+        return options[idx]
+    return options[0]
+
+
 class FitBeingTUI:
     def __init__(self) -> None:
         self.console = Console()
+        self.config: TuiConfig = TuiConfig.load()
         self.data: WorkspaceData = load_workspace()
         self.session_token: str | None = None
-        self.actions: list[ToolAction] = get_tool_actions(self.session_token)
+        self.actions: list[ToolAction] = get_tool_actions(self.session_token, self.config)
         self.active_tab = 0
         self.searching = False
         self.search_query = ""
-        self.pending_token_prompt = False
-        self.status = "Ready"
+        self.pending_prompt: str | None = None  # "login" | "setting"
+        self.status = f"Theme: {self.config.theme}"
         self.status_ok = True
 
-        # Per-tab selection & scroll state
         self.cmd_sel = 0
         self.cmd_scroll = 0
         self.cloud_sel = 0
@@ -91,27 +107,32 @@ class FitBeingTUI:
         self.tool_out_ok = True
         self.doc_sel = 0
         self.doc_scroll = 0
+        self.settings_sel = 0
 
     def _visible_rows(self) -> int:
         return max(8, self.console.size.height - 13)
 
+    def _refresh_actions(self) -> None:
+        self.actions = get_tool_actions(self.session_token, self.config)
+
     def build_layout(self) -> Layout:
         root = Layout()
+        th = self.config.palette
         vis = self._visible_rows()
         if self.active_tab == 0:
-            body = render_overview(self.data)
+            body = render_overview(self.data, self.config)
         elif self.active_tab == 1:
             body, self.cmd_sel, self.cmd_scroll = render_cmd_ids(
-                self.data, self.search_query, self.cmd_sel, self.cmd_scroll, vis
+                self.data, self.search_query, self.cmd_sel, self.cmd_scroll, vis, th
             )
         elif self.active_tab == 2:
-            body = render_gatt(self.data, self.search_query)
+            body = render_gatt(self.data, self.search_query, self.config)
         elif self.active_tab == 3:
             body, self.cloud_sel, self.cloud_scroll = render_cloud(
-                self.data, self.search_query, self.cloud_sel, self.cloud_scroll, vis
+                self.data, self.search_query, self.cloud_sel, self.cloud_scroll, vis, th
             )
         elif self.active_tab == 4:
-            body = render_auth_flow(bool(self.session_token))
+            body = render_auth_flow(bool(self.session_token), self.config)
         elif self.active_tab == 5:
             body = render_tools(
                 self.actions,
@@ -119,18 +140,41 @@ class FitBeingTUI:
                 self.tool_out_title,
                 self.tool_out_body,
                 self.tool_out_ok,
+                th,
+            )
+        elif self.active_tab == 6:
+            body, self.doc_sel, self.doc_scroll = render_docs(
+                self.data, self.doc_sel, self.doc_scroll, th
             )
         else:
-            body, self.doc_sel, self.doc_scroll = render_docs(
-                self.data, self.doc_sel, self.doc_scroll
-            )
+            body = render_settings(self.config, self.settings_sel)
 
         root.split_column(
-            Layout(render_header(self.active_tab, self.search_query, self.searching, bool(self.session_token)), size=4),
+            Layout(render_header(self.active_tab, self.search_query, self.searching, bool(self.session_token), self.config), size=4),
             Layout(body, ratio=1),
-            Layout(render_footer(self.status, self.status_ok), size=3),
+            Layout(render_footer(self.active_tab, self.status, self.status_ok, th), size=3),
         )
         return root
+
+    def _cycle_setting(self, delta: int) -> None:
+        field_name = SETTINGS_ITEMS[self.settings_sel][0]
+        presets = {
+            "theme": THEME_ORDER,
+            "base_url": BASE_URLS,
+            "firmware_id": FIRMWARE_IDS,
+            "language": LANGUAGES,
+            "upgrade_method": METHODS,
+        }
+        if field_name in presets:
+            new_val = _cycle(presets[field_name], str(getattr(self.config, field_name)), delta)
+            setattr(self.config, field_name, new_val)
+            self.config.save()
+            self._refresh_actions()
+            self.status = f"{field_name} → {new_val}"
+            self.status_ok = True
+        else:
+            self.status = "Press Enter to edit"
+            self.status_ok = True
 
     def _handle_key(self, key: str) -> bool:
         if key == "CTRL_C":
@@ -165,28 +209,43 @@ class FitBeingTUI:
         if key == "/":
             self.searching = True
             return True
+        if key == "c":
+            self.config.theme = _cycle(THEME_ORDER, self.config.theme, 1)
+            self.config.save()
+            self.status = f"Theme → {self.config.theme}"
+            self.status_ok = True
+            return True
         if key == "r":
             self.data = load_workspace()
-            self.actions = get_tool_actions(self.session_token)
-            self.status = "Workspace reloaded"
+            self.config = TuiConfig.load()
+            self._refresh_actions()
+            self.status = "Reloaded"
             self.status_ok = True
             return True
         if key == "t":
-            self.pending_token_prompt = True
+            self.pending_prompt = "login"
             return True
-        if key in ("1", "2", "3", "4", "5", "6", "7"):
+        if key in ("1", "2", "3", "4", "5", "6", "7", "8"):
             self.active_tab = int(key) - 1
             self.status = TABS[self.active_tab][1]
             self.status_ok = True
             return True
-        if key in ("TAB", "RIGHT"):
+        if key == "TAB":
             self.active_tab = (self.active_tab + 1) % len(TABS)
             return True
-        if key in ("SHIFT_TAB", "LEFT"):
+        if key == "SHIFT_TAB":
             self.active_tab = (self.active_tab - 1) % len(TABS)
             return True
 
-        if key in ("DOWN", "j"):
+        if self.active_tab == 7 and key in ("LEFT", "RIGHT", "h", "l", " "):
+            self._cycle_setting(-1 if key in ("LEFT", "h") else 1)
+            return True
+
+        if key in ("RIGHT", "l"):
+            self.active_tab = (self.active_tab + 1) % len(TABS)
+        elif key in ("LEFT", "h"):
+            self.active_tab = (self.active_tab - 1) % len(TABS)
+        elif key in ("DOWN", "j"):
             self._move(1)
         elif key in ("UP", "k"):
             self._move(-1)
@@ -211,11 +270,13 @@ class FitBeingTUI:
             else:
                 self.doc_sel = max(0, min(self.doc_sel + delta, max(0, len(self.data.doc_files) - 1)))
                 self.doc_scroll = 0
+        elif self.active_tab == 7:
+            self.settings_sel = (self.settings_sel + delta) % len(SETTINGS_ITEMS)
 
     def _activate(self) -> None:
         if self.active_tab == 5 and self.actions:
             action = self.actions[self.tool_sel]
-            self.status = f"Running: {action.title}..."
+            self.status = f"Running {action.title}..."
             ok, out = run_action(action)
             self.tool_out_title = f"{'✓' if ok else '✗'} {action.title}"
             self.tool_out_body = out
@@ -224,33 +285,61 @@ class FitBeingTUI:
             self.status_ok = ok
         elif self.active_tab == 6:
             self.doc_scroll += 12
+        elif self.active_tab == 7:
+            self.pending_prompt = "setting"
 
-    def _prompt_token(self, fd: int, old_attrs: list) -> None:
+    def _run_login_prompt(self, fd: int, old_attrs: list) -> None:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
         try:
             email = input("FitBeing Email (empty to sign out): ").strip()
             if not email:
                 self.session_token = None
-                self.actions = get_tool_actions(None)
-                self.status = "Signed out (session cleared)"
+                self._refresh_actions()
+                self.status = "Signed out"
                 self.status_ok = True
                 return
             password = getpass.getpass("FitBeing Password: ")
-            res = login_with_credentials(email, password)
+            res = login_with_credentials(
+                email,
+                password,
+                base_url=self.config.base_url,
+                language=self.config.language,
+            )
             self.tool_out_title = "✓ Login" if res.ok else "✗ Login"
             self.tool_out_body = res.message
             self.tool_out_ok = res.ok
             if res.ok and res.token:
                 self.session_token = res.token
-                self.actions = get_tool_actions(self.session_token)
+                self._refresh_actions()
                 self.status = f"Signed in as {email}"
                 self.status_ok = True
             else:
-                self.status = "Login failed (see Tools output)"
+                self.status = "Login failed (see Tools)"
                 self.status_ok = False
                 self.active_tab = 5
         except (EOFError, KeyboardInterrupt):
             self.status = "Login cancelled"
+            self.status_ok = False
+        finally:
+            tty.setcbreak(fd)
+
+    def _run_setting_prompt(self, fd: int, old_attrs: list) -> None:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        field_name, label, _ = SETTINGS_ITEMS[self.settings_sel]
+        cur = str(getattr(self.config, field_name))
+        try:
+            val = input(f"{label} [{cur}]: ").strip()
+            if val or field_name == "firmware_version":
+                setattr(self.config, field_name, val)
+                self.config.save()
+                self._refresh_actions()
+                self.status = f"Saved {label}"
+                self.status_ok = True
+            else:
+                self.status = "Unchanged"
+                self.status_ok = True
+        except (EOFError, KeyboardInterrupt):
+            self.status = "Cancelled"
             self.status_ok = False
         finally:
             tty.setcbreak(fd)
@@ -265,9 +354,12 @@ class FitBeingTUI:
         try:
             tty.setcbreak(fd)
             while True:
-                if self.pending_token_prompt:
-                    self.pending_token_prompt = False
-                    self._prompt_token(fd, old_attrs)
+                if self.pending_prompt == "login":
+                    self.pending_prompt = None
+                    self._run_login_prompt(fd, old_attrs)
+                elif self.pending_prompt == "setting":
+                    self.pending_prompt = None
+                    self._run_setting_prompt(fd, old_attrs)
                 with Live(
                     self.build_layout(),
                     console=self.console,
@@ -279,7 +371,7 @@ class FitBeingTUI:
                         if key is not None:
                             if not self._handle_key(key):
                                 return
-                            if self.pending_token_prompt:
+                            if self.pending_prompt:
                                 break
                             live.update(self.build_layout(), refresh=True)
         finally:

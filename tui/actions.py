@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from tui.config import TuiConfig
 from tui.data import SCRIPTS_DIR, load_captures
 
 
@@ -18,33 +19,35 @@ class ToolAction:
     requires_confirm: bool = False
 
 
-def get_tool_actions(token: str | None = None) -> list[ToolAction]:
+def get_tool_actions(token: str | None = None, config: TuiConfig | None = None) -> list[ToolAction]:
+    cfg = config or TuiConfig()
     captures = [p for p in load_captures() if p.suffix in (".cfa", ".pcap", ".pcapng")]
     latest_cap = str(captures[0]) if captures else "<no_capture_found>"
-    fw_live_cmd = [
+    fw_base = [
         "python3",
         str(SCRIPTS_DIR / "check_firmware_update.py"),
+        "--base-url",
+        cfg.base_url,
+        "--method",
+        cfg.upgrade_method,
         "--firmware-id",
-        "4058",
+        cfg.firmware_id,
         "--mac",
-        "F4:4E:FD:A2:F2:6F",
+        cfg.watch_mac,
+        "--language",
+        cfg.language,
     ]
-    if token:
-        fw_live_cmd.extend(["--token", token])
+    if cfg.firmware_version:
+        fw_base.extend(["--version", cfg.firmware_version])
+
+    fw_dry_cmd = [*fw_base, "--dry-run"]
+    fw_live_cmd = [*fw_base, *(["--token", token] if token else [])]
     return [
         ToolAction(
             key="fw_dry",
             title="Firmware Update Request (Dry-Run)",
-            description="Preview the exact POST /service-device/v1/upgrade payload for Btalk 3 GPS (4058).",
-            command=[
-                "python3",
-                str(SCRIPTS_DIR / "check_firmware_update.py"),
-                "--dry-run",
-                "--firmware-id",
-                "4058",
-                "--mac",
-                "F4:4E:FD:A2:F2:6F",
-            ],
+            description=f"Preview {cfg.upgrade_method} {cfg.base_url}/service-device/v1/upgrade (id={cfg.firmware_id}).",
+            command=fw_dry_cmd,
         ),
         ToolAction(
             key="fw_live",
@@ -54,9 +57,9 @@ def get_tool_actions(token: str | None = None) -> list[ToolAction]:
                 else "Firmware Update Check (Live, Unauthenticated)"
             ),
             description=(
-                "Sends POST /service-device/v1/upgrade using the in-memory session token."
+                f"Sends {cfg.upgrade_method} using in-memory session token to {cfg.base_url}."
                 if token
-                else "Pings /service-device/v1/upgrade without auth (press 't' to set a token)."
+                else f"Pings {cfg.base_url} without auth (press 't' to sign in)."
             ),
             command=fw_live_cmd,
         ),
@@ -75,8 +78,8 @@ def get_tool_actions(token: str | None = None) -> list[ToolAction]:
         ToolAction(
             key="gatt_info",
             title="Read Live Watch GATT Info (BlueZ)",
-            description="Connects LE read-only to F4:4E:FD:A2:F2:6F, dumps GATT table, then disconnects.",
-            command=["python3", str(SCRIPTS_DIR / "btalk_gatt_info.py")],
+            description=f"Connects LE read-only to {cfg.watch_mac}, dumps GATT table, then disconnects.",
+            command=["python3", str(SCRIPTS_DIR / "btalk_gatt_info.py"), cfg.watch_mac],
             requires_confirm=True,
         ),
     ]

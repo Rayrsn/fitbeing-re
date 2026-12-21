@@ -23,8 +23,9 @@ Launch the keyboard-driven **FitBeing / Btalk 3 GPS Explorer** (built with `rich
 python3 -m tui
 ```
 
-Tabs: `Overview` · `CmdIds` (searchable 142/143 table) · `GATT / BT` · `Cloud API` · `Auth Flow` (endpoints, encryption flow, in-memory token status) · `Tools` (run read-only scripts inline) · `Docs` (Markdown viewer).  
-Keys: `1-7` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `/` search · `t` sign in with email/password (in memory) · `Enter` run/open · `r` reload · `q` quit.
+Tabs: `Overview` · `CmdIds` (searchable 142/143 table) · `GATT` · `Cloud` · `Auth` (email/password flow, in-memory session) · `Tools` (run read-only scripts inline) · `Docs` (Markdown viewer) · `Settings` (region, firmware ID/version, MAC, language, HTTP method, color theme).  
+Themes (`c` to cycle live): `bubblegum` (default) · `catppuccin` · `tokyonight` · `gruvbox`.  
+Keys: `1-8` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `←/→` cycle setting · `/` search · `c` theme · `t` sign in · `Enter` run/edit · `r` reload · `q` quit.
 
 ## Helper Scripts
 
