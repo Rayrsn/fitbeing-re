@@ -801,47 +801,50 @@ def build_terminal() -> dict[str, Any]:
     grn = (74, 222, 128, 235)
     dim = (74, 222, 128, 70)
     d.ellipse([HC - 0.96 * HC, HC - 0.96 * HC, HC + 0.96 * HC, HC + 0.96 * HC], outline=dim, width=2 * SS)
-    f_m = ImageFont.truetype(FONT_MONO, 12 * SS)
-    d.text((HC, 82 * SS), "root@krono:~$ now", font=f_m, fill=(74, 222, 128, 190), anchor="mm")
+    f_hdr = ImageFont.truetype(FONT_MONO, 16 * SS)
+    f_lbl = ImageFont.truetype(FONT_MONO, 18 * SS)
+    f_col = ImageFont.truetype(FONT_MONO, 96 * SS)
+    d.text((HC, 76 * SS), "root@krono:~$ now", font=f_hdr, fill=(74, 222, 128, 210), anchor="mm")
     d.line([(68 * SS, 108 * SS), (398 * SS, 108 * SS)], fill=dim, width=int(1.6 * SS))
-    d.line([(68 * SS, 294 * SS), (398 * SS, 294 * SS)], fill=dim, width=int(1.6 * SS))
-    d.text((130 * SS, 326 * SS), "BAT:", font=f_m, fill=(74, 222, 128, 175), anchor="rm")
-    d.text((130 * SS, 354 * SS), "STP:", font=f_m, fill=(74, 222, 128, 175), anchor="rm")
-    d.text((295 * SS, 326 * SS), "CAL:", font=f_m, fill=(74, 222, 128, 175), anchor="rm")
-    d.text((295 * SS, 354 * SS), "DAY:", font=f_m, fill=(74, 222, 128, 175), anchor="rm")
+    # Static glowing colon on background so it renders on the live watch too
+    d.text((HC, 188 * SS), ":", font=f_col, fill=(74, 222, 128, 175), anchor="mm")
+    d.line([(68 * SS, 274 * SS), (398 * SS, 274 * SS)], fill=dim, width=int(1.6 * SS))
+    d.text((122 * SS, 308 * SS), "BAT:", font=f_lbl, fill=(74, 222, 128, 190), anchor="rm")
+    d.text((122 * SS, 348 * SS), "STP:", font=f_lbl, fill=(74, 222, 128, 190), anchor="rm")
+    d.text((290 * SS, 308 * SS), "CAL:", font=f_lbl, fill=(74, 222, 128, 190), anchor="rm")
+    d.text((290 * SS, 348 * SS), "DAY:", font=f_lbl, fill=(74, 222, 128, 190), anchor="rm")
     bg = img.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
 
     prev = bg.convert("RGBA")
     pd = ImageDraw.Draw(prev, "RGBA")
     pd.arc([12, 12, 454, 454], start=232, end=308, fill=(14, 44, 24, 255), width=5)
     pd.arc([12, 12, 454, 454], start=232, end=298, fill=grn, width=5)
-    fh = ImageFont.truetype(FONT_MONO, 78)
-    pd.text((150, 200), "10", font=fh, fill=grn, anchor="mm")
-    pd.text((233, 198), ":", font=fh, fill=(74, 222, 128, 160), anchor="mm")
-    pd.text((316, 200), "09", font=fh, fill=grn, anchor="mm")
-    fs = ImageFont.truetype(FONT_MONO, 15)
-    pd.text((168, 326), "88%", font=fs, fill=grn, anchor="mm")
-    pd.text((168, 354), "6420", font=fs, fill=grn, anchor="mm")
-    pd.text((328, 326), "418", font=fs, fill=grn, anchor="mm")
-    pd.text((328, 354), "21", font=fs, fill=grn, anchor="mm")
+    fh = ImageFont.truetype(FONT_MONO, 96)
+    pd.text((136, 191), "10", font=fh, fill=grn, anchor="mm")
+    pd.text((330, 191), "09", font=fh, fill=grn, anchor="mm")
+    fs = ImageFont.truetype(FONT_MONO, 22)
+    pd.text((130, 308), "88%", font=fs, fill=grn, anchor="lm")
+    pd.text((130, 348), "6420", font=fs, fill=grn, anchor="lm")
+    pd.text((298, 308), "418", font=fs, fill=grn, anchor="lm")
+    pd.text((298, 348), "21", font=fs, fill=grn, anchor="lm")
 
     def assets(fw: Path):
-        render_digits(fw / "Hr", "Hr", 54, 80, 70, (74, 222, 128, 255), font_path=FONT_MONO, include_pct=False)
-        render_digits(fw / "Sm", "Sm", 12, 18, 14, (74, 222, 128, 255), font_path=FONT_MONO)
+        render_digits(fw / "Hr", "Hr", 72, 106, 96, (74, 222, 128, 255), font_path=FONT_MONO, include_pct=False)
+        render_digits(fw / "Sm", "Sm", 18, 28, 22, (74, 222, 128, 255), font_path=FONT_MONO)
 
     items = [
         {"widget": "icon", "type": "background", "x": 0, "y": 0, "w": 466, "h": 466, "picture": "BG_0565.bmp"},
         {"widget": "arc", "type": "battery", "x": 12, "y": 12, "w": 442, "h": 442, "start_angle": 232, "end_angle": 308, "fgcolor": "#4ADE80", "bgcolor": "#0E2C18", "radius": 5, "arc_width": 5, "mode": 0},
-        {"widget": "text", "type": "hour", "x": 92, "y": 160, "w": 116, "h": 80, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-        {"widget": "text", "type": "min", "x": 258, "y": 160, "w": 116, "h": 80, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-        {"widget": "text", "type": "battery", "x": 138, "y": 317, "w": 60, "h": 18, "fontnum": 11, "font": "Sm", "unit_count": 10, "enable_font": 0, "align": "left"},
-        {"widget": "text", "type": "step", "x": 138, "y": 345, "w": 76, "h": 18, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "left"},
-        {"widget": "text", "type": "calorie", "x": 302, "y": 317, "w": 68, "h": 18, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "left"},
-        {"widget": "text", "type": "day", "x": 302, "y": 345, "w": 36, "h": 18, "fontnum": 10, "font": "Sm", "min_numwidth": 2, "enable_font": 0, "align": "left"},
+        {"widget": "text", "type": "hour", "x": 64, "y": 138, "w": 144, "h": 106, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "min", "x": 258, "y": 138, "w": 144, "h": 106, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "battery", "x": 130, "y": 294, "w": 76, "h": 28, "fontnum": 11, "font": "Sm", "unit_count": 10, "enable_font": 0, "align": "left"},
+        {"widget": "text", "type": "step", "x": 130, "y": 334, "w": 96, "h": 28, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "left"},
+        {"widget": "text", "type": "calorie", "x": 298, "y": 294, "w": 90, "h": 28, "fontnum": 10, "font": "Sm", "min_numwidth": 1, "enable_font": 0, "align": "left"},
+        {"widget": "text", "type": "day", "x": 298, "y": 334, "w": 44, "h": 28, "fontnum": 10, "font": "Sm", "min_numwidth": 2, "enable_font": 0, "align": "left"},
     ]
     fade = [
-        {"widget": "text", "type": "hour", "x": 92, "y": 160, "w": 116, "h": 80, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
-        {"widget": "text", "type": "min", "x": 258, "y": 160, "w": 116, "h": 80, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "hour", "x": 64, "y": 138, "w": 144, "h": 106, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
+        {"widget": "text", "type": "min", "x": 258, "y": 138, "w": 144, "h": 106, "fontnum": 10, "font": "Hr", "min_numwidth": 2, "enable_font": 0, "align": "center"},
     ]
     return package_face("Krono_Terminal_01", "Krono Terminal", 1, bg, prev, items, fade, ["Hr", "Sm"], ["Hr"], assets)
 
