@@ -2,6 +2,7 @@ mod cpu;
 mod flash;
 mod mmio;
 mod ota;
+mod rom;
 mod ui;
 
 use anyhow::{bail, Result};

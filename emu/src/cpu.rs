@@ -1,6 +1,7 @@
 use crate::flash::{Slot, VirtualFlash};
 use crate::mmio::{describe_addr, MmioAccess, MmioState};
 use crate::ota::{OtaImage, FLASH_BASE, SRAM_BASE, VTOR_ADDR};
+use crate::rom::{handle_rom_stub, install_virtual_rom, ROM_STUB_BASE, ROM_STUB_END};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,8 +9,6 @@ use std::rc::Rc;
 use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
 use unicorn_engine::{RegisterARM, Unicorn};
 
-const ALIAS0_BASE: u64 = 0x0000_0000;
-const ALIAS0_SIZE: u64 = 256 * 1024;
 const ALIAS1_BASE: u64 = 0x0100_0000;
 const ALIAS1_SIZE: u64 = 1024 * 1024;
 const FLASH_SIZE: u64 = 4 * 1024 * 1024;
@@ -36,6 +35,7 @@ pub struct RunReport {
     pub lr: u32,
     pub pc: u32,
     pub loop_pc: Option<(u64, usize)>,
+    pub rom_calls: Vec<String>,
     pub top_reads: Vec<(u64, usize)>,
     pub top_writes: Vec<(u64, usize)>,
     pub recent_mmio: Vec<MmioAccess>,
@@ -49,6 +49,7 @@ struct HookState {
     pc_hits: HashMap<u64, usize>,
     stop_reason: Option<String>,
     loop_pc: Option<(u64, usize)>,
+    rom_calls: Vec<String>,
 }
 
 fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<MmioState>>)> {
@@ -64,13 +65,10 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
     uc.mem_write(FLASH_BASE, &xip[..copy_len])
         .map_err(|e| anyhow!("mem_write Flash failed: {e:?}"))?;
 
-    // Low aliases of Flash XIP vector/ROM area for early boot accesses prior to VTOR relocation
-    uc.mem_map(ALIAS0_BASE, ALIAS0_SIZE, Prot::READ | Prot::EXEC)
-        .map_err(|e| anyhow!("mem_map alias 0x0000_0000 failed: {e:?}"))?;
-    let a0_len = xip.len().min(ALIAS0_SIZE as usize);
-    uc.mem_write(ALIAS0_BASE, &xip[..a0_len])
-        .map_err(|e| anyhow!("mem_write alias 0x0000_0000 failed: {e:?}"))?;
+    // Virtual ATS3085S Mask ROM at 0x0000_0000 (function table @ 0x0000_7000, stubs @ 0x0000_8000)
+    install_virtual_rom(&mut uc)?;
 
+    // Low alias of Flash XIP vector/ROM area for early boot accesses prior to VTOR relocation
     uc.mem_map(ALIAS1_BASE, ALIAS1_SIZE, Prot::READ | Prot::EXEC)
         .map_err(|e| anyhow!("mem_map alias 0x0100_0000 failed: {e:?}"))?;
     let a1_len = xip.len().min(ALIAS1_SIZE as usize);
@@ -123,6 +121,11 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
 
 fn attach_code_hook(uc: &mut Unicorn<'static, ()>, state: Rc<RefCell<HookState>>) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+        if (ROM_STUB_BASE..ROM_STUB_END).contains(&addr) && (addr - ROM_STUB_BASE) % 4 == 0 {
+            let msg = handle_rom_stub(uc, addr);
+            state.borrow_mut().rom_calls.push(msg);
+        }
+
         let mut st = state.borrow_mut();
         st.burst_steps += 1;
 
@@ -272,11 +275,16 @@ impl EmulatorSession {
         let cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(self.pc);
         self.pc = cur_pc;
 
-        let (burst_steps, hook_stop, hook_loop) = {
-            let st = self.hook_state.borrow();
-            (st.burst_steps, st.stop_reason.clone(), st.loop_pc)
+        let (burst_steps, hook_stop, hook_loop, rom_calls) = {
+            let mut st = self.hook_state.borrow_mut();
+            let calls = std::mem::take(&mut st.rom_calls);
+            (st.burst_steps, st.stop_reason.clone(), st.loop_pc, calls)
         };
         self.total_steps += burst_steps;
+
+        for line in rom_calls {
+            self.push_log(line);
+        }
 
         if let Some(reason) = hook_stop {
             self.stop_reason = Some(reason.clone());
@@ -440,9 +448,9 @@ fn execute_oneshot(
     let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
     let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0) as u32;
 
-    let (steps, loop_pc) = {
-        let hs = hook_state.borrow();
-        (hs.burst_steps, hs.loop_pc)
+    let (steps, loop_pc, rom_calls) = {
+        let mut hs = hook_state.borrow_mut();
+        (hs.burst_steps, hs.loop_pc, std::mem::take(&mut hs.rom_calls))
     };
     let mm = mmio.borrow();
     Ok(RunReport {
@@ -456,6 +464,7 @@ fn execute_oneshot(
         lr,
         pc,
         loop_pc,
+        rom_calls,
         top_reads: mm.top_reads(10),
         top_writes: mm.top_writes(10),
         recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
@@ -504,6 +513,12 @@ pub fn print_report(report: &RunReport) {
     );
     if let Some((pc, count)) = report.loop_pc {
         println!("  Loop PC:     0x{pc:08x} ({count} iterations)");
+    }
+    if !report.rom_calls.is_empty() {
+        println!("  Mask ROM calls ({}):", report.rom_calls.len());
+        for line in report.rom_calls.iter().take(16) {
+            println!("    {line}");
+        }
     }
     if !report.top_reads.is_empty() {
         println!("  Top MMIO reads:");
