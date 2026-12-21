@@ -460,14 +460,14 @@ def build_notify_push_payload(
     *,
     contact: str,
     content: str,
-    app_name: str = "FitBeing",
+    app_name: str = "",
     app_id: str = "com.watchic.app",
-    msg_id: str = "1",
-    remind_type: int = 0,
+    msg_id: str = "",
+    remind_type: int = 14,  # 14 = Fitbeing (0 = NULL crashes watch firmware)
     notify_flag: int = 0,
     os_platform: int = 0,
 ) -> bytes:
-    """protocol_message_notify_data (0x0113)."""
+    """protocol_message_notify_data (0x0113) — matches verified FitBeing capture."""
     out = bytearray()
     out += pb_field_varint(1, OPERATE_SET)
     out += pb_field_varint(2, int(os_platform))  # 0=ANDROID, 1=IOS

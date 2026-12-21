@@ -376,18 +376,18 @@ export function buildDialSetPayload(dialName: string): Uint8Array {
 export function buildNotifyPushPayload(
   title: string,
   content: string,
-  appName = "LEOPARD // OS"
+  appId = "com.watchic.app",
+  remindType = 14 // 14 = Fitbeing (0 = NULL crashes watch firmware)
 ): Uint8Array {
+  // Match verified FitBeing capture (fields 1, 2, 3, 4, 5, 6, 8 only)
   return concatBytes([
     pbFieldVarint(1, OPERATE_SET),
     pbFieldVarint(2, 0), // Android
     pbFieldVarint(3, 0), // ALLOW
-    pbFieldVarint(4, 0),
+    pbFieldVarint(4, remindType),
     pbFieldString(5, title),
     pbFieldString(6, content),
-    pbFieldString(7, appName),
-    pbFieldString(8, "com.rayrsn.leopardos"),
-    pbFieldString(9, String(Date.now() % 100000)),
+    pbFieldString(8, appId),
   ]);
 }
 

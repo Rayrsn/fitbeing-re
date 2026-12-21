@@ -508,8 +508,8 @@ def main() -> None:
     # push-notify options
     parser.add_argument("--title", default="FitBeing Test", help="Notification contact/title")
     parser.add_argument("--content", default="Hello from creek_ble.py", help="Notification body")
-    parser.add_argument("--app-name", default="FitBeing", help="Source app name")
-    parser.add_argument("--remind-type", type=int, default=0, help="message_remind_type enum")
+    parser.add_argument("--app-name", default="", help="Source app name (optional)")
+    parser.add_argument("--remind-type", type=int, default=14, help="message_remind_type enum (14=Fitbeing, 34=OTHER; 0 crashes watch)")
     # health-sync / listen options
     parser.add_argument("--sync-type", default="activity", help="Sync type name or int (e.g. heart_rate, activity, sleep, 5)")
     parser.add_argument("--offset", type=int, default=0, help="Health sync or file upload byte offset")
