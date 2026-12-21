@@ -15,7 +15,7 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
 | [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
 
-## Mobile App (`Btalk 3 GPS` Companion)
+## Mobile App (Krono)
 
 Luxury monochrome dark React Native (Expo + TypeScript + `three` / `expo-gl` + `@expo/vector-icons`) Android companion app in [mobile/](mobile/) with real BLE control (`react-native-ble-plx`) and a built-in Sim Mode fallback:
 

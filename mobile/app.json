@@ -1,31 +1,29 @@
 {
   "expo": {
-    "name": "LEOPARD // OS",
-    "slug": "leopard-os",
-    "scheme": "leopardos",
+    "name": "Krono",
+    "slug": "krono",
+    "scheme": "krono",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
-    "backgroundColor": "#050608",
+    "backgroundColor": "#090A0C",
     "newArchEnabled": true,
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#050608"
+      "backgroundColor": "#090A0C"
     },
     "ios": {
       "supportsTablet": false,
-      "backgroundColor": "#050608"
+      "backgroundColor": "#090A0C"
     },
     "android": {
       "package": "com.rayrsn.leopardos",
-      "backgroundColor": "#050608",
+      "backgroundColor": "#090A0C",
       "adaptiveIcon": {
         "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png",
-        "backgroundColor": "#050608"
+        "backgroundColor": "#090A0C"
       },
       "permissions": [
         "android.permission.BLUETOOTH",
