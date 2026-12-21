@@ -28,6 +28,9 @@ import {
   CMD_USER_INFO,
   CMD_WATCH_DIAL,
   CMD_WEATHER,
+  FILE_OP_END,
+  FILE_OP_MIDDLE,
+  FILE_OP_START,
   CreekFrame,
   DeviceInfo,
   FrameReassembler,
@@ -43,6 +46,9 @@ import {
   buildDialDeletePayload,
   buildDialSetPayload,
   buildDisturbSetPayload,
+  buildFileEndPacket,
+  buildFileMiddlePackets,
+  buildFileStartPacket,
   buildFindWatchPayload,
   buildFrame,
   buildInquirePayload,
@@ -178,6 +184,7 @@ export class CreekBleService {
   private simMode = true;
   private listeners = new Set<(entry: BleLogEntry) => void>();
   private pending = new Map<number, (frame: CreekFrame) => void>();
+  private pendingUploadAck = new Map<number, (raw: Uint8Array) => void>();
 
   onLog(cb: (entry: BleLogEntry) => void): () => void {
     this.listeners.add(cb);
@@ -281,6 +288,24 @@ export class CreekBleService {
       (err, char) => {
         if (err || !char?.value) return;
         const raw = new Uint8Array(Buffer.from(char.value, "base64"));
+        // Intercept raw file-transfer ACK packets (0xD1..0xDC) before 0xC1 reassembler
+        if (raw.length >= 2 && raw[0] >= 0xd1 && raw[0] <= 0xdc) {
+          const op = raw[0];
+          const cmdHex = `0x${op.toString(16).padStart(4, "0")}`;
+          this.emit({
+            dir: "RX",
+            cmdHex,
+            crcValid: true,
+            hex: bytesToHex(raw),
+            decoded: `file_ack op=${cmdHex} seq=${raw[1]} status=${raw[2] ?? 0}`,
+          });
+          const ackResolver = this.pendingUploadAck.get(op);
+          if (ackResolver) {
+            this.pendingUploadAck.delete(op);
+            ackResolver(raw);
+          }
+          return;
+        }
         const frame = this.reassembler.feed(raw);
         if (!frame) return;
         const cmdHex = `0x${frame.cmdId.toString(16).padStart(4, "0")}`;
@@ -681,6 +706,104 @@ export class CreekBleService {
   async getSensorVersions(): Promise<SensorAlgoVersions> {
     const frame = await this.sendRaw(CMD_SENSOR, buildInquirePayload());
     return frame ? decodeSensorVersions(frame.payload) : SIM_SENSOR_VERSIONS;
+  }
+
+  private waitForUploadAck(op: number, timeoutMs: number): Promise<Uint8Array | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingUploadAck.delete(op);
+        resolve(null);
+      }, timeoutMs);
+      this.pendingUploadAck.set(op, (raw) => {
+        clearTimeout(timer);
+        resolve(raw);
+      });
+    });
+  }
+
+  async uploadDial(
+    binBytes: Uint8Array,
+    onProgress?: (pct: number, stage: string) => void,
+    remotePath = "/creek/dial.bin"
+  ): Promise<void> {
+    const prn = 8;
+    const startPkt = buildFileStartPacket(remotePath, binBytes.length, prn, 0);
+    const midPkts = buildFileMiddlePackets(binBytes, 244);
+    const endPkt = buildFileEndPacket(binBytes, 0, 0);
+
+    this.emit({
+      dir: "TX",
+      cmdHex: "0x00d1",
+      crcValid: null,
+      hex: bytesToHex(startPkt),
+      decoded: `upload start ${remotePath} (${binBytes.length} B, ${midPkts.length} chunks)`,
+    });
+
+    if (this.simMode || !this.device) {
+      for (let i = 1; i <= 10; i++) {
+        await new Promise((r) => setTimeout(r, 120));
+        onProgress?.(i * 10, i < 10 ? `Sim uploading ${i * 10}%…` : "Sim complete");
+      }
+      this.emit({
+        dir: "RX",
+        cmdHex: "0x00d4",
+        crcValid: true,
+        hex: bytesToHex(endPkt),
+        decoded: JSON.stringify({ simulated: true, ok: true, remotePath, bytes: binBytes.length }),
+      });
+      return;
+    }
+
+    // 1. Start (0xD1)
+    onProgress?.(1, "Starting transfer…");
+    const startAckPromise = this.waitForUploadAck(FILE_OP_START, 6000);
+    await this.device.writeCharacteristicWithoutResponseForService(
+      CREEK_SERVICE_UUID,
+      CREEK_TX_CHAR_UUID,
+      Buffer.from(startPkt).toString("base64")
+    );
+    await startAckPromise;
+
+    // 2. Middle chunks (0xD2) in windows of `prn`
+    for (let i = 0; i < midPkts.length; i++) {
+      const isWindowEnd = (i + 1) % prn === 0 || i === midPkts.length - 1;
+      const midAckPromise = isWindowEnd ? this.waitForUploadAck(FILE_OP_MIDDLE, 3000) : null;
+      await this.device.writeCharacteristicWithoutResponseForService(
+        CREEK_SERVICE_UUID,
+        CREEK_TX_CHAR_UUID,
+        Buffer.from(midPkts[i]).toString("base64")
+      );
+      if (midAckPromise) {
+        await midAckPromise;
+      } else {
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      const pct = Math.min(98, Math.round(((i + 1) / Math.max(1, midPkts.length)) * 96) + 2);
+      if (isWindowEnd || i === 0) {
+        onProgress?.(pct, `Uploading ${pct}%…`);
+      }
+    }
+
+    // 3. End (0xD4) with CRC-16/CCITT-FALSE
+    onProgress?.(99, "Verifying CRC…");
+    this.emit({
+      dir: "TX",
+      cmdHex: "0x00d4",
+      crcValid: null,
+      hex: bytesToHex(endPkt),
+      decoded: `upload end ${remotePath}`,
+    });
+    const endAckPromise = this.waitForUploadAck(FILE_OP_END, 10000);
+    await this.device.writeCharacteristicWithoutResponseForService(
+      CREEK_SERVICE_UUID,
+      CREEK_TX_CHAR_UUID,
+      Buffer.from(endPkt).toString("base64")
+    );
+    const endAck = await endAckPromise;
+    if (endAck && endAck.length >= 3 && endAck[2] !== 0) {
+      throw new Error(`Watch rejected dial upload (status ${endAck[2]})`);
+    }
+    onProgress?.(100, "Installed on watch");
   }
 }
 

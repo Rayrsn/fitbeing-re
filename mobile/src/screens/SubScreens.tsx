@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
+  Image,
   StyleSheet,
   Text,
   TextInput,
@@ -16,6 +18,7 @@ import {
   SubScreenShell,
   WatchFaceThumb,
 } from "../components/UiKit";
+import { CloudSession, OnlineDial } from "../cloud/fitbeingCloud";
 import {
   APP_LIST_NAMES,
   DeviceInfo,
@@ -385,13 +388,27 @@ export function WeatherScreen({
   );
 }
 
-// ── Face Gallery ──────────────────────────────────────────────────────────────
+// ── Face Gallery (Installed + Online Store) ───────────────────────────────────
+
+const STORE_FILTERS: Array<{ key: "all" | 1 | 2 | 6; label: string }> = [
+  { key: "all", label: "All" },
+  { key: 1, label: "Classic" },
+  { key: 6, label: "Dynamic" },
+  { key: 2, label: "Analog" },
+];
 
 export function FacesGalleryScreen({
   dials,
   activeDial,
   totalBytes,
   freeBytes,
+  cloudSession,
+  onlineDials,
+  installProgress,
+  onCloudLogin,
+  onCloudLogout,
+  onRefreshOnlineDials,
+  onInstallOnlineDial,
   onSelectDial,
   onDeleteDial,
   onBack,
@@ -400,15 +417,42 @@ export function FacesGalleryScreen({
   activeDial: string;
   totalBytes: number;
   freeBytes: number;
+  cloudSession: CloudSession | null;
+  onlineDials: OnlineDial[];
+  installProgress: { dialName: string; stage: string; pct: number } | null;
+  onCloudLogin: (email: string, password: string) => Promise<{ ok: boolean; message: string }>;
+  onCloudLogout: () => void;
+  onRefreshOnlineDials: () => Promise<void>;
+  onInstallOnlineDial: (dial: OnlineDial) => Promise<void>;
   onSelectDial: (name: string) => void;
   onDeleteDial: (name: string) => void;
   onBack: () => void;
 }) {
+  const [tab, setTab] = useState<"installed" | "store">("installed");
   const [editing, setEditing] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [refreshingStore, setRefreshingStore] = useState(false);
+  const [storeFilter, setStoreFilter] = useState<"all" | 1 | 2 | 6>("all");
+  const [search, setSearch] = useState("");
+
   const usedPct = Math.max(
     4,
     Math.min(100, Math.round(((totalBytes - freeBytes) / Math.max(1, totalBytes)) * 100))
   );
+
+  const installedNames = new Set(dials.map((d) => d.name.toLowerCase()));
+
+  const filteredOnline = onlineDials.filter((d) => {
+    if (storeFilter !== "all" && d.type !== storeFilter) return false;
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      return d.name.toLowerCase().includes(q) || d.fileName.toLowerCase().includes(q);
+    }
+    return true;
+  });
 
   const confirmDelete = (name: string) => {
     Alert.alert("Delete Watch Face", `Remove ${name} from watch storage?`, [
@@ -417,71 +461,295 @@ export function FacesGalleryScreen({
     ]);
   };
 
+  const confirmInstall = (dial: OnlineDial) => {
+    if (installProgress) return;
+    const freeKb = Math.round(freeBytes / 1024);
+    Alert.alert(
+      `Install "${dial.name}"`,
+      `Package size: ~${Math.round(dial.packageSizeKb)} KB\nFree watch storage: ${freeKb} KB\n\nDownload, compile, and upload over BLE to /creek/dial.bin?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Install",
+          onPress: () => {
+            Haptics.selectionAsync().catch(() => {});
+            onInstallOnlineDial(dial);
+          },
+        },
+      ]
+    );
+  };
+
+  const handleLogin = async () => {
+    setAuthBusy(true);
+    setAuthError("");
+    const res = await onCloudLogin(email, password);
+    setAuthBusy(false);
+    if (!res.ok) {
+      setAuthError(res.message);
+    } else {
+      setPassword("");
+    }
+  };
+
+  const handleRefreshStore = async () => {
+    setRefreshingStore(true);
+    try {
+      await onRefreshOnlineDials();
+    } finally {
+      setRefreshingStore(false);
+    }
+  };
+
   return (
     <SubScreenShell
       title="Face Gallery"
       onBack={onBack}
       right={
-        <TouchableOpacity onPress={() => setEditing((v) => !v)}>
-          <Text style={{ color: COLORS.blue, fontSize: 14, fontWeight: "600" }}>
-            {editing ? "Done" : "Edit"}
-          </Text>
-        </TouchableOpacity>
+        tab === "installed" ? (
+          <TouchableOpacity onPress={() => setEditing((v) => !v)}>
+            <Text style={{ color: COLORS.blue, fontSize: 14, fontWeight: "600" }}>
+              {editing ? "Done" : "Edit"}
+            </Text>
+          </TouchableOpacity>
+        ) : cloudSession ? (
+          <TouchableOpacity onPress={onCloudLogout}>
+            <Text style={{ color: COLORS.inkSecondary, fontSize: 13, fontWeight: "600" }}>
+              Sign out
+            </Text>
+          </TouchableOpacity>
+        ) : undefined
       }
     >
-      <View style={styles.storageCard}>
-        <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
-          <Text style={{ color: COLORS.ink, fontSize: 13, fontWeight: "600" }}>
-            NOR Flash Storage
+      {/* Segmented Tabs */}
+      <View style={styles.segmentWrap}>
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => setTab("installed")}
+          style={[styles.segmentBtn, tab === "installed" && styles.segmentBtnActive]}
+        >
+          <Text style={[styles.segmentText, tab === "installed" && styles.segmentTextActive]}>
+            Installed ({dials.length})
           </Text>
-          <Text style={{ color: COLORS.inkSecondary, fontSize: 12 }}>
-            {(freeBytes / 1048576).toFixed(2)} MB free / {(totalBytes / 1048576).toFixed(2)} MB
+        </TouchableOpacity>
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => setTab("store")}
+          style={[styles.segmentBtn, tab === "store" && styles.segmentBtnActive]}
+        >
+          <Text style={[styles.segmentText, tab === "store" && styles.segmentTextActive]}>
+            Online Store
           </Text>
-        </View>
-        <View style={styles.storageTrack}>
-          <View style={[styles.storageFill, { width: `${usedPct}%` }]} />
-        </View>
+        </TouchableOpacity>
       </View>
 
-      <Text style={styles.sectionHeading}>Photo Watch Face</Text>
-      <View style={styles.photoRow}>
-        <View style={styles.addPhotoCircle}>
-          <Ionicons name="camera-outline" size={32} color={COLORS.ink} />
-          <Text style={styles.addPhotoText}>Add Photos</Text>
+      {/* Active Install Progress Banner */}
+      {installProgress ? (
+        <View style={styles.progressCard}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 6 }}>
+            <Text style={{ color: COLORS.ink, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+              {installProgress.dialName}
+            </Text>
+            <Text style={{ color: COLORS.blue, fontSize: 12, fontWeight: "600" }}>
+              {installProgress.pct}%
+            </Text>
+          </View>
+          <Text style={{ color: COLORS.inkSecondary, fontSize: 12, marginBottom: 8 }}>
+            {installProgress.stage}
+          </Text>
+          <View style={styles.storageTrack}>
+            <View
+              style={[
+                styles.storageFill,
+                { width: `${Math.max(3, Math.min(100, installProgress.pct))}%`, backgroundColor: COLORS.blue },
+              ]}
+            />
+          </View>
         </View>
-        <Text style={styles.photoDesc}>
-          Your watch supports {WATCH_DEFAULTS.name === "Btalk 3 GPS" ? 2 : 3} custom photo slots directly in hardware (`platePhotoPicSupportNum = 2`).
-        </Text>
-      </View>
+      ) : null}
 
-      <Text style={styles.sectionHeading}>Installed Faces ({dials.length}/12)</Text>
-      <View style={styles.faceGrid}>
-        {dials.map((d) => {
-          const meta = DIAL_PALETTES[d.name];
-          const isActive = d.name === activeDial;
-          return (
-            <View key={d.name} style={styles.faceGridItem}>
-              <WatchFaceThumb
-                name={d.name}
-                size={98}
-                active={isActive}
-                onPress={() => (editing && !isActive ? confirmDelete(d.name) : onSelectDial(d.name))}
-              />
-              {editing && !isActive ? (
-                <TouchableOpacity
-                  onPress={() => confirmDelete(d.name)}
-                  style={styles.deleteBadge}
-                >
-                  <Ionicons name="close" size={13} color="#FFFFFF" />
-                </TouchableOpacity>
-              ) : null}
-              <Text style={styles.faceGridLabel} numberOfLines={1}>
-                {meta?.label ?? d.name.replace(".bin", "")}
+      {tab === "installed" ? (
+        <>
+          <View style={styles.storageCard}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
+              <Text style={{ color: COLORS.ink, fontSize: 13, fontWeight: "600" }}>
+                NOR Flash Storage
+              </Text>
+              <Text style={{ color: COLORS.inkSecondary, fontSize: 12 }}>
+                {(freeBytes / 1048576).toFixed(2)} MB free / {(totalBytes / 1048576).toFixed(2)} MB
               </Text>
             </View>
-          );
-        })}
-      </View>
+            <View style={styles.storageTrack}>
+              <View style={[styles.storageFill, { width: `${usedPct}%` }]} />
+            </View>
+          </View>
+
+          <Text style={styles.sectionHeading}>Photo Watch Face</Text>
+          <View style={styles.photoRow}>
+            <View style={styles.addPhotoCircle}>
+              <Ionicons name="camera-outline" size={32} color={COLORS.ink} />
+              <Text style={styles.addPhotoText}>Add Photos</Text>
+            </View>
+            <Text style={styles.photoDesc}>
+              Your watch supports {WATCH_DEFAULTS.name === "Btalk 3 GPS" ? 2 : 3} custom photo slots directly in hardware (`platePhotoPicSupportNum = 2`).
+            </Text>
+          </View>
+
+          <Text style={styles.sectionHeading}>Installed Faces ({dials.length}/12)</Text>
+          <View style={styles.faceGrid}>
+            {dials.map((d) => {
+              const meta = DIAL_PALETTES[d.name];
+              const isActive = d.name === activeDial;
+              return (
+                <View key={d.name} style={styles.faceGridItem}>
+                  <WatchFaceThumb
+                    name={d.name}
+                    size={98}
+                    active={isActive}
+                    onPress={() => (editing && !isActive ? confirmDelete(d.name) : onSelectDial(d.name))}
+                  />
+                  {editing && !isActive ? (
+                    <TouchableOpacity
+                      onPress={() => confirmDelete(d.name)}
+                      style={styles.deleteBadge}
+                    >
+                      <Ionicons name="close" size={13} color="#FFFFFF" />
+                    </TouchableOpacity>
+                  ) : null}
+                  <Text style={styles.faceGridLabel} numberOfLines={1}>
+                    {meta?.label ?? d.name.replace(".bin", "")}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+        </>
+      ) : !cloudSession ? (
+        <View style={styles.authCard}>
+          <View style={styles.authIconCircle}>
+            <Ionicons name="cloud-download-outline" size={26} color={COLORS.ink} />
+          </View>
+          <Text style={styles.authTitle}>Sign in to FitBeing Cloud</Text>
+          <Text style={styles.authSubtitle}>
+            Browse official watch faces for Btalk 3 GPS. Credentials stay in memory only and are never saved.
+          </Text>
+
+          <TextInput
+            value={email}
+            onChangeText={setEmail}
+            placeholder="Email address"
+            placeholderTextColor={COLORS.inkMuted}
+            autoCapitalize="none"
+            keyboardType="email-address"
+            style={styles.authInput}
+          />
+          <TextInput
+            value={password}
+            onChangeText={setPassword}
+            placeholder="Password"
+            placeholderTextColor={COLORS.inkMuted}
+            secureTextEntry
+            style={styles.authInput}
+          />
+
+          {authError ? <Text style={styles.authError}>{authError}</Text> : null}
+
+          <TouchableOpacity
+            activeOpacity={0.85}
+            disabled={authBusy}
+            onPress={handleLogin}
+            style={[styles.whitePillBtn, authBusy && { opacity: 0.6 }]}
+          >
+            {authBusy ? (
+              <ActivityIndicator color="#090A0C" />
+            ) : (
+              <Text style={styles.whitePillText}>Sign In & Load Catalog</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <>
+          <View style={styles.storeHeaderRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: COLORS.ink, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+                {cloudSession.email}
+              </Text>
+              <Text style={{ color: COLORS.inkSecondary, fontSize: 11 }}>
+                {filteredOnline.length} faces available · {(freeBytes / 1024).toFixed(0)} KB free
+              </Text>
+            </View>
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={handleRefreshStore}
+              style={styles.miniBtn}
+            >
+              {refreshingStore ? (
+                <ActivityIndicator size="small" color={COLORS.ink} />
+              ) : (
+                <Ionicons name="refresh" size={16} color={COLORS.ink} />
+              )}
+            </TouchableOpacity>
+          </View>
+
+          <TextInput
+            value={search}
+            onChangeText={setSearch}
+            placeholder="Search watch faces…"
+            placeholderTextColor={COLORS.inkMuted}
+            style={styles.searchInput}
+          />
+
+          <View style={styles.filterRow}>
+            {STORE_FILTERS.map((f) => {
+              const active = storeFilter === f.key;
+              return (
+                <TouchableOpacity
+                  key={String(f.key)}
+                  activeOpacity={0.8}
+                  onPress={() => setStoreFilter(f.key)}
+                  style={[styles.filterPill, active && styles.filterPillActive]}
+                >
+                  <Text style={[styles.filterText, active && styles.filterTextActive]}>
+                    {f.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          <View style={styles.faceGrid}>
+            {filteredOnline.map((d) => {
+              const isInstalled =
+                installedNames.has(`${d.fileName}.bin`.toLowerCase()) ||
+                installedNames.has(d.fileName.toLowerCase());
+              return (
+                <TouchableOpacity
+                  key={d.id}
+                  activeOpacity={0.8}
+                  disabled={Boolean(installProgress)}
+                  onPress={() => confirmInstall(d)}
+                  style={[styles.faceGridItem, installProgress && { opacity: 0.55 }]}
+                >
+                  <View style={[styles.onlineThumbWrap, isInstalled && styles.onlineThumbInstalled]}>
+                    <Image source={{ uri: d.previewUrl }} style={styles.onlineThumbImg} />
+                    {isInstalled ? (
+                      <View style={styles.installedBadge}>
+                        <Ionicons name="checkmark" size={11} color="#090A0C" />
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text style={styles.faceGridLabel} numberOfLines={1}>
+                    {d.name}
+                  </Text>
+                  <Text style={styles.onlineSizeLabel}>
+                    {Math.round(d.packageSizeKb)} KB
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </>
+      )}
     </SubScreenShell>
   );
 }
@@ -1046,5 +1314,158 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.08)",
     alignItems: "center",
     justifyContent: "center",
+  },
+  segmentWrap: {
+    flexDirection: "row",
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    padding: 4,
+    marginBottom: 16,
+  },
+  segmentBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  segmentBtnActive: {
+    backgroundColor: "rgba(255,255,255,0.12)",
+  },
+  segmentText: {
+    color: COLORS.inkSecondary,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  segmentTextActive: {
+    color: COLORS.ink,
+  },
+  progressCard: {
+    backgroundColor: COLORS.card,
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: "rgba(59,130,246,0.35)",
+  },
+  authCard: {
+    backgroundColor: COLORS.card,
+    borderRadius: 20,
+    padding: 20,
+    marginTop: 8,
+  },
+  authIconCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: "rgba(255,255,255,0.06)",
+    alignItems: "center",
+    justifyContent: "center",
+    alignSelf: "center",
+    marginBottom: 14,
+  },
+  authTitle: {
+    color: COLORS.ink,
+    fontSize: 17,
+    fontWeight: "600",
+    textAlign: "center",
+    marginBottom: 6,
+  },
+  authSubtitle: {
+    color: COLORS.inkSecondary,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: "center",
+    marginBottom: 18,
+  },
+  authInput: {
+    backgroundColor: "rgba(255,255,255,0.06)",
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    color: COLORS.ink,
+    fontSize: 14,
+    marginBottom: 10,
+  },
+  authError: {
+    color: COLORS.red,
+    fontSize: 12,
+    marginBottom: 8,
+    textAlign: "center",
+  },
+  storeHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 12,
+    gap: 10,
+  },
+  searchInput: {
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    color: COLORS.ink,
+    fontSize: 14,
+    marginBottom: 12,
+  },
+  filterRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 18,
+  },
+  filterPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: COLORS.card,
+  },
+  filterPillActive: {
+    backgroundColor: "#F5F7FA",
+  },
+  filterText: {
+    color: COLORS.inkSecondary,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  filterTextActive: {
+    color: "#090A0C",
+  },
+  onlineThumbWrap: {
+    width: 96,
+    height: 96,
+    borderRadius: 48,
+    backgroundColor: "#14161B",
+    padding: 3,
+    borderWidth: 1.5,
+    borderColor: "rgba(255,255,255,0.12)",
+  },
+  onlineThumbInstalled: {
+    borderColor: COLORS.green,
+  },
+  onlineThumbImg: {
+    width: "100%",
+    height: "100%",
+    borderRadius: 45,
+  },
+  installedBadge: {
+    position: "absolute",
+    bottom: 0,
+    right: 2,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: COLORS.green,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 2,
+    borderColor: COLORS.bg,
+  },
+  onlineSizeLabel: {
+    color: COLORS.inkMuted,
+    fontSize: 10,
+    marginTop: -2,
   },
 });

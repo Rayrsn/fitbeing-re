@@ -3,6 +3,14 @@ import { BackHandler, StyleSheet } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import {
+  CloudSession,
+  OnlineDial,
+  downloadDialZip,
+  fetchOnlineDials,
+  loginFitBeing,
+} from "./src/cloud/fitbeingCloud";
+import { compileDialZipToBin } from "./src/protocol/dialCompiler";
+import {
   BleLogEntry,
   SIM_APP_LIST,
   SIM_DEVICE_INFO,
@@ -65,6 +73,13 @@ function MainApp() {
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectStatus, setConnectStatus] = useState("");
   const [scanned, setScanned] = useState<ScannedDevice[]>([]);
+  const [cloudSession, setCloudSession] = useState<CloudSession | null>(null);
+  const [onlineDials, setOnlineDials] = useState<OnlineDial[]>([]);
+  const [installProgress, setInstallProgress] = useState<{
+    dialName: string;
+    stage: string;
+    pct: number;
+  } | null>(null);
 
   const accentColor = DIAL_PALETTES[activeDial]?.accent ?? COLORS.lime;
 
@@ -254,6 +269,89 @@ function MainApp() {
     flash(`Deleted ${name}`);
   };
 
+  const handleCloudLogin = async (
+    email: string,
+    password: string
+  ): Promise<{ ok: boolean; message: string }> => {
+    const res = await loginFitBeing(email, password);
+    if (!res.ok || !res.session) {
+      return { ok: false, message: res.message };
+    }
+    setCloudSession(res.session);
+    try {
+      const list = await fetchOnlineDials(
+        res.session.token,
+        res.session.domain,
+        deviceInfo.deviceId || WATCH_DEFAULTS.deviceId
+      );
+      setOnlineDials(list);
+      flash(`Loaded ${list.length} watch faces`);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Failed to load catalog");
+    }
+    return { ok: true, message: res.message };
+  };
+
+  const handleCloudLogout = () => {
+    setCloudSession(null);
+    setOnlineDials([]);
+    flash("Signed out of FitBeing Cloud");
+  };
+
+  const handleRefreshOnlineDials = async () => {
+    if (!cloudSession) return;
+    try {
+      const list = await fetchOnlineDials(
+        cloudSession.token,
+        cloudSession.domain,
+        deviceInfo.deviceId || WATCH_DEFAULTS.deviceId
+      );
+      setOnlineDials(list);
+      flash(`Refreshed ${list.length} watch faces`);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Catalog refresh failed");
+    }
+  };
+
+  const handleInstallOnlineDial = async (dial: OnlineDial) => {
+    if (installProgress) return;
+    try {
+      setInstallProgress({ dialName: dial.name, stage: "Downloading package…", pct: 5 });
+      const zipBytes = await downloadDialZip(dial.packageUrl, (p) => {
+        setInstallProgress({
+          dialName: dial.name,
+          stage: "Downloading package…",
+          pct: Math.round(p * 0.25),
+        });
+      });
+
+      setInstallProgress({ dialName: dial.name, stage: "Compiling dial assets…", pct: 30 });
+      await new Promise((r) => setTimeout(r, 16));
+      const compiled = compileDialZipToBin(zipBytes, (stage) => {
+        setInstallProgress({ dialName: dial.name, stage, pct: 35 });
+      });
+
+      await creekBle.uploadDial(compiled.bin, (pct, stage) => {
+        setInstallProgress({
+          dialName: dial.name,
+          stage,
+          pct: 40 + Math.round(pct * 0.6),
+        });
+      });
+
+      setInstallProgress(null);
+      flash(`Installed ${dial.name}`);
+      const updated = await creekBle.getDials();
+      setDials(updated.dials);
+      setTotalBytes(updated.totalBytes);
+      setFreeBytes(updated.freeBytes);
+      if (updated.active) setActiveDial(updated.active);
+    } catch (err) {
+      setInstallProgress(null);
+      flash(err instanceof Error ? err.message : "Install failed");
+    }
+  };
+
   const handleSystemAction = async (action: SystemAction) => {
     await creekBle.systemAction(action);
     flash(`System command '${action}' sent (0x0006)`);
@@ -307,6 +405,13 @@ function MainApp() {
           activeDial={activeDial}
           totalBytes={totalBytes}
           freeBytes={freeBytes}
+          cloudSession={cloudSession}
+          onlineDials={onlineDials}
+          installProgress={installProgress}
+          onCloudLogin={handleCloudLogin}
+          onCloudLogout={handleCloudLogout}
+          onRefreshOnlineDials={handleRefreshOnlineDials}
+          onInstallOnlineDial={handleInstallOnlineDial}
           onSelectDial={handleSelectDial}
           onDeleteDial={handleDeleteDial}
           onBack={() => setRoute("hub")}

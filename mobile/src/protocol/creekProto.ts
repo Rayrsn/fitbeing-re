@@ -763,3 +763,54 @@ export function decodeSensorVersions(payload: Uint8Array): SensorAlgoVersions {
     ext: p[17]?.[0] instanceof Uint8Array ? decodeAscii(p[17][0]) : "",
   };
 }
+
+// ── Creek File Transfer Framing (0xD1..0xD4, from creek_upload_model.dart) ───
+
+export const FILE_OP_START = 0xd1;
+export const FILE_OP_MIDDLE = 0xd2;
+export const FILE_OP_QUERY_INDEX = 0xd3;
+export const FILE_OP_END = 0xd4;
+
+function u32LeBytes(v: number): Uint8Array {
+  return new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+}
+
+export function buildFileStartPacket(
+  remotePath: string,
+  totalSize: number,
+  prn = 8,
+  seq = 0
+): Uint8Array {
+  const pathBytes = encodeUtf8(remotePath);
+  return concatBytes([
+    new Uint8Array([FILE_OP_START, seq & 0xff]),
+    u32LeBytes(totalSize),
+    u32LeBytes(totalSize),
+    new Uint8Array([prn & 0xff]),
+    pathBytes,
+    new Uint8Array([0x00]),
+  ]);
+}
+
+export function buildFileMiddlePackets(data: Uint8Array, mtu = 244): Uint8Array[] {
+  const chunkSize = Math.max(16, mtu - 2);
+  const out: Uint8Array[] = [];
+  let pos = 0;
+  let seq = 1;
+  while (pos < data.length) {
+    const chunk = data.subarray(pos, pos + chunkSize);
+    pos += chunk.length;
+    out.push(concatBytes([new Uint8Array([FILE_OP_MIDDLE, seq & 0xff]), chunk]));
+    seq = (seq + 1) & 0xff;
+  }
+  return out;
+}
+
+export function buildFileEndPacket(data: Uint8Array, status = 0, seq = 0): Uint8Array {
+  const crc = crc16CcittFalse(data);
+  return concatBytes([
+    new Uint8Array([FILE_OP_END, seq & 0xff, status & 0xff]),
+    u32LeBytes(crc),
+  ]);
+}
+
