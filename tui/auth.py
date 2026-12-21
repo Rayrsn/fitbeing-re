@@ -12,7 +12,7 @@ Implements the client-side AuthLoginRequestModel contract recovered from FitBein
       "customerCode": "",
       "key": bcrypt(FITBEING_APP_KEY),
       "mobileId": "<uuid>",
-      "password": base64(RSA_PKCS1v15(FITBEING_RSA_PUBLIC_KEY, sha256(sha256(pw))[-18:] + md5(pw)[:36]))
+      "password": base64(RSA_PKCS1v15(FITBEING_RSA_PUBLIC_KEY, md5(pw)[:18] + sha256(sha256(pw))[-18:]))
     }
 
 Supply FITBEING_APP_KEY and FITBEING_RSA_PUBLIC_KEY via environment variables
@@ -72,10 +72,10 @@ def load_crypto_config() -> tuple[str | None, str | None]:
 
 
 def encrypt_password(raw_password: str, rsa_public_key_pem: str) -> str:
-    md5_hex = hashlib.md5(raw_password.encode("utf-8")).hexdigest()[:36]
+    md5_hex = hashlib.md5(raw_password.encode("utf-8")).hexdigest()[:18]
     sha1 = hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
     sha2 = hashlib.sha256(sha1.encode("utf-8")).hexdigest()
-    combined = (sha2[-18:] + md5_hex).encode("utf-8")
+    combined = (md5_hex + sha2[-18:]).encode("utf-8")
 
     # Supports either `cryptography` or `pycryptodome` (both commonly available)
     try:
