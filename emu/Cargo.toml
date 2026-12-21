@@ -8,4 +8,5 @@ description = "Virtual ATS3085S (leopard) bootloader, OTA verifier, and ARM Cort
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
+eframe = "0.31"
 unicorn-engine = "2"

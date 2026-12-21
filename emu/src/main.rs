@@ -2,6 +2,7 @@ mod cpu;
 mod flash;
 mod mmio;
 mod ota;
+mod ui;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -44,6 +45,11 @@ enum Commands {
         /// Maximum instructions to execute
         #[arg(long, default_value_t = 10_000)]
         max_steps: usize,
+    },
+    /// Launch the native desktop GUI showing the virtual watch booting
+    Ui {
+        /// Path to .ota firmware image
+        ota: PathBuf,
     },
 }
 
@@ -116,6 +122,9 @@ fn main() -> Result<()> {
             println!("  Target: 0x{addr_val:08x}, args={parsed_args:?}, max_steps={max_steps}");
             let report = cpu::run_function(&img, addr_val, &parsed_args, max_steps)?;
             cpu::print_report(&report);
+        }
+        Commands::Ui { ota: path } => {
+            ui::launch_ui(path)?;
         }
     }
     Ok(())

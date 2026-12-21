@@ -6,10 +6,12 @@ pub const OTA_OUTER_MAGIC: u32 = 0xdeeb_eefa;
 pub const ACTIONS_INNER_MAGIC: u32 = 0xa578_875a;
 pub const EXPECTED_DEV_ID: u32 = 4058; // 0x0fda (Zeblaze Btalk 3 GPS / bymm01)
 pub const ENTRY0_OFFSET: usize = 0x2c;
+pub const ZEPHYR_XIP_FILE_OFFSET: usize = 0x006c;
 pub const VECTOR_TABLE_OFFSET: usize = 0x026c;
 
 pub const FLASH_BASE: u64 = 0x1000_0000;
 pub const FLASH_END: u64 = 0x1040_0000;
+pub const VTOR_ADDR: u64 = FLASH_BASE + 0x0200;
 pub const SRAM_BASE: u64 = 0x2ff0_0000;
 pub const SRAM_END: u64 = 0x3010_0000;
 
@@ -150,7 +152,7 @@ impl OtaImage {
     }
 
     pub fn zephyr_xip_bytes(&self) -> &[u8] {
-        &self.raw[VECTOR_TABLE_OFFSET..]
+        &self.raw[ZEPHYR_XIP_FILE_OFFSET..]
     }
 
     pub fn verify(&self) -> (bool, Vec<(&'static str, bool, String)>) {
