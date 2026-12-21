@@ -18,9 +18,19 @@ class ToolAction:
     requires_confirm: bool = False
 
 
-def get_tool_actions() -> list[ToolAction]:
+def get_tool_actions(token: str | None = None) -> list[ToolAction]:
     captures = [p for p in load_captures() if p.suffix in (".cfa", ".pcap", ".pcapng")]
     latest_cap = str(captures[0]) if captures else "<no_capture_found>"
+    fw_live_cmd = [
+        "python3",
+        str(SCRIPTS_DIR / "check_firmware_update.py"),
+        "--firmware-id",
+        "4058",
+        "--mac",
+        "F4:4E:FD:A2:F2:6F",
+    ]
+    if token:
+        fw_live_cmd.extend(["--token", token])
     return [
         ToolAction(
             key="fw_dry",
@@ -38,14 +48,17 @@ def get_tool_actions() -> list[ToolAction]:
         ),
         ToolAction(
             key="fw_live",
-            title="Firmware Update Check (Live, Unauthenticated)",
-            description="Ping /service-device/v1/upgrade to verify server reachability and auth status.",
-            command=[
-                "python3",
-                str(SCRIPTS_DIR / "check_firmware_update.py"),
-                "--firmware-id",
-                "4058",
-            ],
+            title=(
+                "Firmware Update Check (Live, Authenticated)"
+                if token
+                else "Firmware Update Check (Live, Unauthenticated)"
+            ),
+            description=(
+                "Sends POST /service-device/v1/upgrade using the in-memory session token."
+                if token
+                else "Pings /service-device/v1/upgrade without auth (press 't' to set a token)."
+            ),
+            command=fw_live_cmd,
         ),
         ToolAction(
             key="parse_btsnoop",

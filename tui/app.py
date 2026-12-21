@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import os
 import select
 import sys
@@ -16,6 +17,7 @@ from tui.actions import ToolAction, get_tool_actions, run_action
 from tui.data import WorkspaceData, load_workspace
 from tui.views import (
     TABS,
+    render_auth_flow,
     render_cloud,
     render_cmd_ids,
     render_docs,
@@ -68,10 +70,12 @@ class FitBeingTUI:
     def __init__(self) -> None:
         self.console = Console()
         self.data: WorkspaceData = load_workspace()
-        self.actions: list[ToolAction] = get_tool_actions()
+        self.session_token: str | None = None
+        self.actions: list[ToolAction] = get_tool_actions(self.session_token)
         self.active_tab = 0
         self.searching = False
         self.search_query = ""
+        self.pending_token_prompt = False
         self.status = "Ready"
         self.status_ok = True
 
@@ -106,6 +110,8 @@ class FitBeingTUI:
                 self.data, self.search_query, self.cloud_sel, self.cloud_scroll, vis
             )
         elif self.active_tab == 4:
+            body = render_auth_flow(bool(self.session_token))
+        elif self.active_tab == 5:
             body = render_tools(
                 self.actions,
                 self.tool_sel,
@@ -119,7 +125,7 @@ class FitBeingTUI:
             )
 
         root.split_column(
-            Layout(render_header(self.active_tab, self.search_query, self.searching), size=4),
+            Layout(render_header(self.active_tab, self.search_query, self.searching, bool(self.session_token)), size=4),
             Layout(body, ratio=1),
             Layout(render_footer(self.status, self.status_ok), size=3),
         )
@@ -160,11 +166,14 @@ class FitBeingTUI:
             return True
         if key == "r":
             self.data = load_workspace()
-            self.actions = get_tool_actions()
+            self.actions = get_tool_actions(self.session_token)
             self.status = "Workspace reloaded"
             self.status_ok = True
             return True
-        if key in ("1", "2", "3", "4", "5", "6"):
+        if key == "t":
+            self.pending_token_prompt = True
+            return True
+        if key in ("1", "2", "3", "4", "5", "6", "7"):
             self.active_tab = int(key) - 1
             self.status = TABS[self.active_tab][1]
             self.status_ok = True
@@ -193,9 +202,9 @@ class FitBeingTUI:
             self.cmd_sel += delta
         elif self.active_tab == 3:
             self.cloud_sel += delta
-        elif self.active_tab == 4:
-            self.tool_sel = (self.tool_sel + delta) % max(1, len(self.actions))
         elif self.active_tab == 5:
+            self.tool_sel = (self.tool_sel + delta) % max(1, len(self.actions))
+        elif self.active_tab == 6:
             if abs(delta) >= 10:
                 self.doc_scroll = max(0, self.doc_scroll + delta)
             else:
@@ -203,7 +212,7 @@ class FitBeingTUI:
                 self.doc_scroll = 0
 
     def _activate(self) -> None:
-        if self.active_tab == 4 and self.actions:
+        if self.active_tab == 5 and self.actions:
             action = self.actions[self.tool_sel]
             self.status = f"Running: {action.title}..."
             ok, out = run_action(action)
@@ -212,8 +221,22 @@ class FitBeingTUI:
             self.tool_out_ok = ok
             self.status = f"{'Done' if ok else 'Failed'}: {action.title}"
             self.status_ok = ok
-        elif self.active_tab == 5:
+        elif self.active_tab == 6:
             self.doc_scroll += 12
+
+    def _prompt_token(self, fd: int, old_attrs: list) -> None:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        try:
+            entered = getpass.getpass("Paste FitBeing Authorization token (empty to clear): ").strip()
+            self.session_token = entered or None
+            self.actions = get_tool_actions(self.session_token)
+            self.status = "Token loaded in memory" if self.session_token else "Token cleared"
+            self.status_ok = True
+        except (EOFError, KeyboardInterrupt):
+            self.status = "Token prompt cancelled"
+            self.status_ok = False
+        finally:
+            tty.setcbreak(fd)
 
     def run(self) -> None:
         if not sys.stdin.isatty():
@@ -224,17 +247,23 @@ class FitBeingTUI:
         old_attrs = termios.tcgetattr(fd)
         try:
             tty.setcbreak(fd)
-            with Live(
-                self.build_layout(),
-                console=self.console,
-                screen=True,
-                auto_refresh=False,
-            ) as live:
-                while True:
-                    key = _read_key(fd)
-                    if key is not None:
-                        if not self._handle_key(key):
-                            break
-                        live.update(self.build_layout(), refresh=True)
+            while True:
+                if self.pending_token_prompt:
+                    self.pending_token_prompt = False
+                    self._prompt_token(fd, old_attrs)
+                with Live(
+                    self.build_layout(),
+                    console=self.console,
+                    screen=True,
+                    auto_refresh=False,
+                ) as live:
+                    while True:
+                        key = _read_key(fd)
+                        if key is not None:
+                            if not self._handle_key(key):
+                                return
+                            if self.pending_token_prompt:
+                                break
+                            live.update(self.build_layout(), refresh=True)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)

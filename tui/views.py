@@ -28,12 +28,13 @@ TABS = [
     ("2", "CmdIds"),
     ("3", "GATT / BT"),
     ("4", "Cloud API"),
-    ("5", "Tools"),
-    ("6", "Docs"),
+    ("5", "Auth Flow"),
+    ("6", "Tools"),
+    ("7", "Docs"),
 ]
 
 
-def render_header(active_tab: int, search_query: str, searching: bool) -> Panel:
+def render_header(active_tab: int, search_query: str, searching: bool, has_token: bool = False) -> Panel:
     title = Text()
     title.append(" ◆ FITBEING ", style=f"bold #1a1b26 on {ACCENT}")
     title.append("  Btalk 3 GPS Explorer  ", style=f"bold {FG}")
@@ -48,11 +49,15 @@ def render_header(active_tab: int, search_query: str, searching: bool) -> Panel:
         tabs.append(" ")
 
     right = Text()
+    if has_token:
+        right.append(" ● token set ", style=f"bold {GREEN}")
+    else:
+        right.append(" ○ no token ", style=MUTED)
     if searching:
-        right.append(" / ", style=f"bold #1a1b26 on {YELLOW}")
+        right.append("  / ", style=f"bold #1a1b26 on {YELLOW}")
         right.append(f" {search_query}_", style=f"bold {YELLOW}")
     elif search_query:
-        right.append(" filter: ", style=MUTED)
+        right.append("  filter: ", style=MUTED)
         right.append(search_query, style=f"bold {YELLOW}")
 
     grid = Table.grid(expand=True)
@@ -67,9 +72,10 @@ def render_header(active_tab: int, search_query: str, searching: bool) -> Panel:
 def render_footer(status: str, status_ok: bool = True) -> Panel:
     keys = Text()
     binds = [
-        ("1-6 / Tab", "Switch tab"),
+        ("1-7 / Tab", "Switch tab"),
         ("↑/↓ / j/k", "Scroll"),
         ("/", "Search"),
+        ("t", "Set token"),
         ("Enter", "Run / Open"),
         ("r", "Reload"),
         ("q", "Quit"),
@@ -266,6 +272,73 @@ def render_cloud(
         box=box.ROUNDED,
     )
     return panel, selected, scroll
+
+
+def render_auth_flow(has_token: bool) -> RenderableType:
+    # Left column: flow steps
+    flow = Table(box=box.SIMPLE, show_header=False, expand=True, padding=(0, 1))
+    flow.add_column("Step", style=CYAN, width=10)
+    flow.add_column("Detail", style=FG, ratio=1)
+    flow.add_row("1. Client", "POST /service-user/v2/authManager/login  (BaseRequest → POST)")
+    flow.add_row("   Alt", "POST /service-user/v1/auth/login  (legacy email login)")
+    flow.add_row("2. Headers", "Lang-Code: en   ·   Content-Type: application/json")
+    flow.add_row("3. Body", "account, authTypeEnum (\"2\"=email), customerCode, key, mobileId, password")
+    flow.add_row("4. Key", "Global.encryptAppKey() → bcrypt (DBCrypt.hashpw + gensaltWithRounds)")
+    flow.add_row("5. Pass", "EncryptPasswordEx.encryptPassword() → sha256/md5 + RSA + Base64")
+    flow.add_row("6. Token", "Response data.tokenInfo → stored in memory as Authorization header")
+    flow.add_row("7. Call", "POST /service-device/v1/upgrade  (with Authorization + Lang-Code)")
+    flow.add_row("8. OpenSDK", "POST open.creekcould.com/v1/upgrade  (uses keyId header instead)")
+
+    # Right column: session state & security notes
+    state = Table(box=box.SIMPLE, show_header=False, expand=True, padding=(0, 1))
+    state.add_column("Key", style=MUTED, width=18)
+    state.add_column("Value", style=FG)
+    state.add_row(
+        "Session Token",
+        Text("● Loaded in memory" if has_token else "○ Not set (press 't' to paste)", style=GREEN if has_token else YELLOW),
+    )
+    state.add_row("Persistence", "Memory only (never written to disk)")
+    state.add_row("Clear Token", "Press 't' then submit empty input")
+    state.add_row("App Helpers", "login.dart · encrypt_util.dart · global.dart")
+    state.add_row("Unauth Result", "HTTP 200 {code: 401, message: \"Unauthorized, Please login.\"}")
+    state.add_row("OpenSDK Result", "HTTP 200 {code: 517, message: \"keyId不能为空\"}")
+
+    # Bottom: DeviceUpgradeRequestModel schema
+    schema = Text()
+    schema.append("POST https://cloud-global.creekcould.com/service-device/v1/upgrade\n", style=f"bold {CYAN}")
+    schema.append("{\n", style=MUTED)
+    fields = [
+        ("appName", "\"Fitbeing\""),
+        ("appVersion", "\"2.8.15\""),
+        ("firmwareId", "4058  (BLE hw ID · cloud model ID: 4564058)"),
+        ("firmwareVersion", "\"<current_fw_version>\""),
+        ("libraryVersion", "\"\""),
+        ("macId", "\"F4:4E:FD:A2:F2:6F\""),
+        ("phoneModel", "\"Android\""),
+        ("phoneSystem", "\"Android\""),
+        ("recoverFlag", "0"),
+        ("appFrameVersion", "\"\""),
+        ("popupNum", "0"),
+        ("upgradeType", "\"\""),
+    ]
+    for k, v in fields:
+        schema.append(f'  "{k}"', style=MAGENTA)
+        schema.append(": ", style=MUTED)
+        schema.append(f"{v}\n", style=GREEN)
+    schema.append("}", style=MUTED)
+
+    top = Layout()
+    top.split_row(
+        Layout(Panel(flow, title=f"[bold {CYAN}]FitBeing Auth & Upgrade Flow[/]", border_style=ACCENT, box=box.ROUNDED), ratio=3),
+        Layout(Panel(state, title=f"[bold {MAGENTA}]Session State[/]", border_style=MAGENTA, box=box.ROUNDED), ratio=2),
+    )
+
+    layout = Layout()
+    layout.split_column(
+        Layout(top, size=14),
+        Layout(Panel(schema, title=f"[bold {YELLOW}]DeviceUpgradeRequestModel.toJson() Schema[/]", border_style=YELLOW, box=box.ROUNDED, padding=(0, 1)), ratio=1),
+    )
+    return layout
 
 
 def render_tools(
