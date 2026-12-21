@@ -489,6 +489,12 @@ export async function downloadAndExtractFirmwareOta(
     throw new Error("Extracted .ota firmware image is invalid or truncated");
   }
   const view = new DataView(otaBytes.buffer, otaBytes.byteOffset, otaBytes.byteLength);
+  const magic = view.getUint32(0x00, true);
+  if (magic !== 0xdeebeefa) {
+    throw new Error(
+      `Invalid OTA firmware header magic: expected 0xdeebeefa, got 0x${magic.toString(16)}`
+    );
+  }
   const hwId = view.getUint32(0x10, true);
   if (hwId !== 4058) {
     throw new Error(

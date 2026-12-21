@@ -848,7 +848,13 @@ export class CreekBleService {
       CREEK_TX_CHAR_UUID,
       Buffer.from(startPkt).toString("base64")
     );
-    await startAckPromise;
+    const startAck = await startAckPromise;
+    if (!startAck) {
+      throw new Error("OTA aborted: watch did not acknowledge start (0xD1 timeout)");
+    }
+    if (startAck.length >= 3 && startAck[2] !== 0) {
+      throw new Error(`OTA aborted: watch rejected start (status ${startAck[2]})`);
+    }
 
     // 2. Middle chunks (0xD2) in windows of `prn`
     for (let i = 0; i < midPkts.length; i++) {
@@ -860,7 +866,15 @@ export class CreekBleService {
         Buffer.from(midPkts[i]).toString("base64")
       );
       if (midAckPromise) {
-        await midAckPromise;
+        const midAck = await midAckPromise;
+        if (!midAck) {
+          throw new Error(`OTA aborted at chunk ${i + 1}/${midPkts.length}: window ACK timeout`);
+        }
+        if (midAck.length >= 3 && midAck[2] !== 0) {
+          throw new Error(
+            `OTA aborted at chunk ${i + 1}/${midPkts.length}: watch error (status ${midAck[2]})`
+          );
+        }
       } else {
         await new Promise((r) => setTimeout(r, 12));
       }
@@ -886,7 +900,10 @@ export class CreekBleService {
       Buffer.from(endPkt).toString("base64")
     );
     const endAck = await endAckPromise;
-    if (endAck && endAck.length >= 3 && endAck[2] !== 0) {
+    if (!endAck) {
+      throw new Error("Watch did not acknowledge OTA finalization (0xD4 timeout)");
+    }
+    if (endAck.length >= 3 && endAck[2] !== 0) {
       throw new Error(`Watch rejected OTA firmware (status ${endAck[2]})`);
     }
     onProgress?.(100, "Update transferred — watch rebooting");
