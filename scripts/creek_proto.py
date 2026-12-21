@@ -28,11 +28,26 @@ CMD_ALARM = 0x0007
 CMD_DISTURB = 0x0008
 CMD_SCREEN = 0x0009
 CMD_HEALTH = 0x000E
+CMD_HEALTH_SYNC = 0x010E
+CMD_UPDATE = 0x0010
+CMD_WEATHER = 0x0012
+CMD_MESSAGE = 0x0113
 CMD_SPORT_TYPE = 0x0015
 CMD_WATCH_DIAL = 0x0016
 CMD_FIND_PHONE = 0x0018
+CMD_EVENT = 0x001D
 CMD_TABLE = 0x001E
 CMD_MTU = 0x0022
+CMD_FILE_TRAN = 0x0042
+CMD_HEALTH_REALTIME = 0x0044
+
+OPERATE_INVALID = 0
+OPERATE_INQUIRE = 1
+OPERATE_SET = 2
+
+DIAL_OP_INQUIRE = 0
+DIAL_OP_SET = 1
+DIAL_OP_DELETE = 2
 
 
 def crc16_ccitt_false(data: bytes) -> int:
@@ -68,6 +83,14 @@ def pb_field_varint(field_num: int, value: int) -> bytes:
 
 def pb_field_bytes(field_num: int, data: bytes) -> bytes:
     return pb_encode_varint((field_num << 3) | 2) + pb_encode_varint(len(data)) + data
+
+
+def pb_field_string(field_num: int, text: str) -> bytes:
+    return pb_field_bytes(field_num, text.encode("utf-8"))
+
+
+def pb_field_bool(field_num: int, value: bool) -> bytes:
+    return pb_field_varint(field_num, 1 if value else 0)
 
 
 def pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -272,6 +295,195 @@ def build_time_sync_payload(now: datetime.datetime | None = None) -> bytes:
         + pb_field_varint(9, offset_min)
     )
     return pb_field_varint(1, 2) + pb_field_bytes(2, time_msg)
+
+
+def build_find_watch_payload(*, start: bool = True) -> bytes:
+    """protocol_find_phone_watch_operate (0x0018)."""
+    return pb_field_varint(1, OPERATE_SET) + pb_field_bool(3, start)
+
+
+def build_screen_set_payload(
+    *,
+    level: int | None = None,
+    show_interval: int | None = None,
+    raise_wrist: bool | None = None,
+    aod_switch: bool | None = None,
+    night_auto: bool | None = None,
+    night_start: tuple[int, int] = (22, 0),
+    night_end: tuple[int, int] = (7, 0),
+    night_level: int = 20,
+) -> bytes:
+    """protocol_screen_brightness_operate (0x0009)."""
+    out = bytearray(pb_field_varint(1, OPERATE_SET))
+    if level is not None:
+        out += pb_field_varint(2, max(0, min(100, int(level))))
+        out += pb_field_bool(8, True)  # levelFlag
+    if show_interval is not None:
+        out += pb_field_varint(3, int(show_interval))
+    if night_auto is not None:
+        night_msg = (
+            pb_field_bool(1, night_auto)
+            + pb_field_varint(2, night_start[0])
+            + pb_field_varint(3, night_start[1])
+            + pb_field_varint(4, night_end[0])
+            + pb_field_varint(5, night_end[1])
+            + pb_field_varint(6, max(0, min(100, int(night_level))))
+        )
+        out += pb_field_bytes(4, night_msg)
+    if aod_switch is not None:
+        out += pb_field_bool(5, aod_switch)
+    if raise_wrist is not None:
+        out += pb_field_bool(6, raise_wrist)
+    return bytes(out)
+
+
+def build_dial_set_payload(dial_name: str) -> bytes:
+    """protocol_watch_dial_plate_operate (0x0016) — switch active dial."""
+    return pb_field_varint(1, DIAL_OP_SET) + pb_field_string(2, dial_name)
+
+
+def build_dial_delete_payload(dial_name: str) -> bytes:
+    """protocol_watch_dial_plate_operate (0x0016) — delete installed dial."""
+    return pb_field_varint(1, DIAL_OP_DELETE) + pb_field_string(2, dial_name)
+
+
+def build_alarm_set_payload(
+    *,
+    alarm_id: int = 1,
+    hour: int = 7,
+    minute: int = 0,
+    enabled: bool = True,
+    repeat: list[bool] | None = None,
+    vibrate: bool = True,
+    later_remind: bool = False,
+    later_repeat: int = 3,
+    later_min: int = 10,
+    name: str = "",
+    alarm_type: int = 0,
+) -> bytes:
+    """protocol_alarm_operate (0x0007) — create/update a single alarm item."""
+    days = repeat if repeat and len(repeat) == 7 else [False] * 7
+    item = bytearray()
+    item += pb_field_varint(1, int(alarm_id))
+    item += pb_field_varint(2, 1)  # dispStatus = DISP_ON
+    item += pb_field_varint(3, int(alarm_type))
+    item += pb_field_varint(4, max(0, min(23, int(hour))))
+    item += pb_field_varint(5, max(0, min(59, int(minute))))
+    item += pb_field_bool(6, enabled)
+    for d in days:
+        item += pb_field_bool(7, bool(d))
+    item += pb_field_bool(8, later_remind)
+    item += pb_field_varint(9, int(later_repeat))
+    item += pb_field_varint(10, int(later_min))
+    item += pb_field_bool(11, vibrate)
+    if name:
+        item += pb_field_string(12, name)
+    return pb_field_varint(1, OPERATE_SET) + pb_field_varint(2, 1) + pb_field_bytes(3, bytes(item))
+
+
+def build_disturb_set_payload(
+    *,
+    enabled: bool = True,
+    start_hour: int = 23,
+    start_minute: int = 0,
+    end_hour: int = 7,
+    end_minute: int = 0,
+    repeat: list[bool] | None = None,
+    disturb_id: int = 1,
+    all_day: bool = False,
+) -> bytes:
+    """protocol_disturb_operate (0x0008)."""
+    out = bytearray()
+    out += pb_field_varint(1, OPERATE_SET)
+    out += pb_field_bool(3, enabled)
+    out += pb_field_varint(5, 1 if enabled else 2)  # switch_type: 1=ON, 2=OFF
+    if not all_day:
+        days = repeat if repeat and len(repeat) == 7 else [True] * 7
+        item = bytearray()
+        item += pb_field_varint(1, int(disturb_id))
+        item += pb_field_varint(2, max(0, min(23, int(start_hour))))
+        item += pb_field_varint(3, max(0, min(59, int(start_minute))))
+        item += pb_field_varint(4, max(0, min(23, int(end_hour))))
+        item += pb_field_varint(5, max(0, min(59, int(end_minute))))
+        for d in days:
+            item += pb_field_bool(6, bool(d))
+        item += pb_field_bool(7, enabled)
+        out += pb_field_varint(2, 1)
+        out += pb_field_bytes(4, bytes(item))
+    return bytes(out)
+
+
+def build_weather_push_payload(
+    *,
+    cur_temp: int,
+    max_temp: int,
+    min_temp: int,
+    weather_type: int = 32,
+    city: str = "Local",
+    humidity: int = 50,
+    rain_prob: int = 0,
+    wind_speed: int = 0,
+    wind_level: int = 0,
+    uv: int = 0,
+    aqi: int = 0,
+    now: datetime.datetime | None = None,
+) -> bytes:
+    """protocol_weather_operate (0x0012)."""
+    now = now or datetime.datetime.now()
+    detail = bytearray()
+    detail += pb_field_varint(1, now.month)
+    detail += pb_field_varint(2, now.day)
+    detail += pb_field_varint(3, now.hour)
+    detail += pb_field_varint(4, now.minute)
+    detail += pb_field_varint(5, now.weekday())
+    detail += pb_field_varint(6, int(weather_type))
+    detail += pb_field_varint(7, int(cur_temp))
+    detail += pb_field_varint(8, int(max_temp))
+    detail += pb_field_varint(9, int(min_temp))
+    if city:
+        detail += pb_field_string(10, city)
+    detail += pb_field_varint(12, int(aqi))
+    detail += pb_field_varint(13, int(rain_prob))
+    detail += pb_field_varint(14, int(humidity))
+    detail += pb_field_varint(15, int(uv))
+    detail += pb_field_varint(16, int(wind_speed))
+    detail += pb_field_varint(17, int(wind_level))
+    detail += pb_field_bool(21, True)  # location
+    return (
+        pb_field_varint(1, OPERATE_SET)
+        + pb_field_bool(2, True)
+        + pb_field_bytes(3, bytes(detail))
+    )
+
+
+def build_notify_push_payload(
+    *,
+    contact: str,
+    content: str,
+    app_name: str = "FitBeing",
+    app_id: str = "com.watchic.app",
+    msg_id: str = "1",
+    remind_type: int = 0,
+    notify_flag: int = 0,
+    os_platform: int = 0,
+) -> bytes:
+    """protocol_message_notify_data (0x0113)."""
+    out = bytearray()
+    out += pb_field_varint(1, OPERATE_SET)
+    out += pb_field_varint(2, int(os_platform))  # 0=ANDROID, 1=IOS
+    out += pb_field_varint(3, int(notify_flag))  # 0=ALLOW, 1=SILENT, 2=CLOSE
+    out += pb_field_varint(4, int(remind_type))
+    if contact:
+        out += pb_field_string(5, contact)
+    if content:
+        out += pb_field_string(6, content)
+    if app_name:
+        out += pb_field_string(7, app_name)
+    if app_id:
+        out += pb_field_string(8, app_id)
+    if msg_id:
+        out += pb_field_string(9, msg_id)
+    return bytes(out)
 
 
 def decode_device_info(payload: bytes) -> dict[str, Any]:

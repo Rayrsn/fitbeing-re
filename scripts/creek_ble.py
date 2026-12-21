@@ -19,6 +19,7 @@ from creek_proto import (  # noqa: E402
     CMD_DISTURB,
     CMD_FIND_PHONE,
     CMD_HEALTH,
+    CMD_MESSAGE,
     CMD_MTU,
     CMD_SCREEN,
     CMD_SPORT_TYPE,
@@ -26,12 +27,21 @@ from creek_proto import (  # noqa: E402
     CMD_TIME,
     CMD_USER_INFO,
     CMD_WATCH_DIAL,
+    CMD_WEATHER,
     CREEK_RX_CHAR_UUID,
     CREEK_TX_CHAR_UUID,
     CreekFrame,
     FrameReassembler,
+    build_alarm_set_payload,
+    build_dial_delete_payload,
+    build_dial_set_payload,
+    build_disturb_set_payload,
+    build_find_watch_payload,
     build_frame,
+    build_notify_push_payload,
+    build_screen_set_payload,
     build_time_sync_payload,
+    build_weather_push_payload,
     decode_device_info,
     decode_watch_dials,
     pb_pretty,
@@ -50,6 +60,13 @@ COMMANDS: dict[str, tuple[int, str]] = {
     "user-info": (CMD_USER_INFO, "Inquire profile / goals"),
     "sync-time": (CMD_TIME, "Sync watch date, time, and timezone offset"),
     "find-watch": (CMD_FIND_PHONE, "Ring / vibrate the watch"),
+    "set-screen": (CMD_SCREEN, "Set brightness / timeout / wrist-raise / AOD"),
+    "set-dial": (CMD_WATCH_DIAL, "Switch active watch face by filename"),
+    "delete-dial": (CMD_WATCH_DIAL, "Delete installed watch face by filename"),
+    "set-alarm": (CMD_ALARM, "Set/update an alarm on the watch"),
+    "set-disturb": (CMD_DISTURB, "Set Do Not Disturb switch / schedule"),
+    "push-weather": (CMD_WEATHER, "Push current weather snapshot to watch"),
+    "push-notify": (CMD_MESSAGE, "Send a test notification to watch"),
 }
 
 
@@ -185,12 +202,65 @@ def format_frame(frame: CreekFrame) -> dict:
     return out
 
 
+def _parse_bool(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    v = val.strip().lower()
+    if v in ("1", "true", "on", "yes"):
+        return True
+    if v in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r} (use on/off, true/false, 1/0)")
+
+
+def _parse_repeat(val: str | None) -> list[bool]:
+    if not val:
+        return [False] * 7
+    s = val.strip()
+    if len(s) == 7 and all(c in "01" for c in s):
+        return [c == "1" for c in s]
+    days = [False] * 7
+    mapping = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+    for tok in s.lower().split(","):
+        if tok in mapping:
+            days[mapping[tok]] = True
+    return days
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Direct BLE client for Creek Wearable / Btalk 3 GPS.")
     parser.add_argument("command", choices=(*COMMANDS.keys(), "raw"), help="Command to send")
-    parser.add_argument("args", nargs="*", help="For 'raw': <hex_cmd_id> [hex_payload]")
+    parser.add_argument("args", nargs="*", help="For 'raw': <hex_cmd_id> [hex_payload]; for dials: <name>")
     parser.add_argument("--mac", default="F4:4E:FD:A2:F2:6F", help="Watch BLE MAC address")
     parser.add_argument("--timeout", type=float, default=8.0, help="Response timeout (seconds)")
+    parser.add_argument("--dry-run", action="store_true", help="Print encoded frame(s) without connecting")
+    # set-screen options
+    parser.add_argument("--level", type=int, help="Screen brightness (0-100)")
+    parser.add_argument("--interval", type=int, help="Screen-on duration in seconds")
+    parser.add_argument("--raise-wrist", help="Wake on wrist raise (on/off)")
+    parser.add_argument("--aod", help="Always-on display (on/off)")
+    parser.add_argument("--night-auto", help="Night auto brightness (on/off)")
+    # set-alarm / set-disturb options
+    parser.add_argument("--id", type=int, default=1, help="Alarm or DND item ID")
+    parser.add_argument("--hour", type=int, default=7, help="Alarm hour (0-23)")
+    parser.add_argument("--minute", type=int, default=0, help="Alarm minute (0-59)")
+    parser.add_argument("--enabled", default="on", help="Enable/disable item (on/off)")
+    parser.add_argument("--repeat", help="7-bit Mon..Sun mask (e.g. 1111100) or mon,wed,fri")
+    parser.add_argument("--label", default="", help="Alarm label")
+    parser.add_argument("--start", default="23:00", help="DND start HH:MM")
+    parser.add_argument("--end", default="07:00", help="DND end HH:MM")
+    parser.add_argument("--all-day", action="store_true", help="All-day DND")
+    # push-weather options
+    parser.add_argument("--temp", type=int, default=22, help="Current temperature (C)")
+    parser.add_argument("--max-temp", type=int, default=26, help="Max temperature (C)")
+    parser.add_argument("--min-temp", type=int, default=16, help="Min temperature (C)")
+    parser.add_argument("--weather-type", type=int, default=32, help="weather_type enum (32=SUNNY)")
+    parser.add_argument("--city", default="Local", help="City name")
+    # push-notify options
+    parser.add_argument("--title", default="FitBeing Test", help="Notification contact/title")
+    parser.add_argument("--content", default="Hello from creek_ble.py", help="Notification body")
+    parser.add_argument("--app-name", default="FitBeing", help="Source app name")
+    parser.add_argument("--remind-type", type=int, default=0, help="message_remind_type enum")
     cli = parser.parse_args()
 
     payload = b""
@@ -204,7 +274,78 @@ def main() -> None:
         if cli.command == "sync-time":
             payload = build_time_sync_payload()
         elif cli.command == "find-watch":
-            payload = b"\x08\x01"  # minimal inquire/start flag
+            payload = build_find_watch_payload(start=_parse_bool(cli.enabled) is not False)
+        elif cli.command == "set-screen":
+            payload = build_screen_set_payload(
+                level=cli.level,
+                show_interval=cli.interval,
+                raise_wrist=_parse_bool(cli.raise_wrist),
+                aod_switch=_parse_bool(cli.aod),
+                night_auto=_parse_bool(cli.night_auto),
+            )
+        elif cli.command == "set-dial":
+            if not cli.args:
+                parser.error("'set-dial' requires <dial_filename>")
+            payload = build_dial_set_payload(cli.args[0])
+        elif cli.command == "delete-dial":
+            if not cli.args:
+                parser.error("'delete-dial' requires <dial_filename>")
+            payload = build_dial_delete_payload(cli.args[0])
+        elif cli.command == "set-alarm":
+            payload = build_alarm_set_payload(
+                alarm_id=cli.id,
+                hour=cli.hour,
+                minute=cli.minute,
+                enabled=_parse_bool(cli.enabled) is not False,
+                repeat=_parse_repeat(cli.repeat),
+                name=cli.label,
+            )
+        elif cli.command == "set-disturb":
+            sh, sm = (int(x) for x in cli.start.split(":", 1))
+            eh, em = (int(x) for x in cli.end.split(":", 1))
+            payload = build_disturb_set_payload(
+                enabled=_parse_bool(cli.enabled) is not False,
+                start_hour=sh,
+                start_minute=sm,
+                end_hour=eh,
+                end_minute=em,
+                repeat=_parse_repeat(cli.repeat) if cli.repeat else None,
+                disturb_id=cli.id,
+                all_day=cli.all_day,
+            )
+        elif cli.command == "push-weather":
+            payload = build_weather_push_payload(
+                cur_temp=cli.temp,
+                max_temp=cli.max_temp,
+                min_temp=cli.min_temp,
+                weather_type=cli.weather_type,
+                city=cli.city,
+            )
+        elif cli.command == "push-notify":
+            payload = build_notify_push_payload(
+                contact=cli.title,
+                content=cli.content,
+                app_name=cli.app_name,
+                remind_type=cli.remind_type,
+            )
+
+    if cli.dry_run:
+        packets = build_frame(cmd_id, payload, seq=1)
+        print(
+            json.dumps(
+                {
+                    "command": cli.command,
+                    "cmd_id": f"0x{cmd_id:04x}",
+                    "payload_len": len(payload),
+                    "payload_hex": payload.hex(),
+                    "decoded": pb_pretty(payload) if payload else {},
+                    "packets": [p.hex() for p in packets],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
 
     try:
         frame = send_command(cli.mac, cmd_id, payload, timeout=cli.timeout)
