@@ -127,13 +127,16 @@ def send_command(
         is_conn = False
 
     if not is_conn:
-        dev.ConnectProfile("00000ff0-0000-1000-8000-00805f9b34fb")
+        import subprocess
+
+        subprocess.run(["bluetoothctl", "le.connect", mac], check=True, capture_output=True)
         connected_here = True
-        deadline = time.time() + 10
+        deadline = time.time() + 12
         while time.time() < deadline:
             if find_char_path(bus, mac, CREEK_TX_CHAR_UUID) and find_char_path(bus, mac, CREEK_RX_CHAR_UUID):
                 break
-            time.sleep(0.25)
+            time.sleep(0.3)
+        time.sleep(0.5)
 
     tx_path = find_char_path(bus, mac, CREEK_TX_CHAR_UUID)
     rx_path = find_char_path(bus, mac, CREEK_RX_CHAR_UUID)
@@ -250,13 +253,16 @@ def stream_frames(
         is_conn = False
 
     if not is_conn:
-        dev.ConnectProfile("00000ff0-0000-1000-8000-00805f9b34fb")
+        import subprocess
+
+        subprocess.run(["bluetoothctl", "le.connect", mac], check=True, capture_output=True)
         connected_here = True
-        deadline = time.time() + 10
+        deadline = time.time() + 12
         while time.time() < deadline:
             if find_char_path(bus, mac, CREEK_TX_CHAR_UUID) and find_char_path(bus, mac, CREEK_RX_CHAR_UUID):
                 break
-            time.sleep(0.25)
+            time.sleep(0.3)
+        time.sleep(0.5)
 
     tx_path = find_char_path(bus, mac, CREEK_TX_CHAR_UUID)
     rx_path = find_char_path(bus, mac, CREEK_RX_CHAR_UUID)
@@ -408,7 +414,9 @@ def main() -> None:
         payload = bytes.fromhex(cli.args[1]) if len(cli.args) > 1 else b""
     else:
         cmd_id = COMMANDS[cli.command][0]
-        if cli.command == "sync-time":
+        if cli.command in ("screen", "health-sizes", "alarms", "disturb", "user-info", "mtu"):
+            payload = b"\x08\x01"  # operate = OPERATE_INQUIRE (1)
+        elif cli.command == "sync-time":
             payload = build_time_sync_payload()
         elif cli.command == "find-watch":
             payload = build_find_watch_payload(start=_parse_bool(cli.enabled) is not False)
