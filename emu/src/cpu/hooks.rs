@@ -169,24 +169,30 @@ pub(super) fn attach_code_hook(
                         execute_sdma2(uc, &mm, ctl, dst, src, len);
                         (dma_to_cpu_addr(dst), dma_to_cpu_addr(src))
                     };
-                    // Track full 466x466 RGB565 framebuffer assembled in PSRAM from SRAM DE bands.
+                    // Track full 466x466 RGB565 framebuffer assembled in PSRAM from SRAM DE bands
+                    // (both full-width linear copies and 2D strided partial redraws).
                     let row_bytes = 466 * 2;
                     let fb_bytes = (466 * 466 * 2) as u64;
-                    if (ctl & 0x0100_0000) == 0
-                        && (0x3800_0000..0x3880_0000).contains(&dst_cpu)
+                    if (0x3800_0000..0x3880_0000).contains(&dst_cpu)
                         && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+                        && src != 0
                         && len > 0
-                        && (len as usize) % row_bytes == 0
                     {
                         let mut mm = mmio.borrow_mut();
-                        let reset_base = match mm.psram_fb_addr {
-                            None => true,
-                            Some(b) => dst_cpu < b || dst_cpu >= b + fb_bytes,
-                        };
-                        if reset_base {
-                            mm.psram_fb_addr = Some(dst_cpu);
+                        let is_linear = (ctl & 0x0100_0000) == 0;
+                        let is_full_row = (len as usize) % row_bytes == 0;
+                        let inside_cur = mm
+                            .psram_fb_addr
+                            .map(|b| dst_cpu >= b && dst_cpu < b + fb_bytes)
+                            .unwrap_or(false);
+                        if is_linear && is_full_row {
+                            if !inside_cur {
+                                mm.psram_fb_addr = Some(dst_cpu);
+                            }
+                            mm.psram_fb_seq += 1;
+                        } else if !is_linear && inside_cur {
+                            mm.psram_fb_seq += 1;
                         }
-                        mm.psram_fb_seq += 1;
                     }
                 }
                 st.pending_exception = Some(55); // IRQ 39 (dma2d_lite_acts / SDMA ch2)

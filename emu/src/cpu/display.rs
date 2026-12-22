@@ -21,8 +21,25 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
         return;
     }
     if (ctl & 0x0100_0000) == 0 && src != 0 {
-        // Memory-to-memory copy (src may be SDMA-aliased PSRAM/NOR).
+        // Linear memory-to-memory copy (src may be SDMA-aliased PSRAM/NOR).
         if let Ok(buf) = uc.mem_read_as_vec(src_cpu, n) {
+            let _ = uc.mem_write(dst_cpu, &buf);
+        }
+    } else if (ctl & 0x0100_0000) != 0 && src != 0 {
+        // ATS3085S SDMA ch2 2D strided rectangle copy:
+        //   0x4007_8c20 = LINE_LENGTH, 0x4007_8c24 = LINE_COUNT,
+        //   0x4007_8c28 = SRC_STRIDE,  0x4007_8c2c = DST_STRIDE.
+        let line_len = mm.regs.get(&0x4007_8c20).copied().unwrap_or(0) as usize;
+        let line_cnt = mm.regs.get(&0x4007_8c24).copied().unwrap_or(0) as usize;
+        let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as usize;
+        let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as usize;
+        if line_len > 0 && line_cnt > 0 && line_len * line_cnt <= 2 * 1024 * 1024 {
+            for y in 0..line_cnt {
+                if let Ok(row) = uc.mem_read_as_vec(src_cpu + (y * src_str) as u64, line_len) {
+                    let _ = uc.mem_write(dst_cpu + (y * dst_str) as u64, &row);
+                }
+            }
+        } else if let Ok(buf) = uc.mem_read_as_vec(src_cpu, n) {
             let _ = uc.mem_write(dst_cpu, &buf);
         }
     } else if (ctl & 0x0100_0000) != 0 {
@@ -132,27 +149,49 @@ pub(super) fn composite_de_frame(
         } else {
             0x00
         };
+        let l_len = mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as usize;
         let abmp_sub = (abmp_ctl >> (layer_idx * 8)) & 0xff;
 
         match (fmt_code, abmp_sub) {
             (0x07, 0x86 | 0x82) => {
-                // A1: packed 1-bit MSB-first continuous bitstream tinted with l_def_color (0x00RRGGBB).
-                let bit_len = (lw * lh + 7) / 8;
-                if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
-                    let out_p = ((sr_def << 11) | (sg_def << 5) | sb_def) as u16;
+                // A1: row-padded when l_len == l_stride * lh (bitmaps/shapes), otherwise
+                // continuous MSB-first bitstream (compressed glyph bitmaps like sans32).
+                let row_bytes = (lw + 7) / 8;
+                let row_padded = l_stride >= row_bytes && l_len == l_stride * lh;
+                let out_p = ((sr_def << 11) | (sg_def << 5) | sb_def) as u16;
+                if row_padded {
                     for y in 0..lh {
-                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
-                        let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
-                        for x in 0..lw.min(copy_bytes / 2) {
-                            let bi = y * lw + x;
-                            let set = ((bits[bi >> 3] >> (7 - (bi & 7))) & 1) != 0;
-                            if set {
-                                dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        if let Ok(bits) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, row_bytes) {
+                            let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                            let mut dst_row = uc
+                                .mem_read_as_vec(dst_addr, copy_bytes)
+                                .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            for x in 0..lw.min(copy_bytes / 2) {
+                                let set = ((bits[x >> 3] >> (7 - (x & 7))) & 1) != 0;
+                                if set {
+                                    dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                                }
                             }
+                            let _ = uc.mem_write(dst_addr, &dst_row);
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
+                } else {
+                    let bit_len = (lw * lh + 7) / 8;
+                    if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
+                        for y in 0..lh {
+                            let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                            let mut dst_row = uc
+                                .mem_read_as_vec(dst_addr, copy_bytes)
+                                .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            for x in 0..lw.min(copy_bytes / 2) {
+                                let bi = y * lw + x;
+                                let set = ((bits[bi >> 3] >> (7 - (bi & 7))) & 1) != 0;
+                                if set {
+                                    dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                                }
+                            }
+                            let _ = uc.mem_write(dst_addr, &dst_row);
+                        }
                     }
                 }
             }

@@ -725,3 +725,83 @@ use super::*;
         }
         panic!("did not reach view 76");
     }
+
+    #[test]
+    fn real_firmware_drag_scrolls_language_roller_to_portugues() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let mut reached = false;
+        for _ in 0..200_000 {
+            if session.total_steps >= 165_000_000 {
+                break;
+            }
+            session.step_n(100_000).expect("step_n ok");
+            if session.logs.iter().any(|l| l.contains("view 76 layout finished")) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "expected to reach language_view (view 76)");
+
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start_wfi = s.idle_wfi_hits;
+            let mut last_pump = start_wfi;
+            let mut iters = 0usize;
+            while s.idle_wfi_hits < start_wfi + ms && iters < ms * 10 + 500 {
+                iters += 1;
+                let _ = s.step_n(200_000);
+                if s.stop_reason.is_some() {
+                    break;
+                }
+                if s.idle_wfi_hits >= last_pump + 33 {
+                    last_pump = s.idle_wfi_hits;
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+
+        let (_, seq_before) = session.fb_info();
+        let before = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read view 76 before drag");
+        // Drag the real LVGL language roller upward from (233, 280) to (233, 120).
+        assert!(session.inject_touch_and_pump(233, 280, false));
+        assert!(session.inject_touch_and_pump(233, 280, true));
+        for y in (120u16..=260).rev().step_by(20) {
+            run_ms(&mut session, 30);
+            assert!(session.inject_touch_and_pump(233, y, true));
+        }
+        run_ms(&mut session, 30);
+        assert!(session.inject_touch_and_pump(233, 120, false));
+        run_ms(&mut session, 500);
+
+        let (_, seq_after) = session.fb_info();
+        assert!(
+            seq_after > seq_before,
+            "expected SDMA2 2D strided partial redraws to bump psram_fb_seq ({seq_before} -> {seq_after})"
+        );
+        let after = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read view 76 after drag");
+        let region_diff = |x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+            (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let i = (y * 466 + x) * 4;
+                    before[i..i + 4] != after[i..i + 4]
+                })
+                .count()
+        };
+        // Header localized ("Language" -> "Idioma"), roller scrolled ("English" -> "Português"),
+        // and button localized ("Next" -> "Próximo").
+        assert!(region_diff(180, 320, 40, 85) > 200, "expected header localization diff");
+        assert!(region_diff(120, 346, 140, 320) > 2_000, "expected roller scroll diff");
+        assert!(region_diff(150, 316, 370, 430) > 200, "expected button localization diff");
+    }

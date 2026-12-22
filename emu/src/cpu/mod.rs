@@ -589,46 +589,163 @@ impl EmulatorSession {
         true
     }
 
-    /// Saves CPU context and invokes LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`).
+    /// Saves CPU context and invokes LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`),
+    /// servicing any `DE` / `SDMA2` / `LCDC` hardware IRQs it triggers until it returns.
     pub fn pump_lvgl_task_handler(&mut self) -> bool {
         let Some(fn_addr) = self.hook_state.borrow().profile.lvgl_task_handler_addr else {
             return false;
         };
-        let r0 = self.uc.reg_read(RegisterARM::R0).unwrap_or(0);
-        let r1 = self.uc.reg_read(RegisterARM::R1).unwrap_or(0);
-        let r2 = self.uc.reg_read(RegisterARM::R2).unwrap_or(0);
-        let r3 = self.uc.reg_read(RegisterARM::R3).unwrap_or(0);
-        let sp = self.uc.reg_read(RegisterARM::SP).unwrap_or(0);
-        let lr = self.uc.reg_read(RegisterARM::LR).unwrap_or(0);
-        let pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(0);
-        let ctrl = self.uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
-        let primask = self.uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
-        let (old_steps, old_limit) = {
+        // Wait for any just-entered TIMER0/TE ISR to finish so we pump in clean thread context.
+        for _ in 0..8 {
+            if !self.hook_state.borrow().in_handler {
+                break;
+            }
+            if self.step_n(25_000).is_err() || self.stop_reason.is_some() {
+                break;
+            }
+        }
+        if self.hook_state.borrow().in_handler {
+            return false;
+        }
+        let regs = [
+            RegisterARM::R0,
+            RegisterARM::R1,
+            RegisterARM::R2,
+            RegisterARM::R3,
+            RegisterARM::R4,
+            RegisterARM::R5,
+            RegisterARM::R6,
+            RegisterARM::R7,
+            RegisterARM::R8,
+            RegisterARM::R9,
+            RegisterARM::R10,
+            RegisterARM::R11,
+            RegisterARM::R12,
+            RegisterARM::SP,
+            RegisterARM::LR,
+            RegisterARM::PC,
+            RegisterARM::CPSR,
+            RegisterARM::CONTROL,
+            RegisterARM::PRIMASK,
+            RegisterARM::BASEPRI,
+        ];
+        let saved: Vec<(RegisterARM, u64)> = regs
+            .iter()
+            .map(|&r| (r, self.uc.reg_read(r).unwrap_or(0)))
+            .collect();
+        let (old_steps, old_limit, old_in_handler, old_pending, old_stop) = {
             let mut st = self.hook_state.borrow_mut();
-            let prev = (st.burst_steps, st.burst_limit);
+            let prev = (
+                st.burst_steps,
+                st.burst_limit,
+                st.in_handler,
+                st.pending_exception.take(),
+                st.stop_reason.take(),
+            );
             st.burst_steps = 0;
-            st.burst_limit = 500_000;
+            st.burst_limit = 35_000_000;
+            st.in_handler = false;
             prev
         };
+        let (old_timer0, old_lcdc) = {
+            let mut mm = self.mmio.borrow_mut();
+            let prev = (mm.timer0_irq_pending, mm.lcdc_irq_pending);
+            mm.timer0_irq_pending = false;
+            mm.lcdc_irq_pending = false;
+            prev
+        };
+        let _ = self.uc.reg_write(RegisterARM::PRIMASK, 0);
+        let _ = self.uc.reg_write(RegisterARM::BASEPRI, 0);
         let _ = self.uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1);
-        let ok = self
-            .uc
-            .emu_start(fn_addr | 1, RETURN_SENTINEL, 1_000_000, 200_000)
-            .is_ok();
+        let mut cur_pc = fn_addr | 1;
+        let mut total_budget = 35_000_000usize;
+        let mut exc_iters = 0usize;
+        let mut ok = false;
+        while total_budget > 0 && exc_iters < 8_000 {
+            let _ = self
+                .uc
+                .emu_start(cur_pc | 1, RETURN_SENTINEL, 8_000_000, total_budget);
+            cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(RETURN_SENTINEL);
+            if (cur_pc & !1) == (RETURN_SENTINEL & !1) {
+                ok = true;
+                break;
+            }
+            if self.hook_state.borrow().stop_reason.is_some() {
+                break;
+            }
+            let pending_exc = self.hook_state.borrow_mut().pending_exception.take();
+            if let Some(exc_num) = pending_exc {
+                // Execute hardware IRQs (DE/SDMA2/LCDC) AND PendSV so display_workq (0x1008_0b00)
+                // can actually flush SRAM bands to PSRAM and give disp->flush_sem (0x2ff6_f444).
+                exc_iters += 1;
+                let vtor = self.mmio.borrow().vtor;
+                if let Ok(handler) = enter_exception(&mut self.uc, vtor, exc_num) {
+                    self.hook_state.borrow_mut().in_handler = true;
+                    cur_pc = handler;
+                    total_budget = total_budget.saturating_sub(500);
+                    continue;
+                }
+                break;
+            }
+            if (cur_pc & 0xffff_ffe0) == 0xffff_ffe0 {
+                exc_iters += 1;
+                let lr_val = self.uc.reg_read(RegisterARM::LR).unwrap_or(cur_pc);
+                let exc_ret = if (lr_val & 0xffff_ffe0) == 0xffff_ffe0 { lr_val } else { cur_pc };
+                if let Ok(ret_pc) = handle_exc_return(&mut self.uc, exc_ret) {
+                    self.hook_state.borrow_mut().in_handler = false;
+                    cur_pc = ret_pc;
+                    if (cur_pc & !1) == (RETURN_SENTINEL & !1) {
+                        ok = true;
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            // If a context switch landed in k_cpu_idle() wfi, advance TIMER0/TE once so
+            // any pending workq/ui_service wakes up cleanly instead of spinning forever.
+            let mut insn = [0u8; 2];
+            let was_wfi = self.uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
+                && insn == [0x30, 0xbf];
+            if was_wfi && !self.hook_state.borrow().in_handler {
+                let vtor = {
+                    let mut mm = self.mmio.borrow_mut();
+                    mm.advance_timer(32_000);
+                    mm.regs
+                        .entry(0x4000_c100)
+                        .and_modify(|v| *v |= 0x4)
+                        .or_insert(0x4);
+                    mm.vtor
+                };
+                if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                    self.hook_state.borrow_mut().in_handler = true;
+                    cur_pc = handler;
+                    exc_iters += 1;
+                    total_budget = total_budget.saturating_sub(50_000);
+                    continue;
+                }
+            }
+            total_budget = total_budget.saturating_sub(50_000);
+            if self.hook_state.borrow().burst_steps >= 34_500_000 {
+                break;
+            }
+        }
         {
             let mut st = self.hook_state.borrow_mut();
             st.burst_steps = old_steps;
             st.burst_limit = old_limit;
+            st.in_handler = old_in_handler;
+            st.pending_exception = old_pending;
+            st.stop_reason = old_stop;
         }
-        let _ = self.uc.reg_write(RegisterARM::R0, r0);
-        let _ = self.uc.reg_write(RegisterARM::R1, r1);
-        let _ = self.uc.reg_write(RegisterARM::R2, r2);
-        let _ = self.uc.reg_write(RegisterARM::R3, r3);
-        let _ = self.uc.reg_write(RegisterARM::SP, sp);
-        let _ = self.uc.reg_write(RegisterARM::LR, lr);
-        let _ = self.uc.reg_write(RegisterARM::PC, pc);
-        let _ = self.uc.reg_write(RegisterARM::CONTROL, ctrl);
-        let _ = self.uc.reg_write(RegisterARM::PRIMASK, primask);
+        {
+            let mut mm = self.mmio.borrow_mut();
+            mm.timer0_irq_pending = old_timer0;
+            mm.lcdc_irq_pending = old_lcdc;
+        }
+        for (r, v) in saved {
+            let _ = self.uc.reg_write(r, v);
+        }
         ok
     }
 

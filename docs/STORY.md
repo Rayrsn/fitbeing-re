@@ -286,6 +286,18 @@ The unmodified firmware hit-tested `Next` (`0x3839_37c4`), fired `language_view`
 
 *Figure 11 — Reached live by tapping **`Next`** at `(233, 400)` on `view 76` inside unmodified `v1.0.6` firmware: pixel-accurate `I1` QR code and `A2` anti-aliased typography (`17/17` tests passing).*
 
+### Dragging the Real Language Roller → Live Localization (`English` → `Português`)
+
+When we dragged vertically across the `view 76` roller (`(233, 280) → (233, 120)`), we hit two classic bare-metal emulation bugs and fixed both cleanly:
+1. **`pump_lvgl_task_handler` inherited `PRIMASK=1`/`BASEPRI=0x20` from `k_cpu_idle()` and deferred `PendSV`** — preventing `display_workq` (`0x1008_0b00`) from flushing rendered SRAM bands to PSRAM and signaling `disp->flush_sem` (`0x2ff6_f444`). Letting `PendSV` and `DE`/`SDMA2`/`LCDC` IRQs run natively lets every LVGL frame return cleanly to `RETURN_SENTINEL`.
+2. **`SDMA2` (`0x4007_8200`) bit 24 (`0x0100_0000`) is 2D strided rectangle copy, not solid fill** — registers `0x4007_8c20..0x4007_8c2c` hold `LINE_LENGTH`, `LINE_COUNT`, `SRC_STRIDE`, and `DST_STRIDE` (e.g., `0x2b4 × 0xd1 → 0x3a4`). Previously, partial roller redraws were `memset` to black zeros!
+
+With exact `SDMA2` 2D copy and real `PendSV` + `display_workq` flushing, dragging upward scrolls straight past `Deutsch` / `Français` / `Español` onto **`Português`** and live-localizes the entire screen (`Language` → **`Idioma`**, `Next` → **`Próximo`**, Cyrillic **`Русский`** rendered cleanly).
+
+![Real unmodified v1.0.6 language roller scrolled live to Português](images/12_view76_scrolled_portugues.png)
+
+*Figure 12 — Live drag-scroll on `view 76`: unmodified `v1.0.6` firmware scrolled to **`Português`**, localized header/button to **`Idioma`** / **`Próximo`**, and rendered Cyrillic **`Русский`** via `DE` + `SDMA2` 2D strided partial redraws.*
+
 ---
 
 ## Reproducing the Captures
