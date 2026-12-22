@@ -303,6 +303,74 @@ fn setup_unicorn(
     Ok((uc, mmio, nor))
 }
 
+fn composite_de_frame(
+    uc: &mut Unicorn<()>,
+    mm: &MmioState,
+    wb_addr: u64,
+    wb_stride: u32,
+    fill_pos: u32,
+    fill_size: u32,
+    fill_color: u32,
+) {
+    let stride = if wb_stride == 0 { 466 * 2 } else { wb_stride as usize };
+    let fw = (fill_size & 0xffff) as usize + 1;
+    let fh = ((fill_size >> 16) & 0xffff) as usize + 1;
+    let fx = (fill_pos & 0xffff) as usize;
+    let fy = ((fill_pos >> 16) & 0xffff) as usize;
+    if fill_size != 0 && fw <= 466 && fh <= 466 {
+        let r = ((fill_color >> 16) & 0xff) as u16;
+        let g = ((fill_color >> 8) & 0xff) as u16;
+        let b = (fill_color & 0xff) as u16;
+        let rgb565 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+        let px = rgb565.to_le_bytes();
+        let mut row = vec![0u8; fw * 2];
+        for c in row.chunks_exact_mut(2) {
+            c.copy_from_slice(&px);
+        }
+        for y in 0..fh {
+            let addr = wb_addr + ((fy + y) * stride + fx * 2) as u64;
+            let _ = uc.mem_write(addr, &row);
+        }
+    }
+    // Composite enabled layers l0 (0x4006_c100), l1 (0x4006_c200), l2 (0x4006_c700)
+    for base in [0x4006_c100u64, 0x4006_c200u64, 0x4006_c700u64] {
+        let l_addr = mm.regs.get(&(base + 0x08)).copied().unwrap_or(0);
+        let l_size = mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32;
+        if l_addr == 0 || l_size == 0 {
+            continue;
+        }
+        let l_pos = mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32;
+        let l_stride = mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as usize;
+        let lx = (l_pos & 0xffff) as usize;
+        let ly = ((l_pos >> 16) & 0xffff) as usize;
+        let lw = (l_size & 0xffff) as usize + 1;
+        let lh = ((l_size >> 16) & 0xffff) as usize + 1;
+        if lw == 0 || lh == 0 || lw > 466 || lh > 466 || l_stride == 0 {
+            continue;
+        }
+        let bpp = if l_stride >= lw * 4 { 4 } else { 2 };
+        let copy_bytes = (lw * 2).min(stride);
+        for y in 0..lh {
+            if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, lw * bpp) {
+                let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                if bpp == 2 {
+                    let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
+                } else {
+                    let mut out = vec![0u8; lw * 2];
+                    for x in 0..lw {
+                        let b = src_row[x * 4] as u16;
+                        let g = src_row[x * 4 + 1] as u16;
+                        let r = src_row[x * 4 + 2] as u16;
+                        let p = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                        out[x * 2..x * 2 + 2].copy_from_slice(&p.to_le_bytes());
+                    }
+                    let _ = uc.mem_write(dst_addr, &out[..copy_bytes]);
+                }
+            }
+        }
+    }
+}
+
 fn attach_code_hook(
     uc: &mut Unicorn<'static, ()>,
     state: Rc<RefCell<HookState>>,
@@ -403,6 +471,36 @@ fn attach_code_hook(
                     let _ = uc.emu_stop();
                     return;
                 }
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().de_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                let trig = {
+                    let mut mm = mmio.borrow_mut();
+                    mm.de_irq_pending = false;
+                    mm.de_wb_trigger.take()
+                };
+                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, _ctl)) = trig {
+                    let mm = mmio.borrow();
+                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color);
+                }
+                st.pending_exception = Some(65); // IRQ 49 (de_acts)
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().lcdc_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().lcdc_irq_pending = false;
+                st.pending_exception = Some(59); // IRQ 43 (lcdc_acts)
+                let _ = uc.emu_stop();
+                return;
             }
         }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().pmuadc_irq_pending {

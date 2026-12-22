@@ -20,8 +20,12 @@ pub struct MmioState {
     pub pendsv_pending: bool,
     pub pmuadc_irq_pending: bool,
     pub timer0_irq_pending: bool,
+    pub de_irq_pending: bool,
+    pub lcdc_irq_pending: bool,
+    pub de_wb_trigger: Option<(u64, u32, u32, u32, u32, u32)>,
     pub vtor: u64,
     pub nvic_iser0: u32,
+    pub nvic_iser1: u32,
     pub fb_addr: Option<u64>,
     pub fb_frame_count: usize,
     poll_counts: HashMap<(u64, u64), usize>,
@@ -55,7 +59,7 @@ impl MmioState {
                 0x4000_4208 => self.regs.get(&0x4000_4208).copied().unwrap_or(0),
                 0x4000_420c..=0x4000_423c => 0x0c00,
                 0x4005_c008 => 0x0000_0010,
-                0x4000_c000..=0x4000_cfff => {
+                0x4000_c108 | 0x4000_c128 | 0x4000_c148 => {
                     self.timer_ticks = self.timer_ticks.wrapping_add(64);
                     self.regs
                         .get(&addr)
@@ -64,6 +68,7 @@ impl MmioState {
                         .wrapping_add(self.timer_ticks)
                         & 0xffff_ffff
                 }
+                0x4000_c000..=0x4000_cfff => self.regs.get(&addr).copied().unwrap_or(0),
                 0xe000_e010 => self.regs.get(&addr).copied().unwrap_or(0) | 0x0001_0000,
                 0xe000_e018 => {
                     self.timer_ticks = self.timer_ticks.wrapping_add(64);
@@ -121,7 +126,7 @@ impl MmioState {
     }
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
-        if addr == 0x4000_4208 {
+        if addr == 0x4000_4208 || addr == 0x4006_c30c || addr == 0x4006_4048 {
             let cur = self.regs.get(&addr).copied().unwrap_or(0);
             self.regs.insert(addr, cur & !value);
         } else {
@@ -143,21 +148,49 @@ impl MmioState {
             self.regs.insert(addr, if self.pendsv_pending { 1 << 28 } else { 0 });
         } else if addr == 0xe000_e100 {
             self.nvic_iser0 |= value as u32;
+        } else if addr == 0xe000_e104 {
+            self.nvic_iser1 |= value as u32;
         } else if addr == 0xe000_e180 {
             self.nvic_iser0 &= !(value as u32);
-        } else if (0x4007_0000..0x4009_0000).contains(&addr)
-            && (value & 3) == 0
-            && ((0x3400_0000..0x3480_0000).contains(&value)
-                || (0x3800_0000..0x3880_0000).contains(&value)
-                || (0x2ff0_0000..0x3010_0000).contains(&value))
-        {
+        } else if addr == 0xe000_e184 {
+            self.nvic_iser1 &= !(value as u32);
+        } else if addr == 0x4006_c01c && (value & 1) != 0 {
+            // Actions DE (0x4006_c000) enable/start writeback
+            let wb_addr = self.regs.get(&0x4006_c31c).copied().unwrap_or(0);
+            let wb_stride = self.regs.get(&0x4006_c320).copied().unwrap_or(0) as u32;
+            let fill_pos = self.regs.get(&0x4006_c324).copied().unwrap_or(0) as u32;
+            let fill_size = self.regs.get(&0x4006_c328).copied().unwrap_or(0) as u32;
+            let fill_color = self.regs.get(&0x4006_c32c).copied().unwrap_or(0) as u32;
+            let ctl = self.regs.get(&0x4006_c000).copied().unwrap_or(0) as u32;
+            if wb_addr != 0 {
+                let changed = self.fb_addr != Some(wb_addr);
+                self.fb_addr = Some(wb_addr);
+                self.fb_frame_count += 1;
+                self.de_wb_trigger = Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl));
+                if (changed || self.fb_frame_count <= 5) && self.auto_events.len() < MAX_AUTO_EVENTS {
+                    let l0 = self.regs.get(&0x4006_c108).copied().unwrap_or(0);
+                    let l1 = self.regs.get(&0x4006_c208).copied().unwrap_or(0);
+                    let l2 = self.regs.get(&0x4006_c708).copied().unwrap_or(0);
+                    self.auto_events.push(format!(
+                        "[DE] frame #{} wb=0x{wb_addr:08x} stride=0x{wb_stride:x} fill=0x{fill_size:x} col=0x{fill_color:08x} l0=0x{l0:08x} l1=0x{l1:08x} l2=0x{l2:08x}",
+                        self.fb_frame_count
+                    ));
+                }
+            }
+            // Signal DE writeback complete (sta bit 31 = 0x8000_0000) and pend IRQ 49 (exc 65).
+            self.regs.insert(0x4006_c30c, 0x8000_0000);
+            self.de_irq_pending = true;
+        } else if addr == 0x4006_402c && (value & 0xff) == 0x2c {
+            // LCDC MIPI/QSPI RAMWR -> signal transfer done (sta bit 3 = 0x08) on IRQ 43 (exc 59).
+            let cur = self.regs.get(&0x4006_4048).copied().unwrap_or(0);
+            self.regs.insert(0x4006_4048, cur | 0x08);
+            self.lcdc_irq_pending = true;
+        } else if addr == 0x4006_c31c && value != 0 {
             let changed = self.fb_addr != Some(value);
             self.fb_addr = Some(value);
-            self.fb_frame_count += 1;
             if changed && self.auto_events.len() < MAX_AUTO_EVENTS {
                 self.auto_events.push(format!(
-                    "[DISP] Framebuffer ptr=0x{value:08x} @ mmio 0x{addr:08x} ({})",
-                    describe_addr(addr)
+                    "[DISP] DE wb_addr=0x{value:08x} @ mmio 0x{addr:08x}"
                 ));
             }
         }
@@ -198,9 +231,10 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0x4000_c000..=0x4000_cfff => "WDT/Timers",
         0x4000_e000..=0x4000_efff => "UART/SPI/I2C",
         0x4000_f000..=0x4000_ffff => "SYS/IRQ Ctrl",
+        0x4006_4000..=0x4006_4fff => "LCDC",
         0x4006_8000..=0x4006_8fff => "GPIO",
-        0x4006_c000..=0x4006_cfff => "DMA",
-        0x4007_8000..=0x4007_8fff => "LCD/DE/GPU",
+        0x4006_c000..=0x4006_cfff => "DE (Display Engine)",
+        0x4007_8000..=0x4007_8fff => "GPU/VGLite",
         0x4008_0000..=0x4008_0fff => "DMA2D/VGLite",
         0xe000_e010..=0xe000_e01f => "SysTick",
         0xe000_e100..=0xe000_e4ff => "NVIC",
