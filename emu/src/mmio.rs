@@ -29,6 +29,7 @@ pub struct MmioState {
     pub dma0_irq_pending: Option<u32>,
     pub dma0_spi_trigger: Option<(u32, u32, u32)>,
     pub spi2_reg: u8,
+    pub vglite_submits: usize,
     i2c_xfer_rem: [u32; 2],
     i2c_tx_phase: [u8; 2],
     i2c_slave_addr: [u8; 2],
@@ -120,6 +121,12 @@ impl MmioState {
             let base = match addr {
                 0x4000_0100 => self.regs.get(&addr).copied().unwrap_or(0) | 0x1000_0000,
                 0x4007_0004 => 0x7fff_ffff, // VGLite GPU HW_IDLE = all engines idle
+                0x4007_0010 => {
+                    // VGLite VG_INTR_ACK: read-to-clear event complete flag (set on 0x4007_0504 submit).
+                    let cur = self.regs.get(&0x4007_0010).copied().unwrap_or(0);
+                    self.regs.insert(0x4007_0010, 0);
+                    cur
+                }
                 0x4000_4208 => self.regs.get(&0x4000_4208).copied().unwrap_or(0),
                 0x4000_4214 => {
                     // PMUADC BATADC_DATA (14-bit): scale battery_pct (0..=100) across 3400..=4200 mV
@@ -353,6 +360,12 @@ impl MmioState {
             self.nvic_iser0 &= !(value as u32);
         } else if addr == 0xe000_e184 {
             self.nvic_iser1 &= !(value as u32);
+        } else if addr == 0x4007_0504 && value != 0 {
+            // VGLite VG_CMD_BUFFER_CTRL (0x4007_0500 = addr, 0x4007_0504 = cmd word count/start):
+            // record submission and latch EVENT_COMPLETE (bit 0) on VG_INTR_ACK (0x4007_0010).
+            self.vglite_submits += 1;
+            let cur = self.regs.get(&0x4007_0010).copied().unwrap_or(0);
+            self.regs.insert(0x4007_0010, cur | 0x01);
         } else if addr == 0x4006_c01c && (value & 1) != 0 {
             // Actions DE (0x4006_c000) enable/start writeback
             let wb_addr = self.regs.get(&0x4006_c31c).copied().unwrap_or(0);
@@ -448,8 +461,9 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0x4006_4000..=0x4006_4fff => "LCDC",
         0x4006_8000..=0x4006_8fff => "GPIO",
         0x4006_c000..=0x4006_cfff => "DE (Display Engine)",
+        0x4007_0000..=0x4007_0fff => "VGLite GPU",
         0x4007_8000..=0x4007_8fff => "LCDC_SDMA",
-        0x4008_0000..=0x4008_0fff => "DMA2D/VGLite",
+        0x4008_0000..=0x4008_0fff => "DMA2D/GPU",
         0xe000_e010..=0xe000_e01f => "SysTick",
         0xe000_e100..=0xe000_e4ff => "NVIC",
         0xe000_ed00..=0xe000_ed8f => "SCB (VTOR/ICSR)",
@@ -579,5 +593,18 @@ mod tests {
         // W1C clears DMA_IP bit 5
         mm.write(0, 0x4001_c000, 4, 1 << 5);
         assert_eq!(mm.read(0, 0x4001_c000, 4) & (1 << 5), 0);
+    }
+
+    #[test]
+    fn vglite_submit_latches_and_clears_intr_ack() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        assert_eq!(mm.read(0, 0x4007_0004, 4), 0x7fff_ffff); // HW_IDLE
+        assert_eq!(mm.read(0, 0x4007_0010, 4), 0);
+        mm.write(0, 0x4007_0500, 4, 0x3810_0000); // VG_CMD_BUFFER_ADDR
+        mm.write(0, 0x4007_0504, 4, 16); // VG_CMD_BUFFER_CTRL
+        assert_eq!(mm.vglite_submits, 1);
+        assert_eq!(mm.read(0, 0x4007_0010, 4), 1); // EVENT_COMPLETE
+        assert_eq!(mm.read(0, 0x4007_0010, 4), 0); // read-to-clear
     }
 }
