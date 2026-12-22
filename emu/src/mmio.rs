@@ -125,6 +125,8 @@ impl MmioState {
                     ((mv * 0x0c00) / 3800) as u64 & 0x3fff
                 }
                 0x4000_420c..=0x4000_4210 | 0x4000_4218..=0x4000_423c => 0x0c00,
+                0x4003_0004 => 0x0000_0010, // SPI_2 STA: TX_EMPTY=1, TX_FULL=0, RX_EMPTY=0, BUSY=0
+                0x4003_000c => 0x0000_0033, // SPI_2 RXDAT: virtual LIS2DH12 WHO_AM_I (0x33)
                 0x4004_4014 | 0x4004_8014 => {
                     // I2C_RXDAT: serve virtual slave register byte and auto-increment register ptr.
                     let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
@@ -523,5 +525,13 @@ mod tests {
         mm.write(0, 0x4000_4200, 4, 0x08); // enable ch3 conversion
         assert!(mm.pmuadc_irq_pending);
         assert_eq!(mm.read(0, 0x4000_4208, 4) & 0x08, 0x08);
+    }
+
+    #[test]
+    fn spi2_reports_ready_status_and_lis2dh12_whoami() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        assert_eq!(mm.read(0, 0x4003_0004, 4), 0x10); // TX_EMPTY=1, TX_FULL=0, RX_EMPTY=0, BUSY=0
+        assert_eq!(mm.read(0, 0x4003_000c, 4), 0x33); // LIS2DH12 WHO_AM_I
     }
 }
