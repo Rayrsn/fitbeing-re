@@ -322,6 +322,35 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let _ = uc.reg_write(RegisterARM::R0, res);
             None
         }
+        0x0000_7054 => {
+            // strcat(dst, src)
+            if r0 != 0 && r1 != 0 {
+                let mut dst_end = r0 as u64;
+                let mut b = [0u8; 1];
+                for _ in 0..4096u64 {
+                    if uc.mem_read(dst_end, &mut b).is_err() || b[0] == 0 {
+                        break;
+                    }
+                    dst_end += 1;
+                }
+                let mut src = Vec::new();
+                for i in 0..4096u64 {
+                    if uc.mem_read(r1 as u64 + i, &mut b).is_err() {
+                        break;
+                    }
+                    src.push(b[0]);
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+                if !src.ends_with(&[0]) {
+                    src.push(0);
+                }
+                let _ = uc.mem_write(dst_end, &src);
+            }
+            let _ = uc.reg_write(RegisterARM::R0, r0 as u64);
+            None
+        }
         0x0000_7068 => {
             // memcmp(a, b, n)
             let n = (r2 as usize).min(MAX_MEMSET_LEN);
@@ -370,6 +399,154 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
                 }
             }
             let _ = uc.reg_write(RegisterARM::R0, written);
+            None
+        }
+        0x0000_70b8 => {
+            // sw_blend_argb8888_over_rgb565(dst, src, dst_stride, src_stride, w, h)
+            let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+            let w = read_u32_le(uc, sp) as usize;
+            let h = read_u32_le(uc, sp + 4) as usize;
+            let dst = r0 as u64;
+            let src = r1 as u64;
+            let dst_stride = r2 as usize;
+            let src_stride = r3 as usize;
+            if dst != 0 && src != 0 && w > 0 && h > 0 && w <= 466 && h <= 466 && dst_stride >= w * 2 && src_stride >= w * 4 {
+                for y in 0..h {
+                    let s_addr = src + (y * src_stride) as u64;
+                    let d_addr = dst + (y * dst_stride) as u64;
+                    if let (Ok(s_row), Ok(mut d_row)) = (
+                        uc.mem_read_as_vec(s_addr, w * 4),
+                        uc.mem_read_as_vec(d_addr, w * 2),
+                    ) {
+                        for x in 0..w {
+                            let a = s_row[x * 4 + 3] as u32;
+                            if a == 0 {
+                                continue;
+                            }
+                            let sb = (s_row[x * 4] as u32) >> 3;
+                            let sg = (s_row[x * 4 + 1] as u32) >> 2;
+                            let sr = (s_row[x * 4 + 2] as u32) >> 3;
+                            let out_p = if a == 255 {
+                                ((sr << 11) | (sg << 5) | sb) as u16
+                            } else {
+                                let d = u16::from_le_bytes([d_row[x * 2], d_row[x * 2 + 1]]);
+                                let dr = ((d >> 11) & 0x1f) as u32;
+                                let dg = ((d >> 5) & 0x3f) as u32;
+                                let db = (d & 0x1f) as u32;
+                                let inv = 255 - a;
+                                (((sr * a + dr * inv) / 255) << 11
+                                    | ((sg * a + dg * inv) / 255) << 5
+                                    | ((sb * a + db * inv) / 255)) as u16
+                            };
+                            d_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(d_addr, &d_row);
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
+        }
+        0x0000_70d0 => {
+            // sw_rotate_matrix_init(out_x=r0, out_y=r1, pivot_x=r2, pivot_y=r3,
+            //                       angle_ddeg=sp[0], scale_x=sp[4], scale_y=sp[8], shift=sp[12], mat_ptr=sp[16])
+            let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+            let angle_ddeg = read_u32_le(uc, sp) as i32;
+            let scale_x = read_u32_le(uc, sp + 4) as i32;
+            let scale_y = read_u32_le(uc, sp + 8) as i32;
+            let mat_ptr = read_u32_le(uc, sp + 16) as u64;
+            if mat_ptr != 0 {
+                // Store exact inverse transform parameters for 0x70ec (tag 0x524f5431 "ROT1").
+                let mut buf = [0u8; 24];
+                buf[0..4].copy_from_slice(&0x524f_5431u32.to_le_bytes());
+                buf[4..8].copy_from_slice(&(r2 as i32).to_le_bytes());
+                buf[8..12].copy_from_slice(&(r3 as i32).to_le_bytes());
+                buf[12..16].copy_from_slice(&angle_ddeg.to_le_bytes());
+                buf[16..20].copy_from_slice(&(if scale_x == 0 { 256 } else { scale_x }).to_le_bytes());
+                buf[20..24].copy_from_slice(&(if scale_y == 0 { 256 } else { scale_y }).to_le_bytes());
+                let _ = uc.mem_write(mat_ptr, &buf);
+            }
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
+        }
+        0x0000_70ec => {
+            // sw_blend_argb8888_transform_over_rgb565(dst, src, dst_stride, src_stride,
+            //                                         src_w, src_h, x1, y1, w, h, mat_ptr)
+            let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+            let src_w = read_u32_le(uc, sp) as i32;
+            let src_h = read_u32_le(uc, sp + 4) as i32;
+            let x1 = read_u32_le(uc, sp + 8) as i32;
+            let y1 = read_u32_le(uc, sp + 12) as i32;
+            let w = read_u32_le(uc, sp + 16) as usize;
+            let h = read_u32_le(uc, sp + 20) as usize;
+            let mat_ptr = read_u32_le(uc, sp + 24) as u64;
+            let dst = r0 as u64;
+            let src = r1 as u64;
+            let dst_stride = r2 as usize;
+            let src_stride = r3 as usize;
+            if dst != 0 && src != 0 && mat_ptr != 0 && src_w > 0 && src_h > 0 && w > 0 && h > 0 && w <= 466 && h <= 466 {
+                let mut m = [0u8; 24];
+                if uc.mem_read(mat_ptr, &mut m).is_ok()
+                    && u32::from_le_bytes([m[0], m[1], m[2], m[3]]) == 0x524f_5431
+                {
+                    let px = i32::from_le_bytes([m[4], m[5], m[6], m[7]]) as f64;
+                    let py = i32::from_le_bytes([m[8], m[9], m[10], m[11]]) as f64;
+                    let angle_ddeg = i32::from_le_bytes([m[12], m[13], m[14], m[15]]) as f64;
+                    let sx_scale = i32::from_le_bytes([m[16], m[17], m[18], m[19]]) as f64 / 256.0;
+                    let sy_scale = i32::from_le_bytes([m[20], m[21], m[22], m[23]]) as f64 / 256.0;
+                    let rad = angle_ddeg * std::f64::consts::PI / 1800.0;
+                    let cos_a = rad.cos();
+                    let sin_a = rad.sin();
+                    let src_len = (src_h as usize) * src_stride;
+                    if let Ok(s_buf) = uc.mem_read_as_vec(src, src_len) {
+                        for y in 0..h {
+                            let dy = (y1 + y as i32) as f64 - py;
+                            let d_addr = dst + (y * dst_stride) as u64;
+                            let Ok(mut d_row) = uc.mem_read_as_vec(d_addr, w * 2) else {
+                                continue;
+                            };
+                            let mut changed = false;
+                            for x in 0..w {
+                                let dx = (x1 + x as i32) as f64 - px;
+                                // Inverse rotation into source space around (pivot_x, pivot_y)
+                                let sx = px + (dx * cos_a + dy * sin_a) / sx_scale;
+                                let sy = py + (-dx * sin_a + dy * cos_a) / sy_scale;
+                                let ix = sx.round() as i32;
+                                let iy = sy.round() as i32;
+                                if ix < 0 || ix >= src_w || iy < 0 || iy >= src_h {
+                                    continue;
+                                }
+                                let off = (iy as usize) * src_stride + (ix as usize) * 4;
+                                let a = s_buf[off + 3] as u32;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let sb = (s_buf[off] as u32) >> 3;
+                                let sg = (s_buf[off + 1] as u32) >> 2;
+                                let sr = (s_buf[off + 2] as u32) >> 3;
+                                let out_p = if a == 255 {
+                                    ((sr << 11) | (sg << 5) | sb) as u16
+                                } else {
+                                    let d = u16::from_le_bytes([d_row[x * 2], d_row[x * 2 + 1]]);
+                                    let dr = ((d >> 11) & 0x1f) as u32;
+                                    let dg = ((d >> 5) & 0x3f) as u32;
+                                    let db = (d & 0x1f) as u32;
+                                    let inv = 255 - a;
+                                    (((sr * a + dr * inv) / 255) << 11
+                                        | ((sg * a + dg * inv) / 255) << 5
+                                        | ((sb * a + db * inv) / 255)) as u16
+                                };
+                                d_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                                changed = true;
+                            }
+                            if changed {
+                                let _ = uc.mem_write(d_addr, &d_row);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, 0);
             None
         }
         _ => {

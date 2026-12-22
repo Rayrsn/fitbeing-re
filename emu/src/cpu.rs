@@ -87,6 +87,7 @@ struct HookState {
     display_ready: bool,
     bt_cpu_ready: bool,
     bt_msg_injected: bool,
+    skip_oobe: bool,
     pending_exception: Option<u32>,
 }
 
@@ -359,31 +360,31 @@ fn composite_de_frame(
     let fh = ((fill_size >> 16) & 0xffff) as usize + 1;
     let fx = (fill_pos & 0xffff) as usize;
     let fy = ((fill_pos >> 16) & 0xffff) as usize;
-    // DE_CTL bit 29 (0x2000_0000) = color fill enable.
+    // DE_CTL bit 5 (0x20) = color fill enable (confirmed at 0x101f6f54 / 0x101f727c).
     // On ATS3085S DE, color_fill_pos/size X width is in 32-bit (2x RGB565) word units:
     // e.g. 0x009a_00e8 -> (0xe8 + 1) * 4 = 932 bytes = 466 RGB565 pixels (wb_stride = 0x3a4).
-    if (ctl & (1 << 29)) != 0 && fill_size != 0 && fw * 2 <= 466 && fh <= 466 {
-        let r = ((fill_color >> 16) & 0xff) as u16;
-        let g = ((fill_color >> 8) & 0xff) as u16;
-        let b = (fill_color & 0xff) as u16;
-        let rgb565 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-        let px = rgb565.to_le_bytes();
+    // fill_color is packed RGB565 pair (e.g. 0x1082_1082 = #101010); 0x0000_0000 clears to black.
+    if (ctl & (1 << 5)) != 0 && fill_size != 0 && fw * 2 <= 466 && fh <= 466 {
+        let px_word = fill_color.to_le_bytes();
         let mut row = vec![0u8; fw * 4];
-        for c in row.chunks_exact_mut(2) {
-            c.copy_from_slice(&px);
+        for c in row.chunks_exact_mut(4) {
+            c.copy_from_slice(&px_word);
         }
         for y in 0..fh {
             let addr = wb_addr + ((fy + y) * stride + fx * 4) as u64;
             let _ = uc.mem_write(addr, &row);
         }
     }
-    // DE_CTL bits 25/26/27 (0x02/0x04/0x08 << 24) = l0/l1/l2 enable
+    // DE_CTL bits 25/26/27 (0x02/0x04/0x08 << 24) = l0/l1/l2 enable.
+    // Also handle single-layer direct blit mode (ctl & 0x0e00_0000 == 0, ctl & 0x20 == 0, rt_ctl == 0x80)
+    // where l2 holds a direct source image (e.g. 40x40 RGB565 icon in language_view).
+    let direct_l2 = (ctl & 0x0e00_0000) == 0 && (ctl & (1 << 5)) == 0;
     for (en_bit, base) in [
         (1u32 << 25, 0x4006_c100u64),
         (1u32 << 26, 0x4006_c200u64),
         (1u32 << 27, 0x4006_c700u64),
     ] {
-        if (ctl & en_bit) == 0 {
+        if (ctl & en_bit) == 0 && !(direct_l2 && base == 0x4006_c700) {
             continue;
         }
         let l_raw = mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32;
@@ -545,6 +546,11 @@ fn attach_code_hook(
     nor: Rc<RefCell<Option<NorFlashImage>>>,
 ) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+        if addr == 0x1009_a522 && state.borrow().skip_oobe {
+            // Simulate a paired watch (bindinfo state == 2) so binding_view_init
+            // still runs its setup callbacks and launcher opens dial_ui (view 59) instead of OOBE.
+            let _ = uc.mem_write(0x3800_7bfd, &[2u8]);
+        }
         if addr == 0x1005_646c || addr == 0x1005_6480 {
             // I2C sensor bus wrappers (no physical sensors attached): return 0 so drivers
             // don't trip the 10-error watchdog reboot in 0x1002_4e50.
@@ -1156,6 +1162,10 @@ impl EmulatorSession {
         Ok(())
     }
 
+    pub fn set_skip_oobe(&mut self, skip: bool) {
+        self.hook_state.borrow_mut().skip_oobe = skip;
+    }
+
     pub fn clear_stall(&mut self) {
         self.stop_reason = None;
         self.loop_pc = None;
@@ -1322,11 +1332,13 @@ fn execute_oneshot(
     hard_fault_pc: Option<u64>,
     max_steps: usize,
     capture_fb: bool,
+    skip_oobe: bool,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
     let hook_state = Rc::new(RefCell::new(HookState {
         burst_steps: 0,
         burst_limit: max_steps,
         hard_fault_pc,
+        skip_oobe,
         ..Default::default()
     }));
     attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), nor)?;
@@ -1525,13 +1537,14 @@ fn execute_oneshot(
 
 #[allow(dead_code)]
 pub fn run_boot(ota: &OtaImage, max_steps: usize) -> Result<RunReport> {
-    Ok(run_boot_with_fb(ota, max_steps, false)?.0)
+    Ok(run_boot_with_fb(ota, max_steps, false, false)?.0)
 }
 
 pub fn run_boot_with_fb(
     ota: &OtaImage,
     max_steps: usize,
     capture_fb: bool,
+    skip_oobe: bool,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
     let (mut uc, mmio, nor) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
@@ -1543,7 +1556,7 @@ pub fn run_boot_with_fb(
 
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb)
+    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
@@ -1560,7 +1573,7 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
     }
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    Ok(execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps, false)?.0)
+    Ok(execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false)?.0)
 }
 
 pub fn print_report(report: &RunReport) {
@@ -2127,7 +2140,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // Full cold boot through hl_storage + launcher view 76 (~132M steps)
     fn real_firmware_boots_launcher_and_renders_view_76() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
@@ -2138,49 +2150,79 @@ mod tests {
             return;
         }
         let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
-        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
-        let mut reached_launcher = false;
-        let mut de_frames_after_launcher = 0usize;
-        for _ in 0..8_000 {
-            session.step_n(25_000).expect("step_n ok");
-            if session.stop_reason.is_some() {
-                panic!("faulted at step {}: {:?}", session.total_steps, session.stop_reason);
-            }
-            if !reached_launcher && session.hook_state.borrow().bt_msg_injected {
-                reached_launcher = true;
-            }
-            if reached_launcher {
-                let f = session.mmio.borrow().fb_frame_count;
-                if f > de_frames_after_launcher {
-                    de_frames_after_launcher = f;
-                }
-                if f >= 50 && session.total_steps > 120_000_000 {
-                    break;
-                }
-            }
-        }
-        assert!(reached_launcher, "expected MSG_BT_ENGINE_READY injection -> launcher");
-        let (fb_ptr, fb_seq) = session.fb_info();
-        eprintln!(
-            "LAUNCHER DONE: step={} fb={:?} psram_seq={} de_frames={}",
-            session.total_steps, fb_ptr, fb_seq, de_frames_after_launcher
+        let (report, fb_rgba) =
+            run_boot_with_fb(&ota, 200_000_000, true, false).expect("run_boot_with_fb");
+        assert_eq!(report.fb_addr, Some(0x3813_7040), "expected full 466x466 PSRAM fb");
+        assert!(report.fb_frame_count >= 8, "expected view 76 frame updates, got {}", report.fb_frame_count);
+        let rgba = fb_rgba.expect("expected captured 466x466 RGBA framebuffer");
+        assert_eq!(rgba.len(), 466 * 466 * 4);
+        let px_lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 466 + x) * 4;
+            rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
+        };
+        // Globe icon (top-left of "Language" header, ~x=135..175, y=40..78) must have lit white pixels.
+        let globe_lit = (40..78)
+            .flat_map(|y| (135..175).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 400)
+            .count();
+        assert!(globe_lit > 120, "expected globe icon pixels in language_view header, got {globe_lit}");
+        // Card interior (#101010 = rgb(16,16,16)) around (x=100..140, y=180..250) must be uniform dark grey, not black.
+        let card_fill_px = (180..250)
+            .flat_map(|y| (100..140).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) >= 30 && px_lum(x, y) <= 90)
+            .count();
+        assert!(card_fill_px > 2_000, "expected #101010 card fill via DE_CTL bit 5, got {card_fill_px}");
+        // Selected "English" text rendered via ROM strcat (0x7054) + sans40.font inside card center.
+        let english_lit = (195..255)
+            .flat_map(|y| (160..310).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 400)
+            .count();
+        assert!(english_lit > 600, "expected 'English' text pixels inside language card, got {english_lit}");
+        // Unselected "Deutsch" text rendered in muted grey below "English".
+        let deutsch_lit = (260..310)
+            .flat_map(|y| (150..315).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 120 && px_lum(x, y) < 400)
+            .count();
+        assert!(deutsch_lit > 300, "expected 'Deutsch' text pixels inside language card, got {deutsch_lit}");
+    }
+
+    #[test]
+    fn real_firmware_boots_dial_ui_view_59() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
         );
-        assert!(de_frames_after_launcher >= 10, "expected launcher view 76 to render DE frames");
-        if let Some(addr) = fb_ptr {
-            if let Ok(raw) = session.uc.mem_read_as_vec(addr, 466 * 466 * 2) {
-                let nz = raw.iter().filter(|&&b| b != 0).count();
-                let uniq: std::collections::HashSet<u16> = raw
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                eprintln!("  REAL LAUNCHER FB @ 0x{addr:08x}: non_zero={nz}/{} unique_rgb565={}", raw.len(), uniq.len());
-                let _ = std::fs::write("/tmp/opencode/real_launcher_fb.rgb565", &raw);
-            }
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            eprintln!("skipping real dial_ui test: OTA or NOR dump not present");
+            return;
         }
-        for l in &session.logs {
-            if l.contains("launcher") || l.contains("view 76") || l.contains("view 41") || l.contains("plate") || l.contains("dial") {
-                eprintln!("  LOG: {l}");
-            }
-        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let (report, fb_rgba) =
+            run_boot_with_fb(&ota, 200_000_000, true, true).expect("run_boot_with_fb skip_oobe");
+        assert_eq!(report.fb_addr, Some(0x3813_7040), "expected full 466x466 PSRAM fb");
+        assert!(report.fb_frame_count >= 8, "expected dial_ui frame updates, got {}", report.fb_frame_count);
+        let rgba = fb_rgba.expect("expected captured 466x466 RGBA framebuffer");
+        assert_eq!(rgba.len(), 466 * 466 * 4);
+        let px_lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 466 + x) * 4;
+            rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
+        };
+        // Full chronograph dial should fill the circular watchface with varied colors.
+        let non_black = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] == 255 && (p[0] > 8 || p[1] > 8 || p[2] > 8))
+            .count();
+        assert!(non_black > 140_000, "expected rich CW06G_187_04@LC dial pixels, got {non_black}");
+        // Minute + rose-gold second hands centered at (233, 233) pointing straight up to 12 o'clock.
+        let hand_12_lit = (60..210)
+            .filter(|&y| px_lum(233, y) > 400)
+            .count();
+        assert!(hand_12_lit > 100, "expected vertical 12 o'clock minute/second hand at x=233, got {hand_12_lit}");
+        // Hour hand centered at (233, 233) pointing to 4 o'clock (~120 deg -> dx=+87, dy=+50 -> (320, 283)).
+        let hour_4_lit = (275..295)
+            .flat_map(|y| (300..335).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 350)
+            .count();
+        assert!(hour_4_lit > 80, "expected 4 o'clock hour hand from ROM 0x70d0/0x70ec, got {hour_4_lit}");
     }
 }

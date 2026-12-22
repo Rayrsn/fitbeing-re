@@ -30,6 +30,7 @@ struct KronoEmuApp {
     fb_texture: Option<TextureHandle>,
     last_fb_frame: usize,
     prefer_real_fb: bool,
+    skip_oobe: bool,
     face_mgr: WatchFaceManager,
     face_texture: Option<TextureHandle>,
     last_face_key: (usize, bool, u32, u32),
@@ -52,6 +53,7 @@ impl KronoEmuApp {
     fn new(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<Self> {
         let ota = OtaImage::from_file(&ota_path)?;
         let mut session = EmulatorSession::new(ota)?;
+        session.set_skip_oobe(true);
         session.running = session.boot_ok;
         let face_mgr = WatchFaceManager::discover(&ota_path, explicit_face.as_deref());
         Ok(Self {
@@ -64,6 +66,7 @@ impl KronoEmuApp {
             fb_texture: None,
             last_fb_frame: 0,
             prefer_real_fb: true,
+            skip_oobe: true,
             face_mgr,
             face_texture: None,
             last_face_key: (usize::MAX, false, 99, 99),
@@ -195,6 +198,7 @@ impl KronoEmuApp {
             }
             WatchAction::RebootWatch => {
                 let _ = self.session.reset();
+                self.session.set_skip_oobe(self.skip_oobe);
                 self.session.running = self.session.boot_ok;
                 self.fb_texture = None;
                 self.last_fb_frame = 0;
@@ -921,6 +925,9 @@ impl eframe::App for KronoEmuApp {
                         self.watch_os.hud_active = self.show_hud_overlay;
                     }
                     ui.checkbox(&mut self.prefer_real_fb, "Real FW FB");
+                    if ui.checkbox(&mut self.skip_oobe, "Skip OOBE").changed() {
+                        self.session.set_skip_oobe(self.skip_oobe);
+                    }
                 });
 
                 ui.add_space(8.0);

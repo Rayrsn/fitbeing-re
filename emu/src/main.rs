@@ -37,6 +37,9 @@ enum Commands {
         /// Optional path to save the final 466x466 RGB565 framebuffer as PNG
         #[arg(long)]
         dump_fb: Option<PathBuf>,
+        /// Simulate a paired watch so launcher skips first-boot Language OOBE and opens dial_ui (view 59)
+        #[arg(long, default_value_t = false)]
+        skip_oobe: bool,
     },
     /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
     Call {
@@ -102,6 +105,7 @@ fn main() -> Result<()> {
             ota: path,
             max_steps,
             dump_fb,
+            skip_oobe,
         } => {
             let img = OtaImage::from_file(&path)?;
             let (ok, _) = img.verify();
@@ -110,10 +114,11 @@ fn main() -> Result<()> {
             }
             println!("=== krono-emu Phase 2 Cortex-M4F Virtual Boot ===");
             println!(
-                "  Handing off to Reset_Handler @ 0x{:08x} (SP=0x{:08x}, max_steps={max_steps})",
+                "  Handing off to Reset_Handler @ 0x{:08x} (SP=0x{:08x}, max_steps={max_steps}, skip_oobe={skip_oobe})",
                 img.vectors.reset_handler, img.vectors.initial_sp
             );
-            let (report, fb_rgba) = cpu::run_boot_with_fb(&img, max_steps, dump_fb.is_some())?;
+            let (report, fb_rgba) =
+                cpu::run_boot_with_fb(&img, max_steps, dump_fb.is_some(), skip_oobe)?;
             cpu::print_report(&report);
             if let Some(out_path) = dump_fb {
                 if let Some(rgba) = fb_rgba {
