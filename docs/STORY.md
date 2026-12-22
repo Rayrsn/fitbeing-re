@@ -315,7 +315,12 @@ Even better: multi-view compositing revealed that tapping **`Next`** on `view 76
 
 ![Real unmodified v1.0.6 OOBE Page 1 Welcome screen](images/14_oobe_welcome_page1.png)
 
-*Figure 14 — Unmodified `v1.0.6` OOBE Page 1 (`dot 1 of 3`) displayed accurately at `(0, 0)` right after tapping **`Next`** on `view 76` (`20/20` tests passing).*
+*Figure 14 — Unmodified `v1.0.6` OOBE Page 1 (`dot 1 of 3`) displayed accurately at `(0, 0)` right after tapping **`Next`** on `view 76`.*
+
+### Virtual I2C Slaves, PMUADC Completion & Live Carousel Switching (`view 59` ↔ `view 55`)
+
+- **`9e2d772`** — Added virtual I2C slave responses (`CST816T` `0x15` with live touch regs & `CHIP_ID=0xB5`, `LIS2DH12` `0x18/0x19` with `WHO_AM_I=0x33` & `+1g` Z, `HX3918` `0x44` with ID `0x27`) and immediate `PMUADC_CTL` → pending completion for masked channels (including temperature ch3).
+- Signature-resolved `view_cache_set_focus_view` (`0x100e_fd5c`) and `g_view_cache` (`0x3800_9928`), factored `composite_view_surfaces_rgba` into `display.rs` (shared by GUI and `--dump-fb`), and wired horizontal swipe gestures in `krono-emu ui` to `cycle_carousel_view(±1)` so swiping left from the watchface (`view 59`) switches live to Daily Activity (`view 55`, real `part_42_user.bin` data) (`23/23` tests passing).
 
 ---
 

@@ -523,6 +523,8 @@ use super::*;
         assert_eq!(p.lvgl_task_handler_addr, Some(0x1008_1030));
         assert_eq!(p.lv_crown_rb_addr, Some(0x3800_18e8));
         assert_eq!(p.surface_get_draw_buf_hook, Some(0x1008_4716));
+        assert_eq!(p.view_cache_set_focus_view_addr, Some(0x100e_fd5c));
+        assert_eq!(p.g_view_cache_addr, Some(0x3800_9928));
     }
 
     #[test]
@@ -904,4 +906,51 @@ use super::*;
             composited, dial_rgba,
             "expected active compositor output to match focused view 59 (0x3813_7040), not offscreen preload"
         );
+    }
+
+    #[test]
+    fn real_firmware_carousel_switches_to_activity_view_55() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let w0 = s.idle_wfi_hits;
+        while s.idle_wfi_hits < w0 + 300 && s.stop_reason.is_none() {
+            let _ = s.step_n(200_000);
+        }
+        let (idx, ids) = s.carousel_state().expect("live view_cache carousel state");
+        assert!(ids.contains(&59) && ids.contains(&55), "expected views 59 and 55 in {ids:?}");
+        assert_eq!(ids[idx], 59, "expected watchface view 59 focused initially, got {ids:?} idx={idx}");
+
+        let before = s.read_framebuffer_rgba(466, 466).expect("read view 59");
+        let target = s.cycle_carousel_view(1).expect("cycle carousel right to Activity");
+        assert_eq!(target, 55, "expected view 55 (Daily Activity) after view 59");
+        let after = s.read_framebuffer_rgba(466, 466).expect("read view 55");
+        let diff_px = before
+            .chunks_exact(4)
+            .zip(after.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff_px > 100_000, "expected full screen switch to view 55, got diff_px={diff_px}");
+        // Verify the real green steps arc on the upper-left bezel of Daily Activity (view 55).
+        let green_arc = (65..140)
+            .flat_map(|y| (20..95).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                after[i + 1] > 180 && after[i] < 80
+            })
+            .count();
+        assert!(green_arc > 300, "expected green steps arc pixels on view 55, got {green_arc}");
     }

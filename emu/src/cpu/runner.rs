@@ -187,12 +187,14 @@ fn execute_oneshot(
     let auto_unblocks = std::mem::take(&mut mm.auto_events);
     let fb_addr = mm.psram_fb_addr.or(mm.fb_addr);
     let fb_rgba = if capture_fb {
-        fb_addr.and_then(|addr| {
-            let raw = uc.mem_read_as_vec(addr, 466 * 466 * 2).ok()?;
-            if !raw.iter().any(|&b| b != 0) {
-                return None;
-            }
-            Some(decode_rgb565_to_rgba(&raw, 466, 466))
+        crate::cpu::display::composite_view_surfaces_rgba(&uc, &mm, 466, 466).or_else(|| {
+            fb_addr.and_then(|addr| {
+                let raw = uc.mem_read_as_vec(addr, 466 * 466 * 2).ok()?;
+                if !raw.iter().any(|&b| b != 0) {
+                    return None;
+                }
+                Some(decode_rgb565_to_rgba(&raw, 466, 466))
+            })
         })
     } else {
         None

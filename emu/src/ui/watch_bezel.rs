@@ -313,6 +313,17 @@ impl KronoEmuApp {
                 if !self.screen_long_fired {
                     let w_start = to_watch(start_pos);
                     let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());
+                    if self.prefer_real_fb {
+                        match ev {
+                            crate::watch_os::TouchEvent::SwipeLeft => {
+                                let _ = self.session.cycle_carousel_view(1);
+                            }
+                            crate::watch_os::TouchEvent::SwipeRight => {
+                                let _ = self.session.cycle_carousel_view(-1);
+                            }
+                            _ => {}
+                        }
+                    }
                     let act = self.watch_os.handle_touch_event(ev, &mut self.face_mgr);
                     self.apply_watch_action(act);
                 }

@@ -8,7 +8,7 @@ pub use runner::{print_report, run_boot_with_fb, run_function};
 #[cfg(test)]
 pub use runner::run_boot_with_options;
 
-use display::decode_rgb565_to_rgba;
+use display::{composite_view_surfaces_rgba, decode_rgb565_to_rgba};
 use exc::{enter_exception, handle_exc_return};
 use hooks::{attach_code_hook, attach_intr_hook};
 use profile::FirmwareProfile;
@@ -596,13 +596,10 @@ impl EmulatorSession {
         true
     }
 
-    /// Saves CPU context and invokes LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`),
-    /// servicing any `DE` / `SDMA2` / `LCDC` hardware IRQs it triggers until it returns.
-    pub fn pump_lvgl_task_handler(&mut self) -> bool {
-        let Some(fn_addr) = self.hook_state.borrow().profile.lvgl_task_handler_addr else {
-            return false;
-        };
-        // Wait for any just-entered TIMER0/TE ISR to finish so we pump in clean thread context.
+    /// Saves full CPU context, waits for any in-flight ISR to exit, and invokes a Thumb-2
+    /// firmware function with `(r0, r1)`, servicing `DE`/`SDMA2`/`LCDC`/`PendSV` until return.
+    fn call_thumb_fn(&mut self, fn_addr: u64, r0: u64, r1: u64) -> (bool, u32) {
+        // Wait for any just-entered TIMER0/TE ISR to finish so we call in clean thread context.
         for _ in 0..8 {
             if !self.hook_state.borrow().in_handler {
                 break;
@@ -612,7 +609,7 @@ impl EmulatorSession {
             }
         }
         if self.hook_state.borrow().in_handler {
-            return false;
+            return (false, 0);
         }
         let regs = [
             RegisterARM::R0,
@@ -661,6 +658,8 @@ impl EmulatorSession {
             mm.lcdc_irq_pending = false;
             prev
         };
+        let _ = self.uc.reg_write(RegisterARM::R0, r0);
+        let _ = self.uc.reg_write(RegisterARM::R1, r1);
         let _ = self.uc.reg_write(RegisterARM::PRIMASK, 0);
         let _ = self.uc.reg_write(RegisterARM::BASEPRI, 0);
         let _ = self.uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1);
@@ -682,8 +681,6 @@ impl EmulatorSession {
             }
             let pending_exc = self.hook_state.borrow_mut().pending_exception.take();
             if let Some(exc_num) = pending_exc {
-                // Execute hardware IRQs (DE/SDMA2/LCDC) AND PendSV so display_workq (0x1008_0b00)
-                // can actually flush SRAM bands to PSRAM and give disp->flush_sem (0x2ff6_f444).
                 exc_iters += 1;
                 let vtor = self.mmio.borrow().vtor;
                 if let Ok(handler) = enter_exception(&mut self.uc, vtor, exc_num) {
@@ -709,8 +706,6 @@ impl EmulatorSession {
                 }
                 break;
             }
-            // If a context switch landed in k_cpu_idle() wfi, advance TIMER0/TE once so
-            // any pending workq/ui_service wakes up cleanly instead of spinning forever.
             let mut insn = [0u8; 2];
             let was_wfi = self.uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
                 && insn == [0x30, 0xbf];
@@ -737,6 +732,7 @@ impl EmulatorSession {
                 break;
             }
         }
+        let ret = self.uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
         {
             let mut st = self.hook_state.borrow_mut();
             st.burst_steps = old_steps;
@@ -753,7 +749,18 @@ impl EmulatorSession {
         for (r, v) in saved {
             let _ = self.uc.reg_write(r, v);
         }
-        ok
+        (ok, ret)
+    }
+
+    /// Saves CPU context and invokes LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`),
+    /// servicing any `DE` / `SDMA2` / `LCDC` hardware IRQs it triggers until it returns.
+    pub fn pump_lvgl_task_handler(&mut self) -> bool {
+        let Some(fn_addr) = self.hook_state.borrow().profile.lvgl_task_handler_addr else {
+            return false;
+        };
+        let r0 = self.uc.reg_read(RegisterARM::R0).unwrap_or(0);
+        let r1 = self.uc.reg_read(RegisterARM::R1).unwrap_or(0);
+        self.call_thumb_fn(fn_addr, r0, r1).0
     }
 
     /// Writes a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
@@ -792,6 +799,68 @@ impl EmulatorSession {
         let _ = self.uc.mem_write(slot_addr + 0x14, &slot);
         let _ = self.uc.mem_write(base, &head.wrapping_add(1).to_le_bytes());
         self.pump_lvgl_task_handler()
+    }
+
+    /// Reads `(active_idx, view_ids)` from the firmware's live `g_view_cache` / `view_cache_dsc`
+    /// carousel state (e.g. `[51, 59, 55, 61, 65, 57, 60]` on v1.0.6).
+    pub fn carousel_state(&self) -> Option<(usize, Vec<u16>)> {
+        let vc_addr = self.hook_state.borrow().profile.g_view_cache_addr?;
+        let mut vc = [0u8; 0x1c];
+        self.uc.mem_read(vc_addr, &mut vc).ok()?;
+        let dsc_addr = u32::from_le_bytes([vc[0x0c], vc[0x0d], vc[0x0e], vc[0x0f]]) as u64;
+        if dsc_addr == 0 {
+            return None;
+        }
+        let mut dsc = [0u8; 8];
+        self.uc.mem_read(dsc_addr, &mut dsc).ok()?;
+        let count = dsc[2] as usize;
+        let list_ptr = u32::from_le_bytes([dsc[4], dsc[5], dsc[6], dsc[7]]) as u64;
+        if count == 0 || count > 32 || list_ptr == 0 {
+            return None;
+        }
+        let raw_ids = self.uc.mem_read_as_vec(list_ptr, count * 2).ok()?;
+        let ids: Vec<u16> = raw_ids
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let focus_idx = vc[0x15] as usize;
+        Some((focus_idx.min(ids.len().saturating_sub(1)), ids))
+    }
+
+    /// Calls unmodified firmware's `view_cache_set_focus_view(view_id)` (`0x100e_fd5c` on v1.0.6)
+    /// and lets `ui_service` / `display_workq` settle so the real target view renders at `(0, 0)`.
+    pub fn focus_view(&mut self, view_id: u16) -> bool {
+        let Some(fn_addr) = self
+            .hook_state
+            .borrow()
+            .profile
+            .view_cache_set_focus_view_addr
+        else {
+            return false;
+        };
+        let _ = self.call_thumb_fn(fn_addr, view_id as u64, 0);
+        let w0 = self.idle_wfi_hits;
+        for _ in 0..2_000 {
+            if self.idle_wfi_hits >= w0 + 100 || self.stop_reason.is_some() {
+                break;
+            }
+            let _ = self.step_n(200_000);
+        }
+        self.mmio.borrow_mut().psram_fb_seq += 1;
+        true
+    }
+
+    /// Switches the real firmware carousel left/right by `delta` views relative to the current
+    /// focused view in `g_view_cache` (e.g. watchface `59` <-> Activity `55` <-> Suggestions `51`).
+    pub fn cycle_carousel_view(&mut self, delta: isize) -> Option<u16> {
+        let (cur_idx, ids) = self.carousel_state()?;
+        if ids.is_empty() {
+            return None;
+        }
+        let len = ids.len() as isize;
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+        let target = ids[next_idx];
+        self.focus_view(target).then_some(target)
     }
 
     pub fn clear_stall(&mut self) {
@@ -889,66 +958,20 @@ impl EmulatorSession {
     }
 
     pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {
-        // Prefer real view_cache surface compositing so offscreen preloads (e.g. view 51/67 at
+        // Prefer real view_cache surface compositing so offscreen preloads (e.g. view 51/55 at
         // x=+/-466) never overwrite the active view (e.g. view 59 watchface at x=0) in the UI,
         // and horizontal/vertical slides composite smoothly just like the real AMOLED panel.
-        let tracked = self.mmio.borrow().view_surfaces.clone();
-        if !tracked.is_empty() {
-            let mut visible: Vec<(u8, i32, i32, u64)> = Vec::new();
-            let mut entry = [0u8; 0x24];
-            for (surf, data) in tracked {
-                if surf >= 0x40 && self.uc.mem_read(surf - 0x40, &mut entry).is_ok() {
-                    let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]) as i32;
-                    let y1 = i16::from_le_bytes([entry[0x1a], entry[0x1b]]) as i32;
-                    let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]) as i32;
-                    let y2 = i16::from_le_bytes([entry[0x1e], entry[0x1f]]) as i32;
-                    let focus = entry[0x22];
-                    let valid_rect = (x2 - x1 + 1) == width as i32 && (y2 - y1 + 1) == height as i32;
-                    let intersects = x2 >= 0 && y2 >= 0 && x1 < width as i32 && y1 < height as i32;
-                    if valid_rect && intersects {
-                        visible.push((focus, x1, y1, data));
-                    }
-                }
-            }
-            if !visible.is_empty() {
-                visible.sort_by_key(|&(focus, _, _, _)| focus);
-                let byte_len = width * height * 2;
-                let mut rgb565 = vec![0u8; byte_len];
-                let mut any_nz = false;
-                for (_, ox, oy, data) in visible {
-                    if let Ok(src) = self.uc.mem_read_as_vec(data, byte_len) {
-                        if !src.iter().any(|&b| b != 0) {
-                            continue;
-                        }
-                        any_nz = true;
-                        let sy_start = (-oy).max(0) as usize;
-                        let sy_end = (height as i32 - oy).clamp(0, height as i32) as usize;
-                        let sx_start = (-ox).max(0) as usize;
-                        let sx_end = (width as i32 - ox).clamp(0, width as i32) as usize;
-                        if sx_end <= sx_start || sy_end <= sy_start {
-                            continue;
-                        }
-                        for sy in sy_start..sy_end {
-                            let dy = (sy as i32 + oy) as usize;
-                            let dx = (sx_start as i32 + ox) as usize;
-                            let copy_b = (sx_end - sx_start) * 2;
-                            let s_off = (sy * width + sx_start) * 2;
-                            let d_off = (dy * width + dx) * 2;
-                            rgb565[d_off..d_off + copy_b].copy_from_slice(&src[s_off..s_off + copy_b]);
-                        }
-                    }
-                }
-                if any_nz {
-                    return Some(decode_rgb565_to_rgba(&rgb565, width, height));
-                }
-            }
-        }
-        let fb_addr = {
+        let (composited, fb_addr) = {
             let mm = self.mmio.borrow();
-            mm.psram_fb_addr.or(mm.fb_addr)?
+            (
+                composite_view_surfaces_rgba(&self.uc, &mm, width, height),
+                mm.psram_fb_addr.or(mm.fb_addr),
+            )
         };
-        let byte_len = width * height * 2;
-        let raw = self.uc.mem_read_as_vec(fb_addr, byte_len).ok()?;
+        if let Some(rgba) = composited {
+            return Some(rgba);
+        }
+        let raw = self.uc.mem_read_as_vec(fb_addr?, width * height * 2).ok()?;
         if !raw.iter().any(|&b| b != 0) {
             return None;
         }

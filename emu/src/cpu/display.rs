@@ -393,6 +393,64 @@ pub(super) fn composite_de_frame(
 }
 
 
+pub(super) fn composite_view_surfaces_rgba(
+    uc: &Unicorn<()>,
+    mm: &MmioState,
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    if mm.view_surfaces.is_empty() {
+        return None;
+    }
+    let mut visible: Vec<(u8, i32, i32, u64)> = Vec::new();
+    let mut entry = [0u8; 0x24];
+    for &(surf, data) in &mm.view_surfaces {
+        if surf >= 0x40 && uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+            let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]) as i32;
+            let y1 = i16::from_le_bytes([entry[0x1a], entry[0x1b]]) as i32;
+            let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]) as i32;
+            let y2 = i16::from_le_bytes([entry[0x1e], entry[0x1f]]) as i32;
+            let focus = entry[0x22];
+            let valid_rect = (x2 - x1 + 1) == width as i32 && (y2 - y1 + 1) == height as i32;
+            let intersects = x2 >= 0 && y2 >= 0 && x1 < width as i32 && y1 < height as i32;
+            if valid_rect && intersects {
+                visible.push((focus, x1, y1, data));
+            }
+        }
+    }
+    if visible.is_empty() {
+        return None;
+    }
+    visible.sort_by_key(|&(focus, _, _, _)| focus);
+    let byte_len = width * height * 2;
+    let mut rgb565 = vec![0u8; byte_len];
+    let mut any_nz = false;
+    for (_, ox, oy, data) in visible {
+        if let Ok(src) = uc.mem_read_as_vec(data, byte_len) {
+            if !src.iter().any(|&b| b != 0) {
+                continue;
+            }
+            any_nz = true;
+            let sy_start = (-oy).max(0) as usize;
+            let sy_end = (height as i32 - oy).clamp(0, height as i32) as usize;
+            let sx_start = (-ox).max(0) as usize;
+            let sx_end = (width as i32 - ox).clamp(0, width as i32) as usize;
+            if sx_end <= sx_start || sy_end <= sy_start {
+                continue;
+            }
+            for sy in sy_start..sy_end {
+                let dy = (sy as i32 + oy) as usize;
+                let dx = (sx_start as i32 + ox) as usize;
+                let copy_b = (sx_end - sx_start) * 2;
+                let s_off = (sy * width + sx_start) * 2;
+                let d_off = (dy * width + dx) * 2;
+                rgb565[d_off..d_off + copy_b].copy_from_slice(&src[s_off..s_off + copy_b]);
+            }
+        }
+    }
+    any_nz.then(|| decode_rgb565_to_rgba(&rgb565, width, height))
+}
+
 pub(super) fn decode_rgb565_to_rgba(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; width * height * 4];
     let cx = (width as f32) * 0.5;

@@ -28,6 +28,10 @@ pub(crate) struct FirmwareProfile {
     pub lv_crown_rb_addr: Option<u64>,
     /// Hook inside `surface_get_draw_buf` (`0x1008_4716` on v1.0.6) right after `r0 = buf_ptr`.
     pub surface_get_draw_buf_hook: Option<u64>,
+    /// `view_cache_set_focus_view(u16 view_id)` (`0x100e_fd5c` on v1.0.6).
+    pub view_cache_set_focus_view_addr: Option<u64>,
+    /// Derived `g_view_cache` struct address (`0x3800_9928` on v1.0.6).
+    pub g_view_cache_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -267,6 +271,35 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64 + 0x1e);
 
+        let view_cache_focus_off = find_unique(
+            xip,
+            &[
+                0x70, 0xb5, 0x04, 0x46, 0x20, 0x48, 0x21, 0x49, 0x22, 0x46, 0x08, 0x1a, 0x20,
+                0x49, 0xc0, 0xf3, 0xc7, 0x00, 0x41, 0xea, 0x00, 0x20, 0x1f, 0xa1,
+            ],
+        );
+        let view_cache_set_focus_view_addr = view_cache_focus_off.map(|off| FLASH_BASE + off as u64);
+        let g_view_cache_addr = view_cache_focus_off.and_then(|off| {
+            // Decode `ldr r6, [pc, #imm]` at off+0x26 -> literal holding `g_view_cache` base.
+            if off + 0x28 > xip.len() {
+                return None;
+            }
+            let hw = u16::from_le_bytes([xip[off + 0x26], xip[off + 0x27]]);
+            if (hw & 0xf800) != 0x4800 {
+                return None;
+            }
+            let lit_off = ((off + 0x2a) & !3) + ((hw & 0xff) as usize) * 4;
+            if lit_off + 4 > xip.len() {
+                return None;
+            }
+            Some(u32::from_le_bytes([
+                xip[lit_off],
+                xip[lit_off + 1],
+                xip[lit_off + 2],
+                xip[lit_off + 3],
+            ]) as u64)
+        });
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -280,6 +313,8 @@ impl FirmwareProfile {
             lvgl_task_handler_addr,
             lv_crown_rb_addr,
             surface_get_draw_buf_hook,
+            view_cache_set_focus_view_addr,
+            g_view_cache_addr,
         }
     }
 }
