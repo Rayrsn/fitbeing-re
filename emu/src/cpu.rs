@@ -303,6 +303,38 @@ fn setup_unicorn(
     Ok((uc, mmio, nor))
 }
 
+fn dma_to_cpu_addr(addr: u32) -> u64 {
+    // Inverse of firmware's 0x100ddbf0 SDMA bus alias translation (+0x0400_0000).
+    let a = if (0x1400_0000..0x1800_0000).contains(&addr)
+        || (0x3c00_0000..0x4000_0000).contains(&addr)
+    {
+        addr - 0x0400_0000
+    } else {
+        addr
+    };
+    a as u64
+}
+
+fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst: u32, src: u32, len: u32) {
+    let dst_cpu = dma_to_cpu_addr(dst);
+    let src_cpu = dma_to_cpu_addr(src);
+    let n = (len as usize).min(2 * 1024 * 1024);
+    if dst_cpu == 0 || n == 0 {
+        return;
+    }
+    if (ctl & 0x0100_0000) == 0 && src != 0 {
+        // Memory-to-memory copy (src may be SDMA-aliased PSRAM/NOR).
+        if let Ok(buf) = uc.mem_read_as_vec(src_cpu, n) {
+            let _ = uc.mem_write(dst_cpu, &buf);
+        }
+    } else if (ctl & 0x0100_0000) != 0 {
+        // Solid fill using color registers written at 0x4007_8d00..0x4007_8d08.
+        let c0 = mm.regs.get(&0x4007_8d00).copied().unwrap_or(0) as u32;
+        let fill = vec![(c0 & 0xff) as u8; n];
+        let _ = uc.mem_write(dst_cpu, &fill);
+    }
+}
+
 fn composite_de_frame(
     uc: &mut Unicorn<()>,
     mm: &MmioState,
@@ -311,13 +343,15 @@ fn composite_de_frame(
     fill_pos: u32,
     fill_size: u32,
     fill_color: u32,
+    ctl: u32,
 ) {
     let stride = if wb_stride == 0 { 466 * 2 } else { wb_stride as usize };
     let fw = (fill_size & 0xffff) as usize + 1;
     let fh = ((fill_size >> 16) & 0xffff) as usize + 1;
     let fx = (fill_pos & 0xffff) as usize;
     let fy = ((fill_pos >> 16) & 0xffff) as usize;
-    if fill_size != 0 && fw <= 466 && fh <= 466 {
+    // DE_CTL bit 29 (0x2000_0000) = color fill enable
+    if (ctl & (1 << 29)) != 0 && fill_size != 0 && fw <= 466 && fh <= 466 {
         let r = ((fill_color >> 16) & 0xff) as u16;
         let g = ((fill_color >> 8) & 0xff) as u16;
         let b = (fill_color & 0xff) as u16;
@@ -332,13 +366,21 @@ fn composite_de_frame(
             let _ = uc.mem_write(addr, &row);
         }
     }
-    // Composite enabled layers l0 (0x4006_c100), l1 (0x4006_c200), l2 (0x4006_c700)
-    for base in [0x4006_c100u64, 0x4006_c200u64, 0x4006_c700u64] {
-        let l_addr = mm.regs.get(&(base + 0x08)).copied().unwrap_or(0);
-        let l_size = mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32;
-        if l_addr == 0 || l_size == 0 {
+    // DE_CTL bits 25/26/27 (0x02/0x04/0x08 << 24) = l0/l1/l2 enable
+    for (en_bit, base) in [
+        (1u32 << 25, 0x4006_c100u64),
+        (1u32 << 26, 0x4006_c200u64),
+        (1u32 << 27, 0x4006_c700u64),
+    ] {
+        if (ctl & en_bit) == 0 {
             continue;
         }
+        let l_raw = mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32;
+        let l_size = mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32;
+        if l_raw == 0 || l_size == 0 {
+            continue;
+        }
+        let l_addr = dma_to_cpu_addr(l_raw);
         let l_pos = mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32;
         let l_stride = mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as usize;
         let lx = (l_pos & 0xffff) as usize;
@@ -348,13 +390,50 @@ fn composite_de_frame(
         if lw == 0 || lh == 0 || lw > 466 || lh > 466 || l_stride == 0 {
             continue;
         }
-        let bpp = if l_stride >= lw * 4 { 4 } else { 2 };
+        // Detect bpp: 3 = RGB565A8/ARGB8565 (LV_IMG_CF_TRUE_COLOR_ALPHA), 4 = ARGB8888, 2 = RGB565
+        let bpp = if l_stride >= lw * 4 {
+            4
+        } else if l_stride >= lw * 3 {
+            3
+        } else {
+            2
+        };
         let copy_bytes = (lw * 2).min(stride);
         for y in 0..lh {
             if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, lw * bpp) {
                 let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                 if bpp == 2 {
                     let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
+                } else if bpp == 3 {
+                    // ARGB8565 / RGB565A8: blend over existing dst RGB565 using alpha byte at [x*3 + 2]
+                    let mut dst_row = uc
+                        .mem_read_as_vec(dst_addr, copy_bytes)
+                        .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                    for x in 0..lw.min(copy_bytes / 2) {
+                        let p = u16::from_le_bytes([src_row[x * 3], src_row[x * 3 + 1]]);
+                        let a = src_row[x * 3 + 2] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        if a == 255 {
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&p.to_le_bytes());
+                        } else {
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let sr = ((p >> 11) & 0x1f) as u32;
+                            let sg = ((p >> 5) & 0x3f) as u32;
+                            let sb = (p & 0x1f) as u32;
+                            let dr = ((d >> 11) & 0x1f) as u32;
+                            let dg = ((d >> 5) & 0x3f) as u32;
+                            let db = (d & 0x1f) as u32;
+                            let inv = 255 - a;
+                            let rr = (sr * a + dr * inv) / 255;
+                            let rg = (sg * a + dg * inv) / 255;
+                            let rb = (sb * a + db * inv) / 255;
+                            let out_p = ((rr << 11) | (rg << 5) | rb) as u16;
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                    }
+                    let _ = uc.mem_write(dst_addr, &dst_row);
                 } else {
                     let mut out = vec![0u8; lw * 2];
                     for x in 0..lw {
@@ -473,6 +552,25 @@ fn attach_code_hook(
                 }
             }
         }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().sdma2_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                let trig = {
+                    let mut mm = mmio.borrow_mut();
+                    mm.sdma2_irq_pending = false;
+                    mm.sdma2_trigger.take()
+                };
+                if let Some((ctl, dst, src, len)) = trig {
+                    let mm = mmio.borrow();
+                    execute_sdma2(uc, &mm, ctl, dst, src, len);
+                }
+                st.pending_exception = Some(55); // IRQ 39 (dma2d_lite_acts / SDMA ch2)
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().de_irq_pending {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
@@ -483,9 +581,9 @@ fn attach_code_hook(
                     mm.de_irq_pending = false;
                     mm.de_wb_trigger.take()
                 };
-                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, _ctl)) = trig {
+                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = trig {
                     let mm = mmio.borrow();
-                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color);
+                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
                 }
                 st.pending_exception = Some(65); // IRQ 49 (de_acts)
                 let _ = uc.emu_stop();
@@ -1761,5 +1859,60 @@ mod tests {
             (-4i32) as u32
         );
         assert_eq!(cap.borrow().uploads.len(), 1);
+    }
+
+    #[test]
+    fn real_firmware_renders_zeblaze_welcome_logo_via_rom_lz4_and_de() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            eprintln!("skipping real welcome logo test: OTA or NOR dump not present");
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        for _ in 0..250 {
+            session.step_n(25_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                panic!("faulted at step {}: {:?}", session.total_steps, session.stop_reason);
+            }
+        }
+        assert!(
+            session.mmio.borrow().fb_frame_count >= 4,
+            "expected DE frames including logo blend"
+        );
+        // LZ4-decoded 304x82 ARGB8565 logo lives at PSRAM 0x3802_4640 (SDMA alias 0x3c02_4640).
+        let l2 = session
+            .uc
+            .mem_read_as_vec(0x3802_4640, 304 * 82 * 3)
+            .expect("read decoded logo");
+        let l2_nz = l2.iter().filter(|&&b| b != 0).count();
+        assert_eq!(l2_nz, 40_052, "unexpected LZ4-decoded welcome logo non-zero byte count");
+
+        // DE blended layer 2 over layer 1 into wb1 (0x2ffc_5796), then SDMA2 copied wb1
+        // to the full 466x466 RGB565 framebuffer in PSRAM at 0x3813_7040 (band 2 @ +155*932).
+        let wb1 = session
+            .uc
+            .mem_read_as_vec(0x2ffb_d040, 466 * 155 * 2)
+            .expect("read DE wb1 buffer");
+        let wb1_nz = wb1.iter().filter(|&&b| b != 0).count();
+        assert!(wb1_nz > 10_000, "expected blended logo pixels in wb1, got {wb1_nz}");
+
+        let psram_fb = session
+            .uc
+            .mem_read_as_vec(0x3813_7040, 466 * 466 * 2)
+            .expect("read full 466x466 PSRAM framebuffer");
+        let fb_nz = psram_fb.iter().filter(|&&b| b != 0).count();
+        assert_eq!(fb_nz, wb1_nz, "expected full PSRAM framebuffer to match SDMA2-copied logo pixels");
+
+        // Verify wb0 (0x2ff8_8000) was NOT polluted by disabled DE layers.
+        let wb0 = session
+            .uc
+            .mem_read_as_vec(0x2ff8_8000, 466 * 155 * 2)
+            .expect("read DE wb0 buffer");
+        let wb0_nz = wb0.iter().filter(|&&b| b != 0).count();
+        assert_eq!(wb0_nz, 0, "expected wb0 clear band to remain black when DE_CTL layer bits are 0");
     }
 }

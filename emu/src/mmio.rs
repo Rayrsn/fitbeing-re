@@ -22,6 +22,8 @@ pub struct MmioState {
     pub timer0_irq_pending: bool,
     pub de_irq_pending: bool,
     pub lcdc_irq_pending: bool,
+    pub sdma2_irq_pending: bool,
+    pub sdma2_trigger: Option<(u32, u32, u32, u32)>,
     pub de_wb_trigger: Option<(u64, u32, u32, u32, u32, u32)>,
     pub vtor: u64,
     pub nvic_iser0: u32,
@@ -56,6 +58,7 @@ impl MmioState {
         } else {
             let base = match addr {
                 0x4000_0100 => self.regs.get(&addr).copied().unwrap_or(0) | 0x1000_0000,
+                0x4007_0004 => 0x7fff_ffff, // VGLite GPU HW_IDLE = all engines idle
                 0x4000_4208 => self.regs.get(&0x4000_4208).copied().unwrap_or(0),
                 0x4000_420c..=0x4000_423c => 0x0c00,
                 0x4005_c008 => 0x0000_0010,
@@ -126,7 +129,7 @@ impl MmioState {
     }
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
-        if addr == 0x4000_4208 || addr == 0x4006_c30c || addr == 0x4006_4048 {
+        if addr == 0x4000_4208 || addr == 0x4006_c30c || addr == 0x4006_4048 || addr == 0x4007_8004 {
             let cur = self.regs.get(&addr).copied().unwrap_or(0);
             self.regs.insert(addr, cur & !value);
         } else {
@@ -180,11 +183,24 @@ impl MmioState {
             // Signal DE writeback complete (sta bit 31 = 0x8000_0000) and pend IRQ 49 (exc 65).
             self.regs.insert(0x4006_c30c, 0x8000_0000);
             self.de_irq_pending = true;
-        } else if addr == 0x4006_402c && (value & 0xff) == 0x2c {
-            // LCDC MIPI/QSPI RAMWR -> signal transfer done (sta bit 3 = 0x08) on IRQ 43 (exc 59).
+        } else if addr == 0x4007_8104 && (value & 1) != 0 {
+            // LCDC_SDMA (0x4007_8100): transfer completes immediately -> clear START (0x4007_8104 = 0)
+            // and raise LCDC transfer-complete IRQ 43 (bit 3 = 0x08 on 0x4006_4048, NOT TE bit 5).
+            self.regs.insert(0x4007_8104, 0);
             let cur = self.regs.get(&0x4006_4048).copied().unwrap_or(0);
             self.regs.insert(0x4006_4048, cur | 0x08);
             self.lcdc_irq_pending = true;
+        } else if addr == 0x4007_8204 && (value & 1) != 0 {
+            // SDMA ch2 (dma2d_lite_acts @ 0x4007_8200): SADDR=0x4007_8208, DADDR=0x4007_8210, BC=0x4007_8218.
+            let ctl = self.regs.get(&0x4007_8200).copied().unwrap_or(0) as u32;
+            let src = self.regs.get(&0x4007_8208).copied().unwrap_or(0) as u32;
+            let dst = self.regs.get(&0x4007_8210).copied().unwrap_or(0) as u32;
+            let len = self.regs.get(&0x4007_8218).copied().unwrap_or(0) as u32;
+            self.regs.insert(0x4007_8204, 0);
+            let cur = self.regs.get(&0x4007_8004).copied().unwrap_or(0);
+            self.regs.insert(0x4007_8004, cur | 0x02);
+            self.sdma2_trigger = Some((ctl, dst, src, len));
+            self.sdma2_irq_pending = true;
         } else if addr == 0x4006_c31c && value != 0 {
             let changed = self.fb_addr != Some(value);
             self.fb_addr = Some(value);
@@ -234,7 +250,7 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0x4006_4000..=0x4006_4fff => "LCDC",
         0x4006_8000..=0x4006_8fff => "GPIO",
         0x4006_c000..=0x4006_cfff => "DE (Display Engine)",
-        0x4007_8000..=0x4007_8fff => "GPU/VGLite",
+        0x4007_8000..=0x4007_8fff => "LCDC_SDMA",
         0x4008_0000..=0x4008_0fff => "DMA2D/VGLite",
         0xe000_e010..=0xe000_e01f => "SysTick",
         0xe000_e100..=0xe000_e4ff => "NVIC",

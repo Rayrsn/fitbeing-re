@@ -156,6 +156,67 @@ fn format_cbvprintf(uc: &Unicorn<()>, fmt_addr: u64, va_ptr: u64) -> String {
     out.trim_end_matches(['\r', '\n']).to_string()
 }
 
+/// Raw LZ4 block decompressor matching Actions Mask ROM slot `0x0000_7090`
+/// (`LZ4_decompress_safe(src, dst, src_len, dst_cap)`).
+fn lz4_decompress_block(src: &[u8], dst_cap: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(dst_cap);
+    let mut i = 0usize;
+    while i < src.len() {
+        let tok = src[i];
+        i += 1;
+
+        let mut lit_len = (tok >> 4) as usize;
+        if lit_len == 15 {
+            while i < src.len() {
+                let b = src[i];
+                i += 1;
+                lit_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if i + lit_len > src.len() {
+            return None;
+        }
+        let copy_lit = lit_len.min(dst_cap.saturating_sub(out.len()));
+        out.extend_from_slice(&src[i..i + copy_lit]);
+        i += lit_len;
+        if out.len() >= dst_cap || i >= src.len() {
+            break;
+        }
+
+        if i + 2 > src.len() {
+            return None;
+        }
+        let off = (src[i] as usize) | ((src[i + 1] as usize) << 8);
+        i += 2;
+        if off == 0 || off > out.len() {
+            return None;
+        }
+
+        let mut match_len = (tok & 0x0f) as usize + 4;
+        if match_len == 19 {
+            while i < src.len() {
+                let b = src[i];
+                i += 1;
+                match_len += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        for _ in 0..match_len {
+            if out.len() >= dst_cap {
+                break;
+            }
+            let b = out[out.len() - off];
+            out.push(b);
+        }
+    }
+    Some(out)
+}
+
 /// Executes a virtual Mask ROM stub when PC enters `ROM_STUB_BASE..ROM_STUB_END`.
 pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
     let slot_addr = ROM_TABLE_BASE + (stub_addr - ROM_STUB_BASE);
@@ -294,6 +355,22 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let msg = format_cbvprintf(uc, r2 as u64, r3 as u64);
             let _ = uc.reg_write(RegisterARM::R0, msg.len() as u64);
             Some(format!("[ZEPHYR] {msg}"))
+        }
+        0x0000_7090 => {
+            // Actions Mask ROM LZ4_decompress_safe(src, dst, src_len, dst_cap)
+            let src_len = (r2 as usize).min(MAX_MEMSET_LEN);
+            let dst_cap = (r3 as usize).min(MAX_MEMSET_LEN);
+            let mut written = 0u64;
+            if r0 != 0 && r1 != 0 && src_len > 0 && dst_cap > 0 {
+                if let Ok(src) = uc.mem_read_as_vec(r0 as u64, src_len) {
+                    if let Some(dec) = lz4_decompress_block(&src, dst_cap) {
+                        written = dec.len() as u64;
+                        let _ = uc.mem_write(r1 as u64, &dec);
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, written);
+            None
         }
         _ => {
             let _ = uc.reg_write(RegisterARM::R0, 0);
