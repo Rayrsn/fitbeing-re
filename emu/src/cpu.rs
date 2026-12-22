@@ -1,4 +1,4 @@
-use crate::flash::{Slot, VirtualFlash};
+use crate::flash::{NorFlashImage, Slot, VirtualFlash, NOR_FW0_SYS_OFFSET};
 use crate::mmio::{describe_addr, MmioAccess, MmioState};
 use crate::ota::{OtaImage, FLASH_BASE, SRAM_BASE, VTOR_ADDR};
 use crate::rom::{
@@ -15,6 +15,8 @@ use unicorn_engine::{RegisterARM, Unicorn};
 const ALIAS1_BASE: u64 = 0x0100_0000;
 const ALIAS1_SIZE: u64 = 1024 * 1024;
 const FLASH_SIZE: u64 = 4 * 1024 * 1024;
+const NOR_XIP_BASE: u64 = 0x1200_0000;
+const NOR_XIP_SIZE: u64 = 16 * 1024 * 1024;
 const SRAM_SIZE: u64 = 2 * 1024 * 1024;
 const PSRAM_UNCACHED_BASE: u64 = 0x3400_0000;
 const PSRAM_UNCACHED_SIZE: u64 = 8 * 1024 * 1024;
@@ -209,7 +211,13 @@ fn handle_exc_return(uc: &mut Unicorn<()>, exc_ret: u64) -> Result<u64> {
     Ok(ret_pc as u64)
 }
 
-fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<MmioState>>)> {
+fn setup_unicorn(
+    ota: &OtaImage,
+) -> Result<(
+    Unicorn<'static, ()>,
+    Rc<RefCell<MmioState>>,
+    Rc<RefCell<Option<NorFlashImage>>>,
+)> {
     let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS)
         .map_err(|e| anyhow!("failed to create Unicorn ARM Cortex-M4F: {e:?}"))?;
 
@@ -277,16 +285,32 @@ fn setup_unicorn(ota: &OtaImage) -> Result<(Unicorn<'static, ()>, Rc<RefCell<Mmi
     )
     .map_err(|e| anyhow!("mmio_map SCS failed: {e:?}"))?;
 
-    Ok((uc, mmio))
+    let nor = Rc::new(RefCell::new(NorFlashImage::load_default(ota)));
+    if let Some(ref img) = *nor.borrow() {
+        // Map full 16 MiB SPI NOR XIP window at 0x1200_0000..0x1300_0000 (slot=7 mapping).
+        uc.mem_map(NOR_XIP_BASE, NOR_XIP_SIZE, Prot::READ | Prot::WRITE)
+            .map_err(|e| anyhow!("mem_map NOR XIP failed: {e:?}"))?;
+        uc.mem_write(NOR_XIP_BASE, &img.data)
+            .map_err(|e| anyhow!("mem_write NOR XIP failed: {e:?}"))?;
+        // Place ACPT partition table at the top of virtual PSRAM (0x387f_f000, outside .ramfunc/.bss)
+        // and populate the bootloader handoff words read by 0x1017d4e4 / 0x100d6b28.
+        let tbl_addr: u32 = 0x387f_f000;
+        let _ = uc.mem_write(tbl_addr as u64, img.part_table_bytes());
+        let _ = uc.mem_write(0x2ff6_0004, &tbl_addr.to_le_bytes());
+        let _ = uc.mem_write(0x2ff6_0008, &NOR_FW0_SYS_OFFSET.to_le_bytes());
+    }
+
+    Ok((uc, mmio, nor))
 }
 
 fn attach_code_hook(
     uc: &mut Unicorn<'static, ()>,
     state: Rc<RefCell<HookState>>,
     mmio: Rc<RefCell<MmioState>>,
+    nor: Rc<RefCell<Option<NorFlashImage>>>,
 ) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-        if addr == 0x100f_7524 {
+        if addr == 0x100f_7524 && nor.borrow().is_none() {
             let _ = uc.reg_write(RegisterARM::R0, 0);
             let mut st = state.borrow_mut();
             st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
@@ -298,8 +322,10 @@ fn attach_code_hook(
         } else if (SPINOR_STUB_BASE..SPINOR_STUB_END).contains(&addr)
             && (addr - SPINOR_STUB_BASE) % 4 == 0
         {
-            let msg = handle_spinor_stub(uc, addr);
-            state.borrow_mut().rom_calls.push(msg);
+            let mut nor_ref = nor.borrow_mut();
+            if let Some(msg) = handle_spinor_stub(uc, addr, nor_ref.as_mut()) {
+                state.borrow_mut().rom_calls.push(msg);
+            }
         }
 
         let mut st = state.borrow_mut();
@@ -491,7 +517,13 @@ impl EmulatorSession {
             }
         };
 
-        let (mut uc, mmio) = setup_unicorn(&ota)?;
+        let (mut uc, mmio, nor) = setup_unicorn(&ota)?;
+        if let Some(ref img) = *nor.borrow() {
+            logs.push(format!(
+                "[FLASH] Mounted real 16 MiB SPI NOR dump ({} partitions)",
+                img.loaded_parts.len()
+            ));
+        }
         uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
             .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
         uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)
@@ -505,7 +537,7 @@ impl EmulatorSession {
             hard_fault_pc: Some(hf),
             ..Default::default()
         }));
-        attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio))?;
+        attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), Rc::clone(&nor))?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
         logs.push(format!(
@@ -908,6 +940,7 @@ impl EmulatorSession {
 fn execute_oneshot(
     mut uc: Unicorn<'static, ()>,
     mmio: Rc<RefCell<MmioState>>,
+    nor: Rc<RefCell<Option<NorFlashImage>>>,
     start_pc: u64,
     end_pc: u64,
     hard_fault_pc: Option<u64>,
@@ -919,7 +952,7 @@ fn execute_oneshot(
         hard_fault_pc,
         ..Default::default()
     }));
-    attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio))?;
+    attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), nor)?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
     let mut cur_pc = start_pc;
@@ -1098,7 +1131,7 @@ fn execute_oneshot(
 }
 
 pub fn run_boot(ota: &OtaImage, max_steps: usize) -> Result<RunReport> {
-    let (mut uc, mmio) = setup_unicorn(ota)?;
+    let (mut uc, mmio, nor) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
     uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)
@@ -1108,11 +1141,11 @@ pub fn run_boot(ota: &OtaImage, max_steps: usize) -> Result<RunReport> {
 
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    execute_oneshot(uc, mmio, reset, 0xffff_fffe, Some(hf), max_steps)
+    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
-    let (mut uc, mmio) = setup_unicorn(ota)?;
+    let (mut uc, mmio, nor) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, 0x2ff7_8000)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
     uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1)
@@ -1125,7 +1158,7 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
     }
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    execute_oneshot(uc, mmio, addr, RETURN_SENTINEL, Some(hf), max_steps)
+    execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps)
 }
 
 pub fn print_report(report: &RunReport) {
@@ -1204,7 +1237,11 @@ pub fn print_report(report: &RunReport) {
                     && !l.contains("[os][E][1104]")
             })
             .collect();
-        let skip = filtered.len().saturating_sub(80);
+        let skip = if std::env::var_os("KRONO_FULL_LOG").is_some() {
+            0
+        } else {
+            filtered.len().saturating_sub(80)
+        };
         if skip > 0 {
             println!("    ... ({skip} earlier entries omitted) ...");
         }
@@ -1372,7 +1409,7 @@ mod tests {
         setup: impl FnOnce(&mut Unicorn<'static, ()>),
         cap: Rc<RefCell<WorkerCapture>>,
     ) -> u32 {
-        let (mut uc, _mmio) = setup_unicorn(ota).expect("setup_unicorn");
+        let (mut uc, _mmio, _nor) = setup_unicorn(ota).expect("setup_unicorn");
         uc.mem_write(UPLOAD_STUB, &[0x70, 0x47]).expect("write upload bx lr");
         uc.mem_write(READ_STUB, &[0x70, 0x47]).expect("write read bx lr");
 

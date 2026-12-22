@@ -1,3 +1,4 @@
+use crate::flash::NorFlashImage;
 use anyhow::{anyhow, Result};
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM, Unicorn};
@@ -185,16 +186,22 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             }
             None
         }
-        0x0000_7034 => {
+        0x0000_7034 | 0x0000_7070 => {
             let len = (r2 as usize).min(MAX_MEMSET_LEN);
             if len > 0 {
                 if let Ok(buf) = uc.mem_read_as_vec(r1 as u64, len) {
                     let _ = uc.mem_write(r0 as u64, &buf);
                 }
             }
-            Some(format!(
-                "[ROM] memcpy(dst=0x{r0:08x}, src=0x{r1:08x}, len=0x{r2:x}) lr=0x{lr:08x}"
-            ))
+            if slot_addr == 0x0000_7070 {
+                // `0x7070` is the hot NOR-XIP memcpy path; suppress per-read spam.
+                let _ = uc.reg_write(RegisterARM::R0, r0 as u64);
+                None
+            } else {
+                Some(format!(
+                    "[ROM] memcpy(dst=0x{r0:08x}, src=0x{r1:08x}, len=0x{r2:x}) lr=0x{lr:08x}"
+                ))
+            }
         }
         0x0000_7038 => {
             let target = (r1 & 0xff) as u8;
@@ -254,6 +261,23 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let _ = uc.reg_write(RegisterARM::R0, res);
             None
         }
+        0x0000_7068 => {
+            // memcmp(a, b, n)
+            let n = (r2 as usize).min(MAX_MEMSET_LEN);
+            let mut res: u64 = 0;
+            if n > 0 && r0 != 0 && r1 != 0 {
+                if let (Ok(a), Ok(b)) = (uc.mem_read_as_vec(r0 as u64, n), uc.mem_read_as_vec(r1 as u64, n)) {
+                    for (&x, &y) in a.iter().zip(b.iter()) {
+                        if x != y {
+                            res = (x as i32 - y as i32) as u32 as u64;
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, res);
+            None
+        }
         0x0000_7074 => {
             let val = (r1 & 0xff) as u8;
             let len = (r2 as usize).min(MAX_MEMSET_LEN);
@@ -281,29 +305,82 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
 }
 
 /// Executes a virtual Actions `p_spinor_api` stub when PC enters `SPINOR_STUB_BASE..SPINOR_STUB_END`.
-pub fn handle_spinor_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> String {
+pub fn handle_spinor_stub(
+    uc: &mut Unicorn<()>,
+    stub_addr: u64,
+    nor: Option<&mut NorFlashImage>,
+) -> Option<String> {
     let slot_off = (stub_addr - SPINOR_STUB_BASE) as u32;
     let r0 = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
     let r1 = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
     let r2 = uc.reg_read(RegisterARM::R2).unwrap_or(0) as u32;
-    let _r3 = uc.reg_read(RegisterARM::R3).unwrap_or(0) as u32;
+    let r3 = uc.reg_read(RegisterARM::R3).unwrap_or(0) as u32;
     let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
 
     match slot_off {
         0x08 => {
             let _ = uc.reg_write(RegisterARM::R0, 0x0018_40c8);
-            format!("[ROM-SPINOR] read_chipid(r0=0x{r0:08x}) lr=0x{lr:08x} -> 0x001840c8")
+            Some(format!("[ROM-SPINOR] read_chipid(r0=0x{r0:08x}) lr=0x{lr:08x} -> 0x001840c8"))
         }
         0x0c => {
             let val: u64 = if r1 == 0x35 { 0x02 } else { 0x00 };
             let _ = uc.reg_write(RegisterARM::R0, val);
-            format!("[ROM-SPINOR] read_status(cmd=0x{r1:02x}) -> 0x{val:02x}")
+            None
+        }
+        0x10 => {
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
+        }
+        0x14 => {
+            // p_spinor_api->read(sni, addr, dst, len)
+            if let Some(img) = nor {
+                let len = (r3 as usize).min(MAX_MEMSET_LEN);
+                if len > 0 && r2 != 0 {
+                    let bytes = img.read(r1, len);
+                    let _ = uc.mem_write(r2 as u64, &bytes);
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
+        }
+        0x18 => {
+            // p_spinor_api->write(sni, addr, src, len) — in-memory overlay only
+            if let Some(img) = nor {
+                let len = (r3 as usize).min(MAX_MEMSET_LEN);
+                if len > 0 && r2 != 0 {
+                    if let Ok(buf) = uc.mem_read_as_vec(r2 as u64, len) {
+                        img.write(r1, &buf);
+                        if (r1 as usize) + buf.len() <= img.data.len() {
+                            let _ = uc.mem_write(0x1200_0000 + r1 as u64, &buf);
+                        }
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
+        }
+        0x1c => {
+            // p_spinor_api->erase(sni, addr, len) — in-memory overlay only
+            if let Some(img) = nor {
+                let len = (r2 as usize).min(MAX_MEMSET_LEN);
+                img.erase(r1, len);
+                if (r1 as usize) < img.data.len() {
+                    let eff = len.min(img.data.len() - r1 as usize);
+                    let _ = uc.mem_write(0x1200_0000 + r1 as u64, &vec![0xffu8; eff]);
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            Some(format!("[ROM-SPINOR] erase(off=0x{r1:08x}, len=0x{r2:x}) -> 0"))
+        }
+        0x2c => {
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
         }
         _ => {
             let _ = uc.reg_write(RegisterARM::R0, 0);
-            format!(
+            Some(format!(
                 "[ROM-SPINOR] slot +0x{slot_off:02x}(r0=0x{r0:08x}, r1=0x{r1:08x}, r2=0x{r2:08x}) lr=0x{lr:08x} -> 0"
-            )
+            ))
         }
     }
 }
