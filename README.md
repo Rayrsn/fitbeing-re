@@ -14,6 +14,7 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 | [notes/watch_endpoints.md](notes/watch_endpoints.md) | Live `Btalk 3 GPS` BLE GATT table, Classic BT/SPP profiles, all 262 categorized `protocol_*` endpoints, and watch-related Cloud HTTP APIs |
 | [notes/wire_protocol.md](notes/wire_protocol.md) | Verified Creek BLE wire framing (`0xC1`/`0xC2`/`0xC3`, `CRC-16/CCITT-FALSE` LE), 19 live `cmd_id`s, `protocol_function_table`, installed watch faces, AGPS format, and screen/wrist-raise schema |
 | [notes/cmd_id_table.md](notes/cmd_id_table.md) | Complete **142/143 `CmdId` enum table** extracted from `cmd_id_manager.dart` via `blutter` |
+| [notes/flash_dumper.md](notes/flash_dumper.md) | Minimal `v1.0.6` BLE flash-dumper OTA patch (204-byte diff), `CMD 0x0020`/`0xDB`/`0xDC` wire protocol, `krono-emu` verification, and receiver usage |
 
 ## Mobile App (Krono)
 
@@ -69,6 +70,8 @@ Keys: `1-9` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `o` focus Tools 
 | [scripts/creek_ble.py](scripts/creek_ble.py) | Direct BlueZ D-Bus BLE client: getters, setters (`--dry-run`), `health-realtime`, `health-sync`, `listen`, and safe `upload-file` (`--apply` guard) |
 | [scripts/check_firmware_update.py](scripts/check_firmware_update.py) | Queries FitBeing/Creek firmware upgrade endpoints (`/service-device/v1/upgrade` and `open.creekcould.com/v1/upgrade`) using the recovered `DeviceUpgradeRequestModel` schema |
 | [scripts/cloud_query.py](scripts/cloud_query.py) | Cloud API helper for dials, ephemeris, manuals, user info, timezones, weather search, health data, token refresh, and signed S3 asset downloads |
+| [scripts/build_flash_dumper_ota.py](scripts/build_flash_dumper_ota.py) | Compiles and applies the minimal 204-byte `v1.0.6` BLE SPI-NOR flash-dumper patch and recomputes inner/outer CRCs |
+| [scripts/ble_dump_flash.py](scripts/ble_dump_flash.py) | Read-only BLE receiver for the patched `v1.0.6` dumper (`--part-table`, `--part <id>`, `--stop`, `--parse-part-table`, `--dry-run`) |
 
 ## Quick Summary
 
