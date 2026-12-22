@@ -1,0 +1,521 @@
+use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn step_n_boots_cleanly_past_20m_equivalent_bursts() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let ota = OtaImage::from_file(ota_path).expect("load v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        assert!(session.boot_ok, "expected boot_ok == true");
+
+        for burst in 0..850 {
+            session.step_n(25_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                panic!(
+                    "Emulator faulted at burst {burst}, step {}, pc=0x{:08x}, reason={:?}",
+                    session.total_steps, session.pc, session.stop_reason
+                );
+            }
+        }
+
+        assert_eq!(
+            session.boot_stage,
+            BootStage::DisplayReady,
+            "expected DisplayReady ([GPU] power on), got {:?} after {} steps",
+            session.boot_stage,
+            session.total_steps
+        );
+        assert!(session.stop_reason.is_none());
+        assert!(session.idle_wfi_hits > 0, "expected calm WFI idle ticks after DisplayReady");
+    }
+
+    #[test]
+    fn step_n_survives_long_idle_past_5m_steps() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let ota = OtaImage::from_file(ota_path).expect("load v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        assert!(session.boot_ok);
+
+        let mut bursts = 0usize;
+        while session.total_steps < 6_000_000 && bursts < 50_000 {
+            session.step_n(25_000).expect("step_n ok");
+            bursts += 1;
+            if session.stop_reason.is_some() {
+                panic!(
+                    "Emulator faulted at burst {bursts}, step {}, pc=0x{:08x}, reason={:?}",
+                    session.total_steps, session.pc, session.stop_reason
+                );
+            }
+        }
+
+        assert!(
+            session.total_steps >= 6_000_000,
+            "expected >= 6M steps, got {} after {bursts} bursts",
+            session.total_steps
+        );
+        assert_eq!(session.boot_stage, BootStage::DisplayReady);
+        assert!(session.stop_reason.is_none());
+    }
+
+    const PATCHED_OTA_PATH: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_flashdump.ota");
+    const WORKER_ADDR: u64 = 0x1005_c250;
+    const G_PART_TABLE_PTR: u64 = 0x3801_c9c4;
+    const SPI_FLASH_DEV_PTR: u64 = 0x3801_2af4;
+    const PART_TABLE_BASE: u64 = 0x3805_0000;
+    const FAKE_DEV_ADDR: u64 = 0x3805_1000;
+    const FAKE_API_ADDR: u64 = 0x3805_1040;
+    const UPLOAD_STUB: u64 = 0x2ff8_0000;
+    const READ_STUB: u64 = 0x2ff8_0010;
+
+    fn load_patched_ota() -> Option<OtaImage> {
+        let p = Path::new(PATCHED_OTA_PATH);
+        if !p.exists() {
+            eprintln!("skipping patched worker test: {} not present", p.display());
+            return None;
+        }
+        Some(OtaImage::from_file(p).expect("load patched flashdump ota"))
+    }
+
+    fn write_part_entry(
+        uc: &mut Unicorn<'static, ()>,
+        idx: usize,
+        id: u8,
+        flags: u8,
+        nor_offset: u32,
+        size: u32,
+    ) {
+        let mut entry = [0u8; 0x18];
+        entry[0x09] = id;
+        entry[0x0a] = flags;
+        entry[0x0c..0x10].copy_from_slice(&nor_offset.to_le_bytes());
+        entry[0x10..0x14].copy_from_slice(&size.to_le_bytes());
+        uc.mem_write(PART_TABLE_BASE + 0x10 + (idx as u64) * 0x18, &entry)
+            .expect("write part entry");
+    }
+
+    fn synthetic_flash_byte(off: u32) -> u8 {
+        ((off.wrapping_mul(37)) ^ (off >> 5) ^ 0xA5) as u8
+    }
+
+    #[derive(Default)]
+    struct WorkerCapture {
+        uploads: Vec<(u32, Vec<u8>)>,
+        reads: Vec<(u32, u32, u32)>,
+        upload_limit: Option<usize>,
+        read_error: Option<i32>,
+    }
+
+    fn run_worker_with_mocks(
+        ota: &OtaImage,
+        upload_cb: u32,
+        ctx: u32,
+        op: u32,
+        setup: impl FnOnce(&mut Unicorn<'static, ()>),
+        cap: Rc<RefCell<WorkerCapture>>,
+    ) -> u32 {
+        let (mut uc, _mmio, _nor) = setup_unicorn(ota).expect("setup_unicorn");
+        uc.mem_write(UPLOAD_STUB, &[0x70, 0x47]).expect("write upload bx lr");
+        uc.mem_write(READ_STUB, &[0x70, 0x47]).expect("write read bx lr");
+
+        let cap_hook = Rc::clone(&cap);
+        uc.add_code_hook(UPLOAD_STUB, READ_STUB + 2, move |uc, addr, _size| {
+            if addr == UPLOAD_STUB {
+                let c = uc.reg_read(RegisterARM::R0).unwrap() as u32;
+                let buf_ptr = uc.reg_read(RegisterARM::R1).unwrap();
+                let len = uc.reg_read(RegisterARM::R2).unwrap() as usize;
+                let mut data = vec![0u8; len];
+                uc.mem_read(buf_ptr, &mut data).expect("read upload buf");
+                let mut st = cap_hook.borrow_mut();
+                st.uploads.push((c, data));
+                let ret = if let Some(limit) = st.upload_limit {
+                    if st.uploads.len() >= limit { 0 } else { 1 }
+                } else {
+                    1
+                };
+                uc.reg_write(RegisterARM::R0, ret).expect("set upload ret");
+            } else if addr == READ_STUB {
+                let dev = uc.reg_read(RegisterARM::R0).unwrap() as u32;
+                let off = uc.reg_read(RegisterARM::R1).unwrap() as u32;
+                let dst = uc.reg_read(RegisterARM::R2).unwrap();
+                let len = uc.reg_read(RegisterARM::R3).unwrap() as u32;
+                let mut st = cap_hook.borrow_mut();
+                st.reads.push((dev, off, len));
+                if let Some(err) = st.read_error {
+                    uc.reg_write(RegisterARM::R0, err as u32 as u64)
+                        .expect("set read err");
+                } else {
+                    let bytes: Vec<u8> = (0..len).map(|i| synthetic_flash_byte(off + i)).collect();
+                    uc.mem_write(dst, &bytes).expect("write fake flash read");
+                    uc.reg_write(RegisterARM::R0, 0).expect("set read ok");
+                }
+            }
+        })
+        .expect("add stub hook");
+
+        setup(&mut uc);
+
+        uc.reg_write(RegisterARM::SP, 0x2ff7_8000).expect("SP");
+        uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1).expect("LR");
+        uc.reg_write(RegisterARM::R0, upload_cb as u64).expect("R0");
+        uc.reg_write(RegisterARM::R1, ctx as u64).expect("R1");
+        uc.reg_write(RegisterARM::R2, op as u64).expect("R2");
+        uc.emu_start(WORKER_ADDR | 1, RETURN_SENTINEL, 0, 100_000)
+            .expect("emu_start worker");
+        uc.reg_read(RegisterARM::R0).expect("read return R0") as u32
+    }
+
+    fn install_fake_flash_dev(uc: &mut Unicorn<'static, ()>) {
+        uc.mem_write(SPI_FLASH_DEV_PTR, &(FAKE_DEV_ADDR as u32).to_le_bytes())
+            .expect("write spi_flash dev ptr");
+        uc.mem_write(FAKE_DEV_ADDR + 8, &(FAKE_API_ADDR as u32).to_le_bytes())
+            .expect("write dev->api");
+        uc.mem_write(FAKE_API_ADDR, &((READ_STUB as u32) | 1).to_le_bytes())
+            .expect("write api->read");
+    }
+
+    #[test]
+    fn flash_dump_worker_op0_streams_part_table() {
+        let Some(ota) = load_patched_ota() else { return };
+        let table: Vec<u8> = (0..0x300u32)
+            .map(|i| ((i.wrapping_mul(13)) ^ 0x5A) as u8)
+            .collect();
+        let cap = Rc::new(RefCell::new(WorkerCapture::default()));
+        let rc = run_worker_with_mocks(
+            &ota,
+            (UPLOAD_STUB as u32) | 1,
+            0xdead_beef,
+            0,
+            |uc| {
+                uc.mem_write(PART_TABLE_BASE, &table).expect("write table");
+                uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                    .expect("write g_part_table");
+            },
+            Rc::clone(&cap),
+        );
+        assert_eq!(rc, 0);
+        let st = cap.borrow();
+        let chunk_lens: Vec<usize> = st.uploads.iter().map(|(_, b)| b.len()).collect();
+        assert_eq!(chunk_lens, vec![240, 240, 240, 48]);
+        assert!(st.uploads.iter().all(|(c, _)| *c == 0xdead_beef));
+        let streamed: Vec<u8> = st.uploads.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(streamed, table);
+        assert!(st.reads.is_empty());
+    }
+
+    #[test]
+    fn flash_dump_worker_op10_streams_partition_via_real_lookup() {
+        let Some(ota) = load_patched_ota() else { return };
+        let cap = Rc::new(RefCell::new(WorkerCapture::default()));
+        let rc = run_worker_with_mocks(
+            &ota,
+            (UPLOAD_STUB as u32) | 1,
+            0x1234_5678,
+            10,
+            |uc| {
+                uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                    .expect("write g_part_table");
+                // Set active image address inside mirrored slot 0 entry to exercise real 0x1003b24c match
+                uc.mem_write(0x2ff6_0008, &0x1000_0000u32.to_le_bytes())
+                    .expect("write cur img addr");
+                write_part_entry(uc, 0, 2, 0x00, 0x1000_0000, 0x0020_0000);
+                // Partition 10 (/NOR:A) with flags=0x0f (shared / non-mirrored)
+                write_part_entry(uc, 1, 10, 0x0f, 0x0010_0000, 500);
+                install_fake_flash_dev(uc);
+            },
+            Rc::clone(&cap),
+        );
+        assert_eq!(rc, 0);
+        let st = cap.borrow();
+        assert_eq!(
+            st.reads,
+            vec![
+                (FAKE_DEV_ADDR as u32, 0x0010_0000, 240),
+                (FAKE_DEV_ADDR as u32, 0x0010_00f0, 240),
+                (FAKE_DEV_ADDR as u32, 0x0010_01e0, 20),
+            ]
+        );
+        let chunk_lens: Vec<usize> = st.uploads.iter().map(|(_, b)| b.len()).collect();
+        assert_eq!(chunk_lens, vec![240, 240, 20]);
+        assert!(st.uploads.iter().all(|(c, _)| *c == 0x1234_5678));
+        let streamed: Vec<u8> = st.uploads.iter().flat_map(|(_, b)| b.clone()).collect();
+        let expected: Vec<u8> = (0..500u32).map(|i| synthetic_flash_byte(0x0010_0000 + i)).collect();
+        assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn flash_dump_worker_error_paths_and_patch_a_bytes() {
+        let Some(ota) = load_patched_ota() else { return };
+        let xip = ota.zephyr_xip_bytes();
+        // Patch A instructions preserved in XIP
+        assert_eq!(&xip[0x3dc38..0x3dc3a], &[0x0c, 0x46]); // mov r4, r1
+        assert_eq!(&xip[0x3dc54..0x3dc56], &[0x00, 0xbf]); // nop
+        assert_eq!(&xip[0x3dc56..0x3dc58], &[0xec, 0x61]); // str r4, [r5, #0x1c]
+
+        // Null upload_cb -> -22
+        let cap = Rc::new(RefCell::new(WorkerCapture::default()));
+        assert_eq!(
+            run_worker_with_mocks(&ota, 0, 0, 0, |_| {}, cap),
+            (-22i32) as u32
+        );
+
+        // op=0 with null g_part_table -> -2
+        let cap = Rc::new(RefCell::new(WorkerCapture::default()));
+        assert_eq!(
+            run_worker_with_mocks(&ota, (UPLOAD_STUB as u32) | 1, 0, 0, |_| {}, cap),
+            (-2i32) as u32
+        );
+
+        // op=99 missing partition -> -2
+        let cap = Rc::new(RefCell::new(WorkerCapture::default()));
+        assert_eq!(
+            run_worker_with_mocks(
+                &ota,
+                (UPLOAD_STUB as u32) | 1,
+                0,
+                99,
+                |uc| {
+                    uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                        .expect("write g_part_table");
+                    write_part_entry(uc, 0, 10, 0x0f, 0x0010_0000, 500);
+                },
+                cap,
+            ),
+            (-2i32) as u32
+        );
+
+        // op=10 with null spi_flash dev -> -19
+        let cap = Rc::new(RefCell::new(WorkerCapture::default()));
+        assert_eq!(
+            run_worker_with_mocks(
+                &ota,
+                (UPLOAD_STUB as u32) | 1,
+                0,
+                10,
+                |uc| {
+                    uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                        .expect("write g_part_table");
+                    write_part_entry(uc, 0, 10, 0x0f, 0x0010_0000, 500);
+                },
+                cap,
+            ),
+            (-19i32) as u32
+        );
+
+        // op=10 with flash read error -> -5 and 0 uploads
+        let cap = Rc::new(RefCell::new(WorkerCapture {
+            read_error: Some(-5),
+            ..Default::default()
+        }));
+        assert_eq!(
+            run_worker_with_mocks(
+                &ota,
+                (UPLOAD_STUB as u32) | 1,
+                0,
+                10,
+                |uc| {
+                    uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                        .expect("write g_part_table");
+                    write_part_entry(uc, 0, 10, 0x0f, 0x0010_0000, 500);
+                    install_fake_flash_dev(uc);
+                },
+                Rc::clone(&cap),
+            ),
+            (-5i32) as u32
+        );
+        assert!(cap.borrow().uploads.is_empty());
+
+        // op=10 with upload abort on chunk 2 -> -4 and stops at 2 uploads
+        let cap = Rc::new(RefCell::new(WorkerCapture {
+            upload_limit: Some(2),
+            ..Default::default()
+        }));
+        assert_eq!(
+            run_worker_with_mocks(
+                &ota,
+                (UPLOAD_STUB as u32) | 1,
+                0,
+                10,
+                |uc| {
+                    uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                        .expect("write g_part_table");
+                    write_part_entry(uc, 0, 10, 0x0f, 0x0010_0000, 720);
+                    install_fake_flash_dev(uc);
+                },
+                Rc::clone(&cap),
+            ),
+            (-4i32) as u32
+        );
+        assert_eq!(cap.borrow().uploads.len(), 2);
+
+        // op=0 with upload abort on chunk 1 -> -4
+        let cap = Rc::new(RefCell::new(WorkerCapture {
+            upload_limit: Some(1),
+            ..Default::default()
+        }));
+        assert_eq!(
+            run_worker_with_mocks(
+                &ota,
+                (UPLOAD_STUB as u32) | 1,
+                0,
+                0,
+                |uc| {
+                    uc.mem_write(G_PART_TABLE_PTR, &(PART_TABLE_BASE as u32).to_le_bytes())
+                        .expect("write g_part_table");
+                },
+                Rc::clone(&cap),
+            ),
+            (-4i32) as u32
+        );
+        assert_eq!(cap.borrow().uploads.len(), 1);
+    }
+
+    #[test]
+    fn real_firmware_renders_zeblaze_welcome_logo_via_rom_lz4_and_de() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            eprintln!("skipping real welcome logo test: OTA or NOR dump not present");
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        // Stop right after the 4 initial welcome-logo SDMA2 bands complete (before launcher overwrites them).
+        for _ in 0..250 {
+            session.step_n(25_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                panic!("faulted at step {}: {:?}", session.total_steps, session.stop_reason);
+            }
+            if session.mmio.borrow().psram_fb_seq >= 4 {
+                break;
+            }
+        }
+        assert!(
+            session.mmio.borrow().fb_frame_count >= 4,
+            "expected DE frames including logo blend"
+        );
+        let l2 = session
+            .uc
+            .mem_read_as_vec(0x3802_4640, 304 * 82 * 3)
+            .expect("read decoded logo");
+        let l2_nz = l2.iter().filter(|&&b| b != 0).count();
+        assert_eq!(l2_nz, 40_052, "unexpected LZ4-decoded welcome logo non-zero byte count");
+
+        let wb1 = session
+            .uc
+            .mem_read_as_vec(0x2ffb_d040, 466 * 155 * 2)
+            .expect("read DE wb1 buffer");
+        let wb1_nz = wb1.iter().filter(|&&b| b != 0).count();
+        assert!(wb1_nz > 10_000, "expected blended logo pixels in wb1, got {wb1_nz}");
+
+        let (fb_ptr, fb_seq) = session.fb_info();
+        assert_eq!(fb_ptr, Some(0x3813_7040), "expected full PSRAM framebuffer base");
+        assert!(fb_seq >= 4, "expected all 4 SDMA2 bands copied");
+        let rgba = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read 466x466 RGBA framebuffer");
+        assert_eq!(rgba.len(), 466 * 466 * 4);
+        let lit_px = rgba.chunks_exact(4).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+        assert!(lit_px > 2_000, "expected lit logo pixels in 466x466 RGBA framebuffer, got {lit_px}");
+
+        // Verify wb0 (0x2ff8_8000) was NOT polluted by disabled DE layers.
+        let wb0 = session
+            .uc
+            .mem_read_as_vec(0x2ff8_8000, 466 * 155 * 2)
+            .expect("read DE wb0 buffer");
+        let wb0_nz = wb0.iter().filter(|&&b| b != 0).count();
+        assert_eq!(wb0_nz, 0, "expected wb0 clear band to remain black when DE_CTL layer bits are 0");
+    }
+
+    #[test]
+    fn real_firmware_boots_launcher_and_renders_view_76() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            eprintln!("skipping real launcher test: OTA or NOR dump not present");
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let (report, fb_rgba) =
+            run_boot_with_fb(&ota, 200_000_000, true, false).expect("run_boot_with_fb");
+        assert_eq!(report.fb_addr, Some(0x3813_7040), "expected full 466x466 PSRAM fb");
+        assert!(report.fb_frame_count >= 8, "expected view 76 frame updates, got {}", report.fb_frame_count);
+        let rgba = fb_rgba.expect("expected captured 466x466 RGBA framebuffer");
+        assert_eq!(rgba.len(), 466 * 466 * 4);
+        let px_lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 466 + x) * 4;
+            rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
+        };
+        // Globe icon (top-left of "Language" header, ~x=135..175, y=40..78) must have lit white pixels.
+        let globe_lit = (40..78)
+            .flat_map(|y| (135..175).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 400)
+            .count();
+        assert!(globe_lit > 120, "expected globe icon pixels in language_view header, got {globe_lit}");
+        // Card interior (#101010 = rgb(16,16,16)) around (x=100..140, y=180..250) must be uniform dark grey, not black.
+        let card_fill_px = (180..250)
+            .flat_map(|y| (100..140).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) >= 30 && px_lum(x, y) <= 90)
+            .count();
+        assert!(card_fill_px > 2_000, "expected #101010 card fill via DE_CTL bit 5, got {card_fill_px}");
+        // Selected "English" text rendered via ROM strcat (0x7054) + sans40.font inside card center.
+        let english_lit = (195..255)
+            .flat_map(|y| (160..310).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 400)
+            .count();
+        assert!(english_lit > 600, "expected 'English' text pixels inside language card, got {english_lit}");
+        // Unselected "Deutsch" text rendered in muted grey below "English".
+        let deutsch_lit = (260..310)
+            .flat_map(|y| (150..315).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 120 && px_lum(x, y) < 400)
+            .count();
+        assert!(deutsch_lit > 300, "expected 'Deutsch' text pixels inside language card, got {deutsch_lit}");
+    }
+
+    #[test]
+    fn real_firmware_boots_dial_ui_view_59() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            eprintln!("skipping real dial_ui test: OTA or NOR dump not present");
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let (report, fb_rgba) =
+            run_boot_with_fb(&ota, 200_000_000, true, true).expect("run_boot_with_fb skip_oobe");
+        assert_eq!(report.fb_addr, Some(0x3813_7040), "expected full 466x466 PSRAM fb");
+        assert!(report.fb_frame_count >= 8, "expected dial_ui frame updates, got {}", report.fb_frame_count);
+        let rgba = fb_rgba.expect("expected captured 466x466 RGBA framebuffer");
+        assert_eq!(rgba.len(), 466 * 466 * 4);
+        let px_lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 466 + x) * 4;
+            rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
+        };
+        // Full chronograph dial should fill the circular watchface with varied colors.
+        let non_black = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] == 255 && (p[0] > 8 || p[1] > 8 || p[2] > 8))
+            .count();
+        assert!(non_black > 140_000, "expected rich CW06G_187_04@LC dial pixels, got {non_black}");
+        // Minute + rose-gold second hands centered at (233, 233) pointing straight up to 12 o'clock.
+        let hand_12_lit = (60..210)
+            .filter(|&y| px_lum(233, y) > 400)
+            .count();
+        assert!(hand_12_lit > 100, "expected vertical 12 o'clock minute/second hand at x=233, got {hand_12_lit}");
+        // Hour hand centered at (233, 233) pointing to 4 o'clock (~120 deg -> dx=+87, dy=+50 -> (320, 283)).
+        let hour_4_lit = (275..295)
+            .flat_map(|y| (300..335).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 350)
+            .count();
+        assert!(hour_4_lit > 80, "expected 4 o'clock hour hand from ROM 0x70d0/0x70ec, got {hour_4_lit}");
+    }

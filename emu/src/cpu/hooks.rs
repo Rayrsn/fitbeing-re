@@ -1,0 +1,293 @@
+use super::display::{composite_de_frame, dma_to_cpu_addr, execute_sdma2};
+use super::exc::in_it_block;
+use super::{HookState, CPU_SPIN_THRESHOLD, MMIO_POLL_THRESHOLD};
+use crate::flash::NorFlashImage;
+use crate::mmio::MmioState;
+use crate::rom::{
+    handle_rom_stub, handle_spinor_stub, ROM_STUB_BASE, ROM_STUB_END, SPINOR_STUB_BASE,
+    SPINOR_STUB_END,
+};
+use anyhow::{anyhow, Result};
+use std::cell::RefCell;
+use std::rc::Rc;
+use unicorn_engine::{RegisterARM, Unicorn};
+
+pub(super) fn attach_code_hook(
+    uc: &mut Unicorn<'static, ()>,
+    state: Rc<RefCell<HookState>>,
+    mmio: Rc<RefCell<MmioState>>,
+    nor: Rc<RefCell<Option<NorFlashImage>>>,
+) -> Result<()> {
+    uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+        if addr == 0x1009_a522 && state.borrow().skip_oobe {
+            // Simulate a paired watch (bindinfo state == 2) so binding_view_init
+            // still runs its setup callbacks and launcher opens dial_ui (view 59) instead of OOBE.
+            let _ = uc.mem_write(0x3800_7bfd, &[2u8]);
+        }
+        if addr == 0x1005_646c || addr == 0x1005_6480 {
+            // I2C sensor bus wrappers (no physical sensors attached): return 0 so drivers
+            // don't trip the 10-error watchdog reboot in 0x1002_4e50.
+            let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            let _ = uc.reg_write(RegisterARM::PC, lr | 1);
+            return;
+        }
+        if addr == 0x100d_c6ca {
+            let _ = uc.reg_write(RegisterARM::PC, 0x100d_c6cf);
+            let mut st = state.borrow_mut();
+            st.bt_cpu_ready = true;
+            st.rom_calls.push(String::from("[EMU] Simulated BT CPU ready (skipped IPC sem)"));
+            return;
+        }
+        if addr == 0x1000_2646 {
+            let inject = {
+                let mut st = state.borrow_mut();
+                if st.bt_cpu_ready && !st.bt_msg_injected && mmio.borrow().psram_fb_seq >= 4 {
+                    st.bt_msg_injected = true;
+                    st.rom_calls.push(String::from("[EMU] Injected MSG_BT_ENGINE_READY (0x1d) -> start launcher"));
+                    true
+                } else {
+                    false
+                }
+            };
+            if inject {
+                let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+                // msg.type = 0x1d (MSG_BT_ENGINE_READY) at [sp + 0x0a]
+                let _ = uc.mem_write(sp + 0x0a, &[0x1du8]);
+                let _ = uc.reg_write(RegisterARM::R0, 1);
+                let _ = uc.reg_write(RegisterARM::PC, 0x1000_2659);
+                return;
+            }
+        }
+        if addr == 0x100f_7524 && nor.borrow().is_none() {
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            let mut st = state.borrow_mut();
+            st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
+        }
+        if (ROM_STUB_BASE..ROM_STUB_END).contains(&addr) && (addr - ROM_STUB_BASE) % 4 == 0 {
+            if let Some(msg) = handle_rom_stub(uc, addr) {
+                state.borrow_mut().rom_calls.push(msg);
+            }
+        } else if (SPINOR_STUB_BASE..SPINOR_STUB_END).contains(&addr)
+            && (addr - SPINOR_STUB_BASE) % 4 == 0
+        {
+            let mut nor_ref = nor.borrow_mut();
+            if let Some(msg) = handle_spinor_stub(uc, addr, nor_ref.as_mut()) {
+                state.borrow_mut().rom_calls.push(msg);
+            }
+        }
+
+        let mut st = state.borrow_mut();
+        st.burst_steps += 1;
+        st.total_steps += 1;
+        let total_steps = st.total_steps;
+        let idx = st.recent_pc_idx;
+        st.recent_pcs[idx] = addr;
+        st.recent_pc_idx = (idx + 1) & 7;
+
+        if let Some(hf) = st.hard_fault_pc {
+            if addr == hf {
+                st.stop_reason = Some(format!("hit HardFault handler @ 0x{addr:08x}"));
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+
+        let (cur_mmio_reads, last_is_timer) = {
+            let mm = mmio.borrow();
+            let is_timer = mm
+                .recent
+                .last()
+                .map(|a| (0x4000_c000..=0x4000_cfff).contains(&a.addr))
+                .unwrap_or(false);
+            (mm.total_reads, is_timer)
+        };
+        let (streak, mmio_reads_in_streak) = {
+            let tr = st.pc_hits.entry(addr).or_default();
+            if tr.streak == 0 || total_steps.saturating_sub(tr.last_step) > 64 {
+                tr.streak = 1;
+                tr.mmio_reads_in_streak = 0;
+                tr.last_mmio_reads = cur_mmio_reads;
+                tr.last_step = total_steps;
+            } else {
+                tr.streak += 1;
+                if cur_mmio_reads > tr.last_mmio_reads && !last_is_timer {
+                    tr.mmio_reads_in_streak += cur_mmio_reads - tr.last_mmio_reads;
+                }
+                tr.last_mmio_reads = cur_mmio_reads;
+                tr.last_step = total_steps;
+            }
+            (tr.streak, tr.mmio_reads_in_streak)
+        };
+        if streak > MMIO_POLL_THRESHOLD && mmio_reads_in_streak > 100 {
+            st.loop_pc = Some((addr, streak));
+            st.stop_reason = Some(format!("MMIO polling loop detected @ 0x{addr:08x} ({streak} hits)"));
+            let _ = uc.emu_stop();
+            return;
+        }
+        if streak > CPU_SPIN_THRESHOLD {
+            st.loop_pc = Some((addr, streak));
+            st.stop_reason = Some(format!("CPU spin loop detected @ 0x{addr:08x} ({streak} hits)"));
+            let _ = uc.emu_stop();
+            return;
+        }
+
+        if st.burst_steps >= st.burst_limit {
+            let _ = uc.emu_stop();
+            return;
+        }
+
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().pendsv_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                // Only enter PendSV if _kernel.ready_q.cache ([_kernel + 0x1c]) is non-NULL
+                let mut cache_ptr = [0u8; 4];
+                let has_next = uc.mem_read(0x3800_a158, &mut cache_ptr).is_ok()
+                    && u32::from_le_bytes(cache_ptr) != 0;
+                mmio.borrow_mut().pendsv_pending = false;
+                if has_next {
+                    st.pending_exception = Some(14);
+                    let _ = uc.emu_stop();
+                    return;
+                }
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().sdma2_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                let trig = {
+                    let mut mm = mmio.borrow_mut();
+                    mm.sdma2_irq_pending = false;
+                    mm.sdma2_trigger.take()
+                };
+                if let Some((ctl, dst, src, len)) = trig {
+                    let (dst_cpu, src_cpu) = {
+                        let mm = mmio.borrow();
+                        execute_sdma2(uc, &mm, ctl, dst, src, len);
+                        (dma_to_cpu_addr(dst), dma_to_cpu_addr(src))
+                    };
+                    // Track full 466x466 RGB565 framebuffer assembled in PSRAM from SRAM DE bands.
+                    let row_bytes = 466 * 2;
+                    let fb_bytes = (466 * 466 * 2) as u64;
+                    if (ctl & 0x0100_0000) == 0
+                        && (0x3800_0000..0x3880_0000).contains(&dst_cpu)
+                        && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+                        && len > 0
+                        && (len as usize) % row_bytes == 0
+                    {
+                        let mut mm = mmio.borrow_mut();
+                        let reset_base = match mm.psram_fb_addr {
+                            None => true,
+                            Some(b) => dst_cpu < b || dst_cpu >= b + fb_bytes,
+                        };
+                        if reset_base {
+                            mm.psram_fb_addr = Some(dst_cpu);
+                        }
+                        mm.psram_fb_seq += 1;
+                    }
+                }
+                st.pending_exception = Some(55); // IRQ 39 (dma2d_lite_acts / SDMA ch2)
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().de_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                let trig = {
+                    let mut mm = mmio.borrow_mut();
+                    mm.de_irq_pending = false;
+                    mm.de_wb_trigger.take()
+                };
+                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = trig {
+                    let mm = mmio.borrow();
+                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
+                }
+                st.pending_exception = Some(65); // IRQ 49 (de_acts)
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().lcdc_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().lcdc_irq_pending = false;
+                st.pending_exception = Some(59); // IRQ 43 (lcdc_acts)
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().pmuadc_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().pmuadc_irq_pending = false;
+                st.pending_exception = Some(67);
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().timer0_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().timer0_irq_pending = false;
+                st.pending_exception = Some(18);
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
+        if !st.in_handler
+            && !st.display_ready
+            && !in_it_block(uc)
+            && total_steps >= 1_850_000
+            && total_steps % 50_000 == 0
+            && (mmio.borrow().nvic_iser0 & (1 << 2)) != 0
+        {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut()
+                    .regs
+                    .entry(0x4000_c100)
+                    .and_modify(|v| *v |= 0x4)
+                    .or_insert(0x4);
+                st.pending_exception = Some(18);
+                let _ = uc.emu_stop();
+            }
+        }
+    })
+    .map_err(|e| anyhow!("add_code_hook failed: {e:?}"))?;
+    Ok(())
+}
+
+pub(super) fn attach_intr_hook(uc: &mut Unicorn<'static, ()>, state: Rc<RefCell<HookState>>) -> Result<()> {
+    uc.add_intr_hook(move |uc, intno| {
+        let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0) as u32;
+        if (pc as u64 & 0xffff_ffe0) == 0xffff_ffe0 {
+            let _ = uc.emu_stop();
+            return;
+        }
+        let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0) as u32;
+        let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0) as u32;
+        let mut st = state.borrow_mut();
+        if st.rom_calls.len() < 256 {
+            st.rom_calls
+                .push(format!("[INTR] intno={intno} pc=0x{pc:08x} sp=0x{sp:08x} lr=0x{lr:08x}"));
+        }
+    })
+    .map_err(|e| anyhow!("add_intr_hook failed: {e:?}"))?;
+    Ok(())
+}
+

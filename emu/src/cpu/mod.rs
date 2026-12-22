@@ -1,0 +1,683 @@
+mod display;
+mod exc;
+mod hooks;
+mod runner;
+
+pub use runner::{print_report, run_boot_with_fb, run_function};
+
+use exc::{enter_exception, handle_exc_return};
+use hooks::{attach_code_hook, attach_intr_hook};
+use crate::flash::{NorFlashImage, Slot, VirtualFlash, NOR_FW0_SYS_OFFSET};
+use crate::mmio::{describe_addr, MmioAccess, MmioState};
+use crate::ota::{OtaImage, FLASH_BASE, SRAM_BASE, VTOR_ADDR};
+use crate::rom::install_virtual_rom;
+use anyhow::{anyhow, Result};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
+use unicorn_engine::{RegisterARM, Unicorn};
+
+const ALIAS1_BASE: u64 = 0x0100_0000;
+const ALIAS1_SIZE: u64 = 1024 * 1024;
+const FLASH_SIZE: u64 = 4 * 1024 * 1024;
+const NOR_XIP_BASE: u64 = 0x1200_0000;
+const NOR_XIP_SIZE: u64 = 16 * 1024 * 1024;
+const SRAM_SIZE: u64 = 2 * 1024 * 1024;
+const PSRAM_UNCACHED_BASE: u64 = 0x3400_0000;
+const PSRAM_UNCACHED_SIZE: u64 = 8 * 1024 * 1024;
+const PSRAM_BASE: u64 = 0x3800_0000;
+const PSRAM_SIZE: u64 = 8 * 1024 * 1024;
+const MMIO_BASE: u64 = 0x4000_0000;
+const MMIO_SIZE: u64 = 1024 * 1024;
+const SCS_BASE: u64 = 0xe000_0000;
+const SCS_SIZE: u64 = 1024 * 1024;
+pub(super) const RETURN_SENTINEL: u64 = 0x103f_fffe;
+pub(super) const MMIO_POLL_THRESHOLD: usize = 5_000;
+pub(super) const CPU_SPIN_THRESHOLD: usize = 500_000;
+const MAX_LOGS: usize = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BootStage {
+    Bootloader,
+    ZephyrInit,
+    KernelReady,
+    DisplayReady,
+    Faulted,
+}
+
+#[derive(Debug)]
+pub struct RunReport {
+    pub steps: usize,
+    pub stop_reason: String,
+    pub r0: u32,
+    pub r1: u32,
+    pub r2: u32,
+    pub r3: u32,
+    pub sp: u32,
+    pub lr: u32,
+    pub pc: u32,
+    pub loop_pc: Option<(u64, usize)>,
+    pub rom_calls: Vec<String>,
+    pub auto_unblocks: Vec<String>,
+    pub recent_pcs: Vec<u64>,
+    pub lr_bytes: Vec<u8>,
+    pub fb_addr: Option<u64>,
+    pub fb_frame_count: usize,
+    pub top_reads: Vec<(u64, usize)>,
+    pub top_writes: Vec<(u64, usize)>,
+    pub recent_mmio: Vec<MmioAccess>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct PcTracker {
+    pub(super) last_step: usize,
+    pub(super) streak: usize,
+    pub(super) mmio_reads_in_streak: usize,
+    pub(super) last_mmio_reads: usize,
+}
+
+#[derive(Default)]
+pub(super) struct HookState {
+    pub(super) burst_steps: usize,
+    pub(super) total_steps: usize,
+    pub(super) burst_limit: usize,
+    pub(super) hard_fault_pc: Option<u64>,
+    pub(super) pc_hits: HashMap<u64, PcTracker>,
+    pub(super) stop_reason: Option<String>,
+    pub(super) loop_pc: Option<(u64, usize)>,
+    pub(super) rom_calls: Vec<String>,
+    pub(super) recent_pcs: [u64; 8],
+    pub(super) recent_pc_idx: usize,
+    pub(super) in_handler: bool,
+    pub(super) display_ready: bool,
+    pub(super) bt_cpu_ready: bool,
+    pub(super) bt_msg_injected: bool,
+    pub(super) skip_oobe: bool,
+    pub(super) pending_exception: Option<u32>,
+}
+
+
+pub(super) fn setup_unicorn(
+    ota: &OtaImage,
+) -> Result<(
+    Unicorn<'static, ()>,
+    Rc<RefCell<MmioState>>,
+    Rc<RefCell<Option<NorFlashImage>>>,
+)> {
+    let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS)
+        .map_err(|e| anyhow!("failed to create Unicorn ARM Cortex-M4F: {e:?}"))?;
+
+    let xip = ota.zephyr_xip_bytes();
+
+    // Primary Flash XIP mapping: file offset 0x006c -> 0x1000_0000 (VTOR at 0x1000_0200)
+    uc.mem_map(FLASH_BASE, FLASH_SIZE, Prot::READ | Prot::EXEC)
+        .map_err(|e| anyhow!("mem_map Flash failed: {e:?}"))?;
+    let copy_len = xip.len().min(FLASH_SIZE as usize);
+    uc.mem_write(FLASH_BASE, &xip[..copy_len])
+        .map_err(|e| anyhow!("mem_write Flash failed: {e:?}"))?;
+
+    // Virtual ATS3085S Mask ROM at 0x0000_0000 (function table @ 0x0000_7000, stubs @ 0x0000_8000)
+    install_virtual_rom(&mut uc)?;
+
+    // Low alias of Flash XIP vector/ROM area for early boot accesses prior to VTOR relocation
+    uc.mem_map(ALIAS1_BASE, ALIAS1_SIZE, Prot::READ | Prot::EXEC)
+        .map_err(|e| anyhow!("mem_map alias 0x0100_0000 failed: {e:?}"))?;
+    let a1_len = xip.len().min(ALIAS1_SIZE as usize);
+    uc.mem_write(ALIAS1_BASE, &xip[..a1_len])
+        .map_err(|e| anyhow!("mem_write alias 0x0100_0000 failed: {e:?}"))?;
+
+    uc.mem_map(SRAM_BASE, SRAM_SIZE, Prot::ALL)
+        .map_err(|e| anyhow!("mem_map SRAM failed: {e:?}"))?;
+    uc.mem_map(PSRAM_UNCACHED_BASE, PSRAM_UNCACHED_SIZE, Prot::ALL)
+        .map_err(|e| anyhow!("mem_map uncached PSRAM failed: {e:?}"))?;
+    uc.mem_map(PSRAM_BASE, PSRAM_SIZE, Prot::ALL)
+        .map_err(|e| anyhow!("mem_map PSRAM failed: {e:?}"))?;
+    uc.mem_map(0x3100_0000, 64 * 1024, Prot::ALL)
+        .map_err(|e| anyhow!("mem_map trace SRAM failed: {e:?}"))?;
+
+    let mmio = Rc::new(RefCell::new(MmioState::new()));
+
+    // Actions MMIO 0x4000_0000..0x4010_0000
+    let m_r = Rc::clone(&mmio);
+    let m_w = Rc::clone(&mmio);
+    uc.mmio_map(
+        MMIO_BASE,
+        MMIO_SIZE,
+        Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize| -> u64 {
+            let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+            m_r.borrow_mut().read(pc, MMIO_BASE + offset, size)
+        }),
+        Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize, value: u64| {
+            let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+            m_w.borrow_mut().write(pc, MMIO_BASE + offset, size, value);
+        }),
+    )
+    .map_err(|e| anyhow!("mmio_map Actions MMIO failed: {e:?}"))?;
+
+    // ARM Cortex-M4 SCS 0xE000_0000..0xE010_0000
+    let s_r = Rc::clone(&mmio);
+    let s_w = Rc::clone(&mmio);
+    uc.mmio_map(
+        SCS_BASE,
+        SCS_SIZE,
+        Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize| -> u64 {
+            let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+            s_r.borrow_mut().read(pc, SCS_BASE + offset, size)
+        }),
+        Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize, value: u64| {
+            let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+            s_w.borrow_mut().write(pc, SCS_BASE + offset, size, value);
+        }),
+    )
+    .map_err(|e| anyhow!("mmio_map SCS failed: {e:?}"))?;
+
+    let nor = Rc::new(RefCell::new(NorFlashImage::load_default(ota)));
+    if let Some(ref img) = *nor.borrow() {
+        // Map full 16 MiB SPI NOR XIP window at 0x1200_0000..0x1300_0000 (slot=7 mapping).
+        uc.mem_map(NOR_XIP_BASE, NOR_XIP_SIZE, Prot::READ | Prot::WRITE)
+            .map_err(|e| anyhow!("mem_map NOR XIP failed: {e:?}"))?;
+        uc.mem_write(NOR_XIP_BASE, &img.data)
+            .map_err(|e| anyhow!("mem_write NOR XIP failed: {e:?}"))?;
+        // Mirror fw0_sdfs (NOR 0x0023_4000, size 0xa000) into XIP slot 0x1021_0000
+        // (right after the 0x21_0000 fw0_sys partition) so bt_drv finds bttbl.bin/bt_pth.bin/bt_rf.bin.
+        let sdfs_src = 0x0023_4000usize;
+        let sdfs_len = 0x0000_a000usize;
+        if sdfs_src + sdfs_len <= img.data.len() {
+            let _ = uc.mem_write(FLASH_BASE + 0x0021_0000, &img.data[sdfs_src..sdfs_src + sdfs_len]);
+        }
+        // Place ACPT partition table at the top of virtual PSRAM (0x387f_f000, outside .ramfunc/.bss)
+        // and populate the bootloader handoff words read by 0x1017d4e4 / 0x100d6b28.
+        let tbl_addr: u32 = 0x387f_f000;
+        let _ = uc.mem_write(tbl_addr as u64, img.part_table_bytes());
+        let _ = uc.mem_write(0x2ff6_0004, &tbl_addr.to_le_bytes());
+        let _ = uc.mem_write(0x2ff6_0008, &NOR_FW0_SYS_OFFSET.to_le_bytes());
+    }
+
+    Ok((uc, mmio, nor))
+}
+
+
+pub struct EmulatorSession {
+    pub ota: OtaImage,
+    pub flash: VirtualFlash,
+    pub staged_slot: Option<Slot>,
+    pub boot_checks: Vec<(&'static str, bool, String)>,
+    pub boot_ok: bool,
+    pub boot_stage: BootStage,
+    pub idle_wfi_hits: usize,
+    pub total_steps: usize,
+    pub pc: u64,
+    pub stop_reason: Option<String>,
+    pub loop_pc: Option<(u64, usize)>,
+    pub running: bool,
+    pub logs: Vec<String>,
+    uc: Unicorn<'static, ()>,
+    mmio: Rc<RefCell<MmioState>>,
+    hook_state: Rc<RefCell<HookState>>,
+    last_logged_mmio: usize,
+}
+
+impl EmulatorSession {
+    pub fn new(ota: OtaImage) -> Result<Self> {
+        let (boot_ok, boot_checks) = ota.verify();
+        let mut flash = VirtualFlash::default_btalk3_gps();
+        let mut logs = Vec::new();
+        logs.push(format!(
+            "[BOOT] Loaded OTA image ({} bytes, dev_id={} / 0x{:04x})",
+            ota.raw.len(),
+            ota.dev_id,
+            ota.dev_id
+        ));
+        logs.push(format!(
+            "[BOOT] Outer magic=0x{:08x}, CRC-32 header=0x{:08x} computed=0x{:08x}",
+            ota.magic, ota.header_crc, ota.computed_crc
+        ));
+        let staged_slot = match flash.stage_ota(&ota) {
+            Ok(slot) => {
+                logs.push(format!("[FLASH] Staged zephyr.bin to {:?} (active={:?})", slot, flash.active_slot));
+                Some(slot)
+            }
+            Err(e) => {
+                logs.push(format!("[FLASH] REJECTED: {e}"));
+                None
+            }
+        };
+
+        let (mut uc, mmio, nor) = setup_unicorn(&ota)?;
+        if let Some(ref img) = *nor.borrow() {
+            logs.push(format!(
+                "[FLASH] Mounted real 16 MiB SPI NOR dump ({} partitions)",
+                img.loaded_parts.len()
+            ));
+        }
+        uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
+            .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
+        uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)
+            .map_err(|e| anyhow!("reg_write MSP failed: {e:?}"))?;
+        uc.reg_write(RegisterARM::LR, 0xffff_ffff)
+            .map_err(|e| anyhow!("reg_write LR failed: {e:?}"))?;
+
+        let reset = ota.vectors.reset_handler as u64;
+        let hf = (ota.vectors.hard_fault & !1) as u64;
+        let hook_state = Rc::new(RefCell::new(HookState {
+            hard_fault_pc: Some(hf),
+            ..Default::default()
+        }));
+        attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), Rc::clone(&nor))?;
+        attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
+
+        logs.push(format!(
+            "[CPU] XIP mapped 0x{:08x}..0x{:08x} (file+0x006c), VTOR=0x{:08x}",
+            FLASH_BASE,
+            FLASH_BASE + ota.zephyr_xip_bytes().len().min(FLASH_SIZE as usize) as u64,
+            VTOR_ADDR
+        ));
+        logs.push(format!(
+            "[CPU] Ready at Reset_Handler=0x{:08x}, SP=0x{:08x}",
+            reset, ota.vectors.initial_sp
+        ));
+
+        Ok(Self {
+            ota,
+            flash,
+            staged_slot,
+            boot_checks,
+            boot_ok,
+            boot_stage: BootStage::Bootloader,
+            idle_wfi_hits: 0,
+            total_steps: 0,
+            pc: reset,
+            stop_reason: None,
+            loop_pc: None,
+            running: false,
+            logs,
+            uc,
+            mmio,
+            hook_state,
+            last_logged_mmio: 0,
+        })
+    }
+
+    fn update_boot_stage(&mut self, line: &str) {
+        if self.boot_stage == BootStage::Faulted {
+            return;
+        }
+        if line.contains("Booting Zephyr OS") && self.boot_stage < BootStage::ZephyrInit {
+            self.boot_stage = BootStage::ZephyrInit;
+        } else if line.contains("uart:~$") && self.boot_stage < BootStage::KernelReady {
+            self.boot_stage = BootStage::KernelReady;
+        } else if line.contains("[GPU] power on") && self.boot_stage < BootStage::DisplayReady {
+            self.boot_stage = BootStage::DisplayReady;
+            self.hook_state.borrow_mut().display_ready = true;
+        }
+    }
+
+    fn push_log(&mut self, line: String) {
+        self.update_boot_stage(&line);
+        if self.logs.len() >= MAX_LOGS {
+            self.logs.remove(0);
+        }
+        self.logs.push(line);
+    }
+
+    pub fn step_n(&mut self, max_steps: usize) -> Result<()> {
+        if max_steps == 0 || !self.boot_ok {
+            return Ok(());
+        }
+        if self.stop_reason.is_some() {
+            self.running = false;
+            return Ok(());
+        }
+
+        {
+            let mut st = self.hook_state.borrow_mut();
+            st.burst_steps = 0;
+            st.burst_limit = max_steps;
+            st.stop_reason = None;
+            st.loop_pc = None;
+        }
+
+        let mut cur_pc = self.pc;
+        let mut emu_res = Ok(());
+        let mut exc_iters = 0usize;
+        loop {
+            let (remaining, already_stopped) = {
+                let st = self.hook_state.borrow();
+                (st.burst_limit.saturating_sub(st.burst_steps), st.stop_reason.is_some())
+            };
+            if remaining == 0 || already_stopped {
+                break;
+            }
+            emu_res = self.uc.emu_start(cur_pc | 1, 0xffff_fffe, 0, remaining);
+            cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(cur_pc);
+
+            let pending = self.hook_state.borrow_mut().pending_exception.take();
+            if let Some(exc_num) = pending {
+                exc_iters += 1;
+                if exc_iters > 20_000 {
+                    self.hook_state.borrow_mut().stop_reason = Some(format!(
+                        "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                    ));
+                    break;
+                }
+                let vtor = self.mmio.borrow().vtor;
+                match enter_exception(&mut self.uc, vtor, exc_num) {
+                    Ok(handler) => {
+                        if exc_iters <= 20 {
+                            self.hook_state.borrow_mut().rom_calls.push(format!(
+                                "[EXC] enter {exc_num} from 0x{cur_pc:08x} -> 0x{handler:08x}"
+                            ));
+                        }
+                        self.hook_state.borrow_mut().in_handler = true;
+                        cur_pc = handler;
+                        continue;
+                    }
+                    Err(e) => {
+                        emu_res = Err(unicorn_engine::unicorn_const::uc_error::EXCEPTION);
+                        self.push_log(format!("[FAULT] enter_exception({exc_num}): {e}"));
+                        break;
+                    }
+                }
+            }
+
+            if (cur_pc & 0xffff_ffe0) == 0xffff_ffe0 {
+                exc_iters += 1;
+                if exc_iters > 20_000 {
+                    self.hook_state.borrow_mut().stop_reason = Some(format!(
+                        "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                    ));
+                    break;
+                }
+                let lr_val = self.uc.reg_read(RegisterARM::LR).unwrap_or(cur_pc);
+                let exc_ret = if (lr_val & 0xffff_ffe0) == 0xffff_ffe0 { lr_val } else { cur_pc };
+                match handle_exc_return(&mut self.uc, exc_ret) {
+                    Ok(ret_pc) => {
+                        if exc_iters <= 20 {
+                            self.hook_state.borrow_mut().rom_calls.push(format!(
+                                "[EXC] ret 0x{cur_pc:08x} -> 0x{ret_pc:08x}"
+                            ));
+                        }
+                        self.hook_state.borrow_mut().in_handler = false;
+                        cur_pc = ret_pc;
+                        emu_res = Ok(());
+                        continue;
+                    }
+                    Err(e) => {
+                        self.push_log(format!("[FAULT] EXC_RETURN 0x{cur_pc:08x}: {e}"));
+                        break;
+                    }
+                }
+            }
+            if emu_res.is_ok()
+                && remaining > 0
+                && cur_pc != 0xffff_fffe
+                && self.hook_state.borrow().stop_reason.is_none()
+            {
+                let mut insn = [0u8; 2];
+                let was_wfi = self.uc.mem_read(cur_pc.saturating_sub(2), &mut insn).is_ok()
+                    && insn == [0x30, 0xbf];
+                let in_handler = self.hook_state.borrow().in_handler;
+                let primask = self.uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+                let basepri = self.uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+                let timer_enabled = (self.mmio.borrow().nvic_iser0 & (1 << 2)) != 0;
+                if was_wfi && !in_handler && timer_enabled {
+                    let display_ready = self.boot_stage == BootStage::DisplayReady
+                        || self
+                            .hook_state
+                            .borrow()
+                            .rom_calls
+                            .iter()
+                            .any(|l| l.contains("[GPU] power on"));
+                    if display_ready {
+                        self.idle_wfi_hits += 1;
+                        let vtor = {
+                            let mut mm = self.mmio.borrow_mut();
+                            mm.advance_timer(32_000);
+                            mm.regs
+                                .entry(0x4000_c100)
+                                .and_modify(|v| *v |= 0x4)
+                                .or_insert(0x4);
+                            if primask != 0 || basepri != 0 {
+                                mm.timer0_irq_pending = true;
+                            }
+                            mm.vtor
+                        };
+                        if primask == 0 && basepri == 0 {
+                            if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                                self.hook_state.borrow_mut().in_handler = true;
+                                cur_pc = handler;
+                            }
+                        }
+                        break;
+                    }
+                    exc_iters += 1;
+                    if exc_iters > 20_000 {
+                        self.hook_state.borrow_mut().stop_reason = Some(format!(
+                            "excessive exception transitions ({exc_iters}) @ 0x{cur_pc:08x}"
+                        ));
+                        break;
+                    }
+                    let vtor = {
+                        let mut mm = self.mmio.borrow_mut();
+                        mm.advance_timer(320_000);
+                        mm.regs
+                            .entry(0x4000_c100)
+                            .and_modify(|v| *v |= 0x4)
+                            .or_insert(0x4);
+                        if primask != 0 || basepri != 0 {
+                            mm.timer0_irq_pending = true;
+                        }
+                        mm.vtor
+                    };
+                    if primask == 0 && basepri == 0 {
+                        if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                            self.hook_state.borrow_mut().in_handler = true;
+                            cur_pc = handler;
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        self.pc = cur_pc;
+
+        let (burst_steps, hook_stop, hook_loop, rom_calls) = {
+            let mut st = self.hook_state.borrow_mut();
+            let calls = std::mem::take(&mut st.rom_calls);
+            (st.burst_steps, st.stop_reason.clone(), st.loop_pc, calls)
+        };
+        self.total_steps += burst_steps;
+
+        for line in rom_calls {
+            self.push_log(line);
+        }
+
+        let auto_events: Vec<String> = std::mem::take(&mut self.mmio.borrow_mut().auto_events);
+        for line in auto_events {
+            self.push_log(line);
+        }
+
+        if let Some(reason) = hook_stop {
+            self.stop_reason = Some(reason.clone());
+            self.loop_pc = hook_loop;
+            self.boot_stage = BootStage::Faulted;
+            self.running = false;
+            self.push_log(format!("[HALT] {reason} (step {})", self.total_steps));
+        } else if let Err(err) = emu_res {
+            let msg = format!("unicorn error @ 0x{cur_pc:08x}: {err:?}");
+            self.stop_reason = Some(msg.clone());
+            self.boot_stage = BootStage::Faulted;
+            self.running = false;
+            self.push_log(format!("[FAULT] {msg} (step {})", self.total_steps));
+        }
+
+        // Surface new MMIO accesses in the console log
+        let recent_snapshot: Vec<MmioAccess> = {
+            let mm = self.mmio.borrow();
+            let total_seen = mm.recent.len();
+            if total_seen > 0 {
+                let take_n = (total_seen.saturating_sub(self.last_logged_mmio)).min(4);
+                let items = mm.recent[total_seen - take_n..].to_vec();
+                self.last_logged_mmio = total_seen;
+                items
+            } else {
+                Vec::new()
+            }
+        };
+        for a in recent_snapshot {
+            let op = if a.is_write { "W" } else { "R" };
+            self.push_log(format!(
+                "[MMIO] {op}{} 0x{:08x} = 0x{:08x} ({})",
+                a.size,
+                a.addr,
+                a.value,
+                describe_addr(a.addr)
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn set_skip_oobe(&mut self, skip: bool) {
+        self.hook_state.borrow_mut().skip_oobe = skip;
+    }
+
+    pub fn clear_stall(&mut self) {
+        self.stop_reason = None;
+        self.loop_pc = None;
+        self.hook_state.borrow_mut().pc_hits.clear();
+    }
+
+    pub fn set_mmio_override(&mut self, addr: u64, val: u64) {
+        self.mmio.borrow_mut().overrides.insert(addr, val);
+        // Clear any polling-loop halt so the user can resume execution with the new override
+        self.clear_stall();
+        self.push_log(format!(
+            "[MMIO] Override set: 0x{addr:08x} -> 0x{val:08x} ({})",
+            describe_addr(addr)
+        ));
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        let ota = self.ota.clone();
+        *self = Self::new(ota)?;
+        Ok(())
+    }
+
+    pub fn regs(&self) -> [u32; 16] {
+        let ids = [
+            RegisterARM::R0,
+            RegisterARM::R1,
+            RegisterARM::R2,
+            RegisterARM::R3,
+            RegisterARM::R4,
+            RegisterARM::R5,
+            RegisterARM::R6,
+            RegisterARM::R7,
+            RegisterARM::R8,
+            RegisterARM::R9,
+            RegisterARM::R10,
+            RegisterARM::R11,
+            RegisterARM::R12,
+            RegisterARM::SP,
+            RegisterARM::LR,
+            RegisterARM::PC,
+        ];
+        let mut out = [0u32; 16];
+        for (i, id) in ids.iter().enumerate() {
+            out[i] = self.uc.reg_read(*id).unwrap_or(0) as u32;
+        }
+        out
+    }
+
+    pub fn top_reads(&self, n: usize) -> Vec<(u64, usize)> {
+        self.mmio.borrow().top_reads(n)
+    }
+
+    pub fn top_writes(&self, n: usize) -> Vec<(u64, usize)> {
+        self.mmio.borrow().top_writes(n)
+    }
+
+    pub fn recent_mmio(&self, n: usize) -> Vec<MmioAccess> {
+        self.mmio
+            .borrow()
+            .recent
+            .iter()
+            .rev()
+            .take(n)
+            .cloned()
+            .rev()
+            .collect()
+    }
+
+    pub fn overrides(&self) -> Vec<(u64, u64)> {
+        let mut items: Vec<(u64, u64)> = self
+            .mmio
+            .borrow()
+            .overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        items.sort_by_key(|(k, _)| *k);
+        items
+    }
+
+    pub fn total_mmio_ops(&self) -> usize {
+        let mm = self.mmio.borrow();
+        mm.read_counts.values().sum::<usize>() + mm.write_counts.values().sum::<usize>()
+    }
+
+    pub fn fb_info(&self) -> (Option<u64>, usize) {
+        let mm = self.mmio.borrow();
+        if let Some(psram_fb) = mm.psram_fb_addr {
+            (Some(psram_fb), mm.psram_fb_seq)
+        } else {
+            (mm.fb_addr, mm.fb_frame_count)
+        }
+    }
+
+    pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {
+        let fb_addr = {
+            let mm = self.mmio.borrow();
+            mm.psram_fb_addr.or(mm.fb_addr)?
+        };
+        let byte_len = width * height * 2;
+        let raw = self.uc.mem_read_as_vec(fb_addr, byte_len).ok()?;
+        if !raw.iter().any(|&b| b != 0) {
+            return None;
+        }
+        let mut rgba = vec![0u8; width * height * 4];
+        let cx = (width as f32) * 0.5;
+        let cy = (height as f32) * 0.5;
+        let r_sq = cx * cx;
+        for y in 0..height {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in 0..width {
+                let dx = (x as f32 + 0.5) - cx;
+                let idx = y * width + x;
+                let out = idx * 4;
+                if dx * dx + dy * dy > r_sq {
+                    rgba[out + 3] = 0;
+                    continue;
+                }
+                let p = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
+                let r = (((p >> 11) & 0x1f) as u32 * 255 / 31) as u8;
+                let g = (((p >> 5) & 0x3f) as u32 * 255 / 63) as u8;
+                let b = ((p & 0x1f) as u32 * 255 / 31) as u8;
+                rgba[out] = r;
+                rgba[out + 1] = g;
+                rgba[out + 2] = b;
+                rgba[out + 3] = 255;
+            }
+        }
+        Some(rgba)
+    }
+}
+
+
+#[cfg(test)]
+mod tests;
