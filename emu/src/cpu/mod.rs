@@ -4,7 +4,7 @@ mod hooks;
 mod profile;
 mod runner;
 
-pub use runner::{print_report, run_boot_with_fb, run_function};
+pub use runner::{print_report, run_boot_with_fb, run_boot_with_options, run_function};
 
 use exc::{enter_exception, handle_exc_return};
 use hooks::{attach_code_hook, attach_intr_hook};

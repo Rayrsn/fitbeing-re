@@ -531,8 +531,10 @@ use super::*;
             return;
         }
         let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
-        let (report, fb_rgba) =
-            run_boot_with_fb(&ota, 200_000_000, true, true).expect("run_boot_with_fb skip_oobe");
+        let fixed_time = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+            .and_then(|d| d.and_hms_opt(16, 0, 0));
+        let (report, fb_rgba) = run_boot_with_options(&ota, 200_000_000, true, true, fixed_time)
+            .expect("run_boot_with_options skip_oobe");
         assert_eq!(report.fb_addr, Some(0x3813_7040), "expected full 466x466 PSRAM fb");
         assert!(report.fb_frame_count >= 8, "expected dial_ui frame updates, got {}", report.fb_frame_count);
         let rgba = fb_rgba.expect("expected captured 466x466 RGBA framebuffer");

@@ -235,7 +235,18 @@ pub fn run_boot_with_fb(
     capture_fb: bool,
     skip_oobe: bool,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
+    run_boot_with_options(ota, max_steps, capture_fb, skip_oobe, None)
+}
+
+pub fn run_boot_with_options(
+    ota: &OtaImage,
+    max_steps: usize,
+    capture_fb: bool,
+    skip_oobe: bool,
+    rtc_override: Option<chrono::NaiveDateTime>,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
     let (mut uc, mmio, nor) = setup_unicorn(ota)?;
+    mmio.borrow_mut().rtc_override = rtc_override;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
     uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)

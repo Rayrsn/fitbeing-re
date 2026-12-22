@@ -1,3 +1,4 @@
+use chrono::{Datelike, Local, NaiveDateTime, Timelike};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -35,6 +36,7 @@ pub struct MmioState {
     pub fb_frame_count: usize,
     pub psram_fb_addr: Option<u64>,
     pub psram_fb_seq: usize,
+    pub rtc_override: Option<NaiveDateTime>,
     poll_counts: HashMap<(u64, u64), usize>,
     timer_ticks: u64,
     pub auto_events: Vec<String>,
@@ -46,7 +48,19 @@ const MAX_AUTO_EVENTS: usize = 64;
 
 impl MmioState {
     pub fn new() -> Self {
+        let mut regs = HashMap::new();
+        // Initialize Actions RTC (0x4000_c000) enabled with the host's real local clock
+        // so unmodified firmware displays current time & weekday instead of resetting to 2016-12-31.
+        let now = Local::now();
+        let ymd = (((now.year() % 100) as u64) << 16) | ((now.month() as u64) << 8) | (now.day() as u64);
+        let hms = ((now.hour() as u64) << 16) | ((now.minute() as u64) << 8) | (now.second() as u64);
+        let ms10 = (now.nanosecond() / 10_000_000) as u64;
+        regs.insert(0x4000_c000, 0x10);
+        regs.insert(0x4000_c014, ms10);
+        regs.insert(0x4000_c018, hms);
+        regs.insert(0x4000_c01c, ymd);
         Self {
+            regs,
             auto_unblock: true,
             vtor: crate::ota::VTOR_ADDR,
             ..Default::default()
@@ -87,6 +101,23 @@ impl MmioState {
                     }
                 }
                 0x4005_c008 => 0x0000_0010,
+                0x4000_c014 | 0x4000_c018 | 0x4000_c01c => {
+                    // Actions RTC (0x4000_c000): serve deterministic override (for tests) or live host local clock.
+                    let now = self.rtc_override.unwrap_or_else(|| Local::now().naive_local());
+                    match addr {
+                        0x4000_c014 => (now.and_utc().timestamp_subsec_nanos() / 10_000_000) as u64,
+                        0x4000_c018 => {
+                            ((now.hour() as u64) << 16)
+                                | ((now.minute() as u64) << 8)
+                                | (now.second() as u64)
+                        }
+                        _ => {
+                            (((now.year() % 100) as u64) << 16)
+                                | ((now.month() as u64) << 8)
+                                | (now.day() as u64)
+                        }
+                    }
+                }
                 0x4000_c108 | 0x4000_c128 | 0x4000_c148 => {
                     self.timer_ticks = self.timer_ticks.wrapping_add(64);
                     self.regs
