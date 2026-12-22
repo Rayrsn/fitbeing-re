@@ -521,6 +521,7 @@ use super::*;
         assert_eq!(p.tp_queue_addr, Some(0x3801_f9d8));
         assert_eq!(p.lv_touch_state_addr, Some(0x3800_a388));
         assert_eq!(p.lvgl_task_handler_addr, Some(0x1008_1030));
+        assert_eq!(p.lv_crown_rb_addr, Some(0x3800_18e8));
     }
 
     #[test]
@@ -684,4 +685,43 @@ use super::*;
             })
             .count();
         assert!(fitbeing_blue > 200, "expected blue 'Fitbeing' A2 text pixels, got {fitbeing_blue}");
+    }
+
+    #[test]
+    fn real_firmware_consumes_crown_encoder_event() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let rb = session
+            .hook_state
+            .borrow()
+            .profile
+            .lv_crown_rb_addr
+            .expect("lv_crown_rb_addr resolved");
+        for _ in 0..200_000 {
+            if session.total_steps >= 165_000_000 {
+                break;
+            }
+            session.step_n(100_000).expect("step_n ok");
+            if session.logs.iter().any(|l| l.contains("view 76 layout finished")) {
+                let mut hdr = [0u8; 8];
+                session.uc.mem_read(rb, &mut hdr).expect("read hdr before");
+                let head_before = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let tail_before = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                assert!(session.inject_crown_and_pump(1, false), "inject crown scroll");
+                session.uc.mem_read(rb, &mut hdr).expect("read hdr after");
+                let head_after = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let tail_after = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                assert_eq!(head_after, head_before.wrapping_add(1), "head should increment");
+                assert!(tail_after > tail_before, "expected firmware lvgl_encoder_read_cb to consume crown event (tail {tail_before} -> {tail_after})");
+                return;
+            }
+        }
+        panic!("did not reach view 76");
     }

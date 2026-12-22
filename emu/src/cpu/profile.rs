@@ -24,6 +24,8 @@ pub(crate) struct FirmwareProfile {
     pub lv_touch_state_addr: Option<u64>,
     /// LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`, `0x1008_1030` on v1.0.6).
     pub lvgl_task_handler_addr: Option<u64>,
+    /// Derived LVGL crown encoder ring buffer base (`0x3800_18e8` on v1.0.6).
+    pub lv_crown_rb_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -226,6 +228,34 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let lv_crown_rb_addr = find_unique(
+            xip,
+            &[
+                0xb0, 0xb5, 0x0e, 0x4b, 0xd3, 0xe9, 0x00, 0x20, 0x82, 0x42, 0x03, 0xd1, 0x00,
+                0x23, 0x00, 0x20, 0x00, 0x22, 0x0e, 0xe0, 0x9a, 0x68, 0x10, 0x40,
+            ],
+        )
+        .and_then(|off| {
+            // Decode `ldr r3, [pc, #imm]` at off+2 -> literal holding `lv_crown_rb` base.
+            if off + 4 > xip.len() {
+                return None;
+            }
+            let hw = u16::from_le_bytes([xip[off + 2], xip[off + 3]]);
+            if (hw & 0xf800) != 0x4800 {
+                return None;
+            }
+            let lit_off = ((off + 6) & !3) + ((hw & 0xff) as usize) * 4;
+            if lit_off + 4 > xip.len() {
+                return None;
+            }
+            Some(u32::from_le_bytes([
+                xip[lit_off],
+                xip[lit_off + 1],
+                xip[lit_off + 2],
+                xip[lit_off + 3],
+            ]) as u64)
+        });
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -237,6 +267,7 @@ impl FirmwareProfile {
             tp_queue_addr,
             lv_touch_state_addr,
             lvgl_task_handler_addr,
+            lv_crown_rb_addr,
         }
     }
 }

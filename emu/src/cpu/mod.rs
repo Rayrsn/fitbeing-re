@@ -589,24 +589,11 @@ impl EmulatorSession {
         true
     }
 
-    /// Writes a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
-    /// LVGL pointer state and pumps `lvgl_task_handler` (`lv_indev_read_all + lv_timer_handler`)
-    /// once so unmodified firmware buttons, rollers, and views respond immediately.
-    pub fn inject_touch_and_pump(&mut self, x: u16, y: u16, pressed: bool) -> bool {
-        let _ = self.inject_touch(x, y, pressed);
-        let (lv_state, task_fn) = {
-            let p = self.hook_state.borrow().profile;
-            (p.lv_touch_state_addr, p.lvgl_task_handler_addr)
-        };
-        let (Some(state_addr), Some(fn_addr)) = (lv_state, task_fn) else {
+    /// Saves CPU context and invokes LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`).
+    pub fn pump_lvgl_task_handler(&mut self) -> bool {
+        let Some(fn_addr) = self.hook_state.borrow().profile.lvgl_task_handler_addr else {
             return false;
         };
-        let mut data = [0u8; 20];
-        data[0..4].copy_from_slice(&(x.min(465) as i32).to_le_bytes());
-        data[4..8].copy_from_slice(&(y.min(465) as i32).to_le_bytes());
-        data[0x12] = u8::from(pressed);
-        let _ = self.uc.mem_write(state_addr, &data);
-
         let r0 = self.uc.reg_read(RegisterARM::R0).unwrap_or(0);
         let r1 = self.uc.reg_read(RegisterARM::R1).unwrap_or(0);
         let r2 = self.uc.reg_read(RegisterARM::R2).unwrap_or(0);
@@ -643,6 +630,44 @@ impl EmulatorSession {
         let _ = self.uc.reg_write(RegisterARM::CONTROL, ctrl);
         let _ = self.uc.reg_write(RegisterARM::PRIMASK, primask);
         ok
+    }
+
+    /// Writes a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
+    /// LVGL pointer state and pumps `lvgl_task_handler` (`lv_indev_read_all + lv_timer_handler`)
+    /// once so unmodified firmware buttons, rollers, and views respond immediately.
+    pub fn inject_touch_and_pump(&mut self, x: u16, y: u16, pressed: bool) -> bool {
+        let _ = self.inject_touch(x, y, pressed);
+        let Some(state_addr) = self.hook_state.borrow().profile.lv_touch_state_addr else {
+            return false;
+        };
+        let mut data = [0u8; 20];
+        data[0..4].copy_from_slice(&(x.min(465) as i32).to_le_bytes());
+        data[4..8].copy_from_slice(&(y.min(465) as i32).to_le_bytes());
+        data[0x12] = u8::from(pressed);
+        let _ = self.uc.mem_write(state_addr, &data);
+        self.pump_lvgl_task_handler()
+    }
+
+    /// Pushes a crown encoder event (`enc_diff`, `pressed`) into the firmware's LVGL encoder
+    /// ring buffer (`0x3800_18e8` on v1.0.6, derived by `FirmwareProfile`) and pumps LVGL.
+    pub fn inject_crown_and_pump(&mut self, diff: i16, pressed: bool) -> bool {
+        let Some(base) = self.hook_state.borrow().profile.lv_crown_rb_addr else {
+            return false;
+        };
+        let mut hdr = [0u8; 12];
+        if self.uc.mem_read(base, &mut hdr).is_err() {
+            return false;
+        }
+        let head = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let mask = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let eff_mask = if mask == 0 { 0x7 } else { mask };
+        let slot_addr = base + ((head & eff_mask) as u64) * 4;
+        let mut slot = [0u8; 4];
+        slot[0..2].copy_from_slice(&diff.to_le_bytes());
+        slot[2] = u8::from(pressed);
+        let _ = self.uc.mem_write(slot_addr + 0x14, &slot);
+        let _ = self.uc.mem_write(base, &head.wrapping_add(1).to_le_bytes());
+        self.pump_lvgl_task_handler()
     }
 
     pub fn clear_stall(&mut self) {

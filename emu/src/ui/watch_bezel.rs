@@ -158,6 +158,10 @@ impl KronoEmuApp {
         if crown_resp.dragged() && interactive_ready {
             let dy = crown_resp.drag_delta().y;
             if dy.abs() > 0.1 {
+                if self.prefer_real_fb {
+                    let step = if dy > 0.0 { 1 } else { -1 };
+                    self.session.inject_crown_and_pump(step, false);
+                }
                 let act = self
                     .watch_os
                     .handle_crown_scroll(-dy * 2.5, &mut self.face_mgr);
@@ -166,6 +170,10 @@ impl KronoEmuApp {
         }
         if crown_resp.clicked() && !self.crown_long_fired {
             if interactive_ready {
+                if self.prefer_real_fb {
+                    self.session.inject_crown_and_pump(0, true);
+                    self.session.inject_crown_and_pump(0, false);
+                }
                 let act = self.watch_os.handle_crown_click();
                 self.apply_watch_action(act);
             } else {
