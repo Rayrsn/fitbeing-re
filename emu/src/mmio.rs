@@ -26,6 +26,7 @@ pub struct MmioState {
     pub sdma2_irq_pending: bool,
     pub i2c0_irq_pending: bool,
     pub i2c1_irq_pending: bool,
+    pub btc_irq_pending: bool,
     pub dma0_irq_pending: Option<u32>,
     pub dma0_spi_trigger: Option<(u32, u32, u32)>,
     pub spi2_reg: u8,
@@ -246,6 +247,7 @@ impl MmioState {
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
         if addr == 0x4000_4208
+            || addr == 0x4000_301c
             || addr == 0x4001_c000
             || addr == 0x4006_c30c
             || addr == 0x4006_4048
@@ -328,6 +330,13 @@ impl MmioState {
             if (ie & bit) != 0 {
                 self.dma0_irq_pending = Some(27 + ch);
             }
+        }
+        if addr == 0x4000_3010 && value == 1 {
+            // BTC_RESET (0x4000_3010): releasing BT CPU from reset (0 -> 1) latches BTC_IP
+            // (0x4000_301c bit 0) and pends mailbox IRQ 50 (exc 66).
+            let cur = self.regs.get(&0x4000_301c).copied().unwrap_or(0);
+            self.regs.insert(0x4000_301c, cur | 0x01);
+            self.btc_irq_pending = true;
         }
         if addr == 0x4000_4204 && value != 0 {
             self.pmuadc_irq_pending = true;
@@ -607,5 +616,18 @@ mod tests {
         assert_eq!(mm.vglite_submits, 1);
         assert_eq!(mm.read(0, 0x4007_0010, 4), 1); // EVENT_COMPLETE
         assert_eq!(mm.read(0, 0x4007_0010, 4), 0); // read-to-clear
+    }
+
+    #[test]
+    fn btc_reset_release_pends_mailbox_irq50() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        mm.write(0, 0x4000_3010, 4, 0); // assert BTC reset
+        assert!(!mm.btc_irq_pending);
+        mm.write(0, 0x4000_3010, 4, 1); // release BTC reset
+        assert!(mm.btc_irq_pending);
+        assert_eq!(mm.read(0, 0x4000_301c, 4) & 0x01, 0x01);
+        mm.write(0, 0x4000_301c, 4, 0x01); // W1C clear
+        assert_eq!(mm.read(0, 0x4000_301c, 4) & 0x01, 0);
     }
 }
