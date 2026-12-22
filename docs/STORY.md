@@ -1,0 +1,280 @@
+# Cracking the Zeblaze Btalk 3 GPS: From APK to Emulated Watchface
+
+*A documentary research chronicle of reverse engineering the FitBeing companion app, its Creek Wearable BLE protocol, the Actions Semiconductor ATS3085S firmware, a 16 MiB live SPI NOR flash dump, and booting the unmodified `v1.0.6` watch OS inside a custom Rust + Unicorn emulator.*
+
+> **Scope & Dates:** Conducted December 21–22, 2026 against **FitBeing 2.8.15** (`com.watchic.app`) and a real **Zeblaze Btalk 3 GPS** (`leopard`, Actions Semiconductor `ATS3085S` / `10D6:B009`, HW ID `4058`, `466×466` AMOLED, `UC6228CI` GNSS) running stock firmware **`v1.0.6`** (`cps02_bymm01_v1.0.6_2025102410.ota`). Raw APKs, decompiled trees, live phone captures, and dumped flash partitions are excluded via `.gitignore`; every screenshot below comes from **real, unmodified `v1.0.6` firmware pixels** executed inside `krono-emu`.
+
+---
+
+## Table of Contents
+
+1. [Act I — Cracked Open: Decompiling FitBeing 2.8.15](#act-i--cracked-open-decompiling-fitbeing-2815)
+2. [Act II — Listening on the Air: Cracking the Wire Protocol](#act-ii--listening-on-the-air-cracking-the-wire-protocol)
+3. [Act III — Building Our Own Ecosystem: TUI, Krono App & Custom Dials](#act-iii--building-our-own-ecosystem-tui-krono-app--custom-dials)
+4. [Act IV — Operation Flash Dumper: 209 Bytes Against Real Silicon](#act-iv--operation-flash-dumper-209-bytes-against-real-silicon)
+5. [Act V — Building `krono-emu`: First Heartbeat of a Virtual ATS3085S](#act-v--building-krono-emu-first-heartbeat-of-a-virtual-ats3085s)
+6. [Act VI — The Pixel Odyssey: From Black Screen to Real Watchface](#act-vi--the-pixel-odyssey-from-black-screen-to-real-watchface)
+7. [Chronological Milestone Index](#chronological-milestone-index)
+8. [Reproducing the Captures](#reproducing-the-captures)
+
+---
+
+## Act I — Cracked Open: Decompiling FitBeing 2.8.15
+
+Every hardware reverse engineering project begins with the companion app. Our target archive was `Fitbeing_2.8.15.xapk` (196 MB, SHA-256 `e9002aa9560123f35704ae1d66702b9d1ae1cbe819b69ae09d88ce3fd855d2ab`), containing five split APKs (`base.apk` + `split_0.apk`–`split_3.apk`), nine DEX files, and 54 `arm64-v8a` native libraries.
+
+At first glance, two string hits in `base.apk` suggested React Native — a red herring. They belonged to `io.projectreactor`. The real app was **Flutter**, compiled with **Dart 3.9.2 (stable)** (`android_arm64`, built `Wed Aug 27 03:49:40 2025 -0700`) into a **77.7 MB `libapp.so`** (`eca4ce9`).
+
+### Separating Signal from Noise
+
+`split_0.apk` shipped a surprisingly eclectic zoo of native libraries ([notes/native_libs_and_channels.md](../notes/native_libs_and_channels.md)):
+
+- **`libapp.so` (77.7 MB)** — the Flutter app and the entire Creek Wearable SDK (`creek_blue_manage`: 159 Dart files; `creek_protobuf_plugin`: 82 `.pb.dart` + 4 `.pbenum.dart` modules; 179 cloud network files).
+- **`libcreekActRes.so` (1.9 MB) & `libindexconvert.so` (1.8 MB)** — Actions Semiconductor (`10D6`) watch-face image/BMP/index8 encoders. These later cracked open how custom watch faces are compiled.
+- **`libcreek_gnss_algorithm.so` (11 KB)** — GNSS track post-processing for the watch's `UC6228CI` receiver.
+- **`libgojni.so` (19.6 MB)** — looked tempting at first, turned out to be a Go WhatsApp bridge (`com.creek.whatsapp.wamobile.Wamobile`), completely unrelated to BLE.
+- **Third-party baggage** — AMap, Mapbox, Microsoft Speech, FFmpeg, ONNX Runtime, Isar, MMKV, Opus, and Philips Sleep (`libpsp.so`).
+
+### Enter `blutter`
+
+Dart 3.9.2 AOT strips `.proto` field reflection and compiles `cmdIdToCoding`/`cmdIdToDecoding` tables straight into ARM64 machine code inside `libapp.so`. Running **`blutter`** recovered `CmdIdMapper::_map` and the object pool (`pp.txt`), yielding a **142 of 143 `CmdId` enum table** ([notes/cmd_id_table.md](../notes/cmd_id_table.md), `4370018`) — everything from `0x0001` (`device`) and `0x0002` (`time`) to `0x0016` (`watchDial`), `0x0020` (`log`), `0x010e` (`healthSync`), and `0x0113` (`message`).
+
+We also extracted the `DeviceUpgradeRequestModel` cloud schema and built [scripts/check_firmware_update.py](../scripts/check_firmware_update.py) (`fae1031`), which later handed us the exact stock **`v1.0.6`** OTA image: `cps02_bymm01_v1.0.6_2025102410.ota`.
+
+---
+
+## Act II — Listening on the Air: Cracking the Wire Protocol
+
+Static analysis gave us the vocabulary; a live **Android Bluetooth HCI snoop capture** (`btsnoop_hci_202612211252.cfa`) gave us the grammar (`27e10e9`, [notes/wire_protocol.md](../notes/wire_protocol.md)).
+
+On the **Zeblaze Btalk 3 GPS**, all control traffic flows over a single BLE GATT service:
+
+- **Service:** `00000ff0-0000-1000-8000-00805f9b34fb`
+- **TX (Phone → Watch):** `00000001` (`write-without-response`, ATT handle `0x0026`)
+- **RX (Watch → Phone):** `00000002` (`notify`, ATT handle `0x0028`, CCCD `0x0029`)
+
+### The Framing
+
+Our parser [scripts/parse_creek_btsnoop.py](../scripts/parse_creek_btsnoop.py) reassembled **190 / 190 frames** with zero dropped bytes:
+
+```text
+Single / First Packet (ctrl = 0xC1)
+┌──────┬─────┬──────────┬─────┬──────────┬───────────┬──────────┬─────────┬───────┐
+│ 0xC1 │ seq │ dir/type │ ver │ cmd_idBE │ len_LE    │ rsv[3]   │ payload │ crc16 │
+│  1B  │ 1B  │   1B     │ 1B  │   2B     │   2B      │   3B     │  var B  │ 2B LE │
+└──────┴─────┴──────────┴─────┴──────────┴───────────┴──────────┴─────────┴───────┘
+Continuations (MTU 244 negotiated via 0x0022): ctrl = 0xC2 (middle), 0xC3 (final)
+Checksum: CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), stored little-endian
+```
+
+Two subtle details stood out immediately:
+1. **`rsv[2] == 0x01`** on RX means the watch does not support that command (we observed this on `0x0027` track, `0x0030` waterAssistant, `0x0039` cardioFitness, `0x003f` trainingLoad, and `0x032a` voice_assistant).
+2. **TX requests** omit the CRC trailer or send `00 00` for empty inquiries, while **RX replies** always carry a valid `CRC-16/CCITT-FALSE` trailer.
+
+From those 190 frames we decoded **19 live `cmd_id`s**, the watch's real `protocol_device_info` (`deviceId=4058`, chip `"UC6228CI"`, screen `466×466` radius `233`), its exact `protocol_function_table` (`0x0015`), and its 7 installed watch faces (`3.0 MB` dial storage, `0x0016`).
+
+---
+
+## Act III — Building Our Own Ecosystem: TUI, Krono App & Custom Dials
+
+Once the wire format worked, we didn't just write notes — we replaced the companion app (`fd02687` through `fb6c634`):
+
+- **Python codec & cross-platform BLE client** ([scripts/creek_proto.py](../scripts/creek_proto.py), [scripts/creek_ble.py](../scripts/creek_ble.py)): pure-Python framing, protobuf codec, `0xD1`–`0xD8` file transfer framing, `bleak` backend (Windows/macOS/Linux) with a zero-dependency BlueZ D-Bus fallback on Linux.
+- **Interactive Rich TUI** ([tui/](../tui/)): 9 tabs covering `Overview`, searchable 142/143 `CmdIds`, `GATT`, `Cloud`, in-memory `Auth`, `Tools`, `Docs`, `Settings` (with 4 switchable themes!), and a `btsnoop` `Frames` inspector.
+- **Cloud API tooling** ([scripts/cloud_query.py](../scripts/cloud_query.py)): recovered login hashing (single `sha256`, Frankfurt default, raw `Authorization` header after debugging the Dart AOT snapshot in `b0cfbbd`), watch-face catalog, ephemeris/AGPS, user info, weather search, and signed S3 asset downloads.
+- **Krono Mobile Companion** ([mobile/](../mobile/)): a React Native / Expo / TypeScript / Three.js companion app with a studio-lit interactive 3D titanium watch hero, real BLE control, an **ATS3085S watch-face compiler** (`mobile/src/protocol/dialCompiler.ts`, matching `DialTool::encode` byte-for-byte after dropping `pad4` alignment in `7d79275`), live OTA firmware flashing (`e9171f1`), and strict `0xD4` ACK handling (`cb13e95`, `9ed442b`).
+- **Custom watch face generators** (`scripts/build_*.py`): procedural dials (Krono Orbital, Krono Terminal, quadrant typographic faces, OS-inspired collections, Fallout Pip-Boy Radar, Mickey/Minnie with rotating gloved-arm hands).
+
+Live hardware testing caught real firmware quirks fast — like a `remindType` bug on `0x0113` notifications that crashed the watch until we switched to `remindType=14` (`2d80f02`), and a `48×224` radar sweep strip fix to avoid an ATS3085S reboot (`db47b0a`).
+
+---
+
+## Act IV — Operation Flash Dumper: 209 Bytes Against Real Silicon
+
+To truly understand and emulate the watch — not just mock its UI — we needed **what lives outside the OTA file**: the bootloader parameters, factory/user NVRAM, SDFS resource packs (`/NOR:A`, `/NOR:B`, `/NOR:C`), 23 bitmap fonts, and the `PTFS` dial filesystem on the **16 MiB external SPI NOR flash**.
+
+Instead of cracking the watch open with a hot-air gun and SOIC clip, we realized we already had **arbitrary OTA flashing over BLE**. So we built a **surgical, 209-byte in-place patch** to stock `v1.0.6` (`ebcdc36`, `b178fab`, `8ae52bd`, [notes/flash_dumper.md](../notes/flash_dumper.md)):
+
+- **Total image size:** `2,095,800` bytes — *unchanged*.
+- **Patch A (5 bytes @ `0x1003dc2c`):** keeps `log_operate == 1` as **Stop**, and forwards `op = 0` or `op >= 2` to the worker instead of returning early.
+- **Patch B (204 bytes @ `0x1005c250..0x1005c31c`):** a freestanding Thumb-2 C function compiled with `clang -Oz` and linked via `ld.lld` directly into an unused slot, preserving the adjacent function untouched:
+  - `op == 0`: streams the `0x300`-byte in-RAM `ACPT` partition table (`*(uint32_t*)0x3801c9c4`).
+  - `op >= 2`: resolves partition ID `op` via stock `partition_get_by_id` (`0x100f1390`) and streams SPI NOR data in `<=240`-byte `[0xDB][seq][payload...]` chunks, finishing with `[0xDC][seq][err_i32_le]`.
+- **Recomputed CRCs (8 bytes):** outer `0x482d9097`, inner `0x90774346` (vs stock `0x23385321` / `0xdba22700`).
+
+### The Ring Buffer Lesson (v1 → v2)
+
+First hardware flash worked cleanly — and immediately taught us a classic embedded lesson. **v1 stalled after 41–51 chunks (~10–12 KiB).** Why? Because the stock BLE notify ring buffer at `0x38094588` holds exactly **40 slots** (`0x2850` bytes), and our worker filled it faster than the radio could drain it.
+
+**v2** added a two-line backpressure loop calling two stock firmware functions directly:
+1. `log_ringbuf_is_empty()` (`0x1005f749`)
+2. `os_sleep(10)` (`0x10039e47`)
+
+That kept at most one chunk in flight (~4–5 KiB/s awake, zero stalls). Adding duplicate-notification dedup (BlueZ emitted two `PropertiesChanged` events per packet) and `--expected-size` (for partitions where the final `0xDC` end frame dropped) in [scripts/ble_dump_flash.py](../scripts/ble_dump_flash.py), we dumped **all 13 dumpable partitions — 16,764,928 bytes (15.99 MiB) — with zero sequence gaps**:
+
+| Partition | ID | NOR Offset | Size | Verified Contents |
+|---|---:|---:|---:|---|
+| `fw0_boot` | 1 | `0x00000000` | 4 KiB | Skipped (`op=1` is Stop) |
+| `fw0_para` | 2 | `0x00001000` | 4 KiB | `ACPT` partition table |
+| `fw0_rec` | 3 | `0x00004000` | 128 KiB | `ACTH` recovery bootloader |
+| `fw0_sys` | 4 | `0x00024000` | 2,112 KiB | **Exact bit-for-bit match** across all 2,095,692 flashed XIP bytes |
+| `fw0_sdfs` | 5 | `0x00234000` | 40 KiB | `SDFS` (9 files incl. `bttbl.bin`, `bt_pth.bin`) |
+| `nvram_fa1` / `fa2` / `us` | 6/7/8 | `0x0023e000`–`0x00241000` | 20 KiB | Factory & user `NVSR` key-value stores |
+| `sdfs_k` | 20 | `0x00243000` | 512 KiB | `logo.sty`, `logo.res`, `admusic.dsp`, `*.act` |
+| `res_a` | 10 | `0x002c3000` | 2,612 KiB | `bt_watch.sty`, `bt_watch.res`, 13 languages |
+| `res_ext` | 11 | `0x00550000` | 192 KiB | Extended UI resources |
+| `font` | 12 | `0x00580000` | 2,816 KiB | 23 fonts (`sans16..52`, `num16..160`) |
+| `udisk` | 40 | `0x00840000` | 3,072 KiB | `PTFS` filesystem (2.69 MB used, incl. `/creek/dial.bin`) |
+| `user` | 42 | `0x00b40000` | 4,864 KiB | User daily health records & `usrdata/*` |
+
+After verifying the dump, we restored **stock `v1.0.6`** to the watch using [scripts/ble_ota_flash.py](../scripts/ble_ota_flash.py) (`--apply`): 8,661/8,661 chunks at 21.39 KiB/s, clean `0xD4` ACK (`d4000b`), and confirmed `CMD 0x0001` (`device_id=4058`, battery 58%).
+
+---
+
+## Act V — Building `krono-emu`: First Heartbeat of a Virtual ATS3085S
+
+Before even flashing the dumper, we had started **`krono-emu`** ([emu/](../emu/)) — a Rust + Unicorn ARM Cortex-M4F virtual bootloader and firmware harness (`96037bb`). Getting stock Zephyr OS to breathe required peeling back layer after layer of Actions Semiconductor silicon:
+
+1. **XIP & Memory Map (`2412417`, `15ccde3`):** Corrected the XIP payload offset to `0x006c`, mapped Flash, SRAM, cached PSRAM (`0x3800_0000`), and uncached PSRAM (`0x3400_0000`).
+2. **Virtual Mask ROM (`32d280d` → `9ed00ac`):** Built a trampoline table at `0x0000_7000` with `bx lr; nop` stubs at `0x0000_8000` and implemented `memset`, `memcpy`, `strcpy`, `strcmp`, `strncmp`, `strchr`, `strlen`, and `cbvprintf` (which immediately streamed live `[ZEPHYR]` console logs!).
+3. **`p_spinor_api` & Real Flash (`e36b5f0`, `812c986`):** Wired `0x0000_01a4` → `0x0000_7800` backed by `NorFlashImage` ([emu/src/flash.rs](../emu/src/flash.rs)), mounting the real 16 MiB NOR dump at `0x1200_0000` and placing the real `ACPT` partition table at `0x387f_f000`. All SDFS mounts (`/NOR:A`, `/NOR:B`, `/NOR:C`) and `_res_file_check` passed natively:
+   ```text
+   [ZEPHYR] ##@ _res_file_check: check_result(0) res_ver(109) font_ver(109) match_vres(109) match_vfont(109)
+   ```
+4. **Scheduler & Interrupts (`a883218` → `fd92f8c`):** Fixed `_kernel.ready_q.cache` (`0x3800a158`), SCB `ICSR` write-only `PENDSVSET`, `PMUADC` IRQ 51 (`exc 67`), and WFI timer wakeups so Zephyr booted cleanly all the way to `[GPU] power on`.
+5. **Display Hardware (`869c9de`, `60bcd58`, `e3c863e`):** Mapped the real Actions display blocks:
+   - **DE (Display Engine):** `0x4006_c000` (IRQ 49 / `exc 65`, W1C `0x4006_c30c`)
+   - **LCDC:** `0x4006_4000` (IRQ 43 / `exc 59`, W1C `0x4006_4048`)
+   - **SDMA ch2:** `0x4007_8200` (IRQ 39 / `exc 55`, W1C `0x4007_8004`, bus alias `-0x0400_0000`)
+   - **VGLite:** `0x4007_0000` (`HW_IDLE = 0x7fff_ffff`)
+   - **ROM `LZ4_decompress_safe` (`0x0000_7090`)**
+
+And then the very first real pixels decoded out of `/NOR:A/bt_watch.res` (`0x18f594`, **40,052 non-zero bytes** at PSRAM `0x3802_4640`), blended into `wb1` (`0x2ffc_5796`), and copied by `SDMA2` into the full `466×466` RGB565 PSRAM framebuffer at `0x3813_7040`!
+
+![First real firmware pixels: 304x82 Zeblaze welcome logo LZ4-decoded from /NOR:A/bt_watch.res](images/01_real_l2_logo.png)
+
+*Figure 1 — The first real pixels produced by unmodified Zeblaze Btalk 3 GPS `v1.0.6` firmware inside `krono-emu`: the `304×82` ARGB8565 **Zeblaze** welcome logo decoded via Mask ROM `LZ4_decompress_safe` (`0x0000_7090`).*
+
+---
+
+## Act VI — The Pixel Odyssey: From Black Screen to Real Watchface
+
+Getting past the splash screen meant coaxing the real **`launcher`** app to start without attached BT coprocessor or I2C sensors (still without modifying a single byte of firmware, `f770300`):
+
+- Mirrored `fw0_sdfs` (`0x0023_4000`, 40 KiB) into XIP `0x1021_0000` so `bt_drv` loaded the real `bttbl.bin` (3,306 B) and `bt_pth.bin` (13,104 B).
+- Skipped the secondary BT CPU IPC semaphore wait at `0x100d_c6ca`.
+- Returned `0` from the unattached I2C sensor wrappers (`0x1005_646c`, `0x1005_6480`) to prevent `lis2dh12` from tripping the 10-error watchdog reboot at `0x1002_4e50`.
+- Injected a single `MSG_BT_ENGINE_READY` (`0x1d`) into `main`'s event loop (`0x1000_2646`) once the welcome logo finished its 4 `SDMA2` band copies.
+
+`main()` immediately deleted `view 41` (`welcome_view`), started `default_app: launcher`, CRC-checked `/PTFS://creek/dial.bin`, opened `/NOR:C/sans32.font` & `sans40.font`, and painted **`view 76` (`language_view`)**!
+
+What followed is our favorite visual debugging progression of the entire project.
+
+### Take 1 — First Light in `language_view` (Wait, What Is That?!)
+
+![Initial view 76 capture showing rainbow diagonal glyphs, white alpha masks, and half of the old Zeblaze logo](images/02_view76_initial_de.png)
+
+*Figure 2 — First capture of `view 76`. We could recognize the layout immediately, along with three simultaneous Display Engine bugs: (1) 1-bit `A1` font glyphs were being read as RGB565 (producing rainbow stripes), (2) 8-bit `A8` rounded-rect masks were solid white, and (3) half of the old **`Zeblaze`** logo (`)laze`) refused to die!*
+
+### Take 2 — Adding `A1` & `A8` Glyph/Mask Blending
+
+Skipping self-blends (`l_addr == wb_addr`) and implementing packed **1-bit MSB-first `A1` glyphs** plus **8-bit `A8` alpha masks** tinted with `l_def_color` instantly transformed the rainbow stripes into razor-sharp typography:
+
+![view 76 after adding A1 font glyphs and A8 rounded-rectangle masks](images/03_view76_a1_a8_fonts.png)
+
+*Figure 3 — `Language` and `Next` snapped into focus — still haunted by the phantom `laze` in the middle band.*
+
+### Take 3 — The Word-Addressed Fill Discovery
+
+Inspecting the `DE` register dump showed `color_fill_size = 0x009a_00e8`: `(0xe8 + 1) = 233`, exactly **half** of `466`! On the ATS3085S Display Engine, `color_fill_pos` / `color_fill_size` X units are **32-bit words (2 × RGB565)**, so `233 × 4 = 932 B = wb_stride` (`0x3a4`). Fixing the unit wiped the phantom logo clean:
+
+![view 76 after fixing DE color_fill X width to 32-bit words](images/04_view76_word_fill.png)
+
+*Figure 4 — The ghost logo is gone! Now we could see a subtle dark `#000000` seam across the middle of the `#101010` card.*
+
+### Take 4 — Disassembling the DE Driver: Bit 5, Direct `l2` Blits & the Globe Icon
+
+Disassembling the firmware's own DE submit path (`0x101f6f54` / `0x101f727c`) caught two more hardware truths (`2e40f6e`):
+- `color_fill_en` is **`DE_CTL` bit 5 (`0x20`)**, *not* bit 29 — and `fill_color` holds a packed RGB565 pair (`0x1082_1082` = `#101010`).
+- When `ctl = 0x0000_0200` (no layer-blend enable bits and no fill bit), the DE performs a **direct single-layer `l2` blit** — which turned out to be the `40×40` RGB565 **globe icon**!
+
+![view 76 with the globe icon and uniform #101010 card fill](images/05_view76_globe_and_card_fill.png)
+
+*Figure 5 — Seamless `#101010` card fill and a crisp globe icon! One question remained: where were the language names inside the card?*
+
+### Take 5 — One Missing C Function: `strcat` (`0x0000_7054`)
+
+Tracing `language_view`'s `lv_roller` setup at `0x1012_d8c2` revealed the answer in one line:
+```text
+[SNPRINTF] dst=0x2ff87ea8 fmt="%s\n" arg="English"
+[LV-ROLLER] opts_ptr=0x2ff87d18 opts=""
+```
+The firmware built its 12-language string using **`0x100f0bfc`**, a one-instruction wrapper to Mask ROM slot **`0x0000_7054` (`strcat`)**, which was still unimplemented! Adding `strcat` in [emu/src/rom.rs](../emu/src/rom.rs) immediately loaded all 12 languages and brought the entire screen to life:
+
+![Complete unmodified first-boot Language OOBE screen with English and Deutsch](images/06_view76_complete_strcat.png)
+
+*Figure 6 — Complete, pixel-accurate first-boot **`Language`** screen (`view 76`), with `English` selected in crisp white `sans40.font` and `Deutsch` fading below in muted grey.*
+
+### Take 6 — Skipping OOBE into the Real Chronograph (`view 59`)
+
+Why was the emulator showing first-boot `Language` at all? Disassembling `binding_view_init` (`0x1009_a508`) showed `usrdata/bindinfo` byte `0x3800_7bfd`: `1` means unbound (OOBE), **`2` means paired** (go straight to the watchface!). With `skip_oobe` setting `0x3800_7bfd = 2` at `0x1009_a522` (wired to `--skip-oobe` in CLI and the `Skip OOBE` checkbox in `krono-emu ui`), `launcher` opened **`plate_view_handler: view(59)` (`CW06G_187_04@LC`)**:
+
+![Real CW06G_187_04@LC chronograph watchface background rendered without hands](images/07_dial_ui_background.png)
+
+*Figure 7 — The real **`CW06G_187_04@LC`** chronograph watchface from `/PTFS://creek/dial.bin` rendered on the very first attempt — brushed-metal sub-dials, mechanical gears, rose-gold indices, and zero hands!*
+
+### Take 7 — Three Mask ROM Graphics Stubs (`0x70b8`, `0x70d0`, `0x70ec`)
+
+The ROM stub logger immediately told us what drew the missing hands:
+- **`0x0000_70b8`**: `sw_blend_argb8888_over_rgb565` (unrotated sub-dial needles)
+- **`0x0000_70d0`**: `sw_rotate_matrix_init` (pivot, angle in tenths of a degree, scale)
+- **`0x0000_70ec`**: `sw_blend_argb8888_transform_over_rgb565` (inverse-rotated BGRA8888 alpha blend over RGB565)
+
+Implementing all three gave us all 7 hands and sub-dial needles immediately — just hovering slightly above center:
+
+![CW06G_187_04@LC watchface with hands rendered shifted up by pivot offset](images/08_dial_ui_hands_offset.png)
+
+*Figure 8 — All hands and sub-dial needles alive! The rotated hands (`0x70ec`) were missing `- px` / `- py` in `(dx, dy)`.*
+
+### Take 8 — Dead Center at 4:00:00, Saturday
+
+Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked every single hand and needle dead-center to the pixel:
+
+![Final pixel-perfect CW06G_187_04@LC chronograph watchface rendered live by unmodified v1.0.6 firmware](images/09_dial_ui_complete.png)
+
+*Figure 9 — The unmodified Zeblaze Btalk 3 GPS **`v1.0.6`** firmware running live in `krono-emu`, rendering **`CW06G_187_04@LC`** at emulated RTC **`2016-12-31 16:00:00`**: hour hand locked on **4:00** (`120.0°`), minute and rose-gold second hands locked on **12:00** (`0.0°`), steps/calories/distance needles centered, and the bottom weekday needle pointing straight at **`SAT`** (`257.0°`).*
+
+---
+
+## Chronological Milestone Index
+
+| Date | Commit | Milestone |
+|---|---|---|
+| 2026-12-21 | `4c17344`–`eca4ce9` | Initialized workspace, inventoried `Fitbeing_2.8.15.xapk`, identified Flutter/Dart 3.9.2 & native libs |
+| 2026-12-21 | `9b3c6f9`–`4370018` | Mapped GATT/SPP/cloud APIs, parsed `btsnoop` (190/190 frames), extracted 142/143 `CmdId` table via `blutter` |
+| 2026-12-21 | `fd02687`–`fb6c634` | Built cross-platform BLE codec/client, Rich TUI, Krono 3D mobile companion, custom dials, and OTA flasher |
+| 2026-12-22 | `96037bb`–`cfa54ec` | Built `krono-emu` (Rust + Unicorn Cortex-M4F), booted Zephyr OS to `[GPU] power on` |
+| 2026-12-22 | `ebcdc36`–`8ae52bd` | Patched `v1.0.6` BLE flash dumper (v2 backpressure), dumped 13/13 partitions (15.99 MiB), restored stock `v1.0.6` |
+| 2026-12-22 | `812c986`–`60bcd58` | Mounted real 16 MiB NOR dump, emulated `DE`/`LCDC`/`SDMA2`/`VGLite` + ROM `LZ4`, rendered real **Zeblaze** logo |
+| 2026-12-22 | `e3c863e`–`f770300` | Wired `466×466` PSRAM FB into GUI, booted `launcher` (`view 76`), added `A1`/`A8`/word-fill & `--dump-fb` |
+| 2026-12-22 | `2e40f6e` | Fixed `DE_CTL` bit 5, direct `l2` blit, ROM `strcat` (`0x7054`) & rotated gfx stubs (`0x70b8`/`0x70d0`/`0x70ec`); verified `view 76` & `view 59` (**10/10 tests passing**) |
+
+---
+
+## Reproducing the Captures
+
+```bash
+# Run the full test suite (includes welcome logo, view 76, view 59, and flash-dumper tests)
+cargo test --release --manifest-path emu/Cargo.toml
+
+# Launch the interactive desktop emulator GUI (real FW pixels + Skip OOBE enabled by default)
+./emu/target/release/krono-emu ui input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota
+
+# Headless capture: real watchface (dial_ui / view 59)
+./emu/target/release/krono-emu boot input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota \
+  --max-steps 200000000 --skip-oobe --dump-fb /tmp/opencode/real_dial_final.png
+
+# Headless capture: real first-boot OOBE (language_view / view 76)
+./emu/target/release/krono-emu boot input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota \
+  --max-steps 200000000 --dump-fb /tmp/opencode/real_view76_v5.png
+```
