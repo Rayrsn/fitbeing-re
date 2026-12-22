@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import json
 import struct
 import sys
@@ -28,12 +29,15 @@ from typing import BinaryIO
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from creek_ble import _choose_backend, find_char_path  # noqa: E402
 from creek_proto import (  # noqa: E402
+    CMD_DEVICE_INFO,
+    CMD_FIND_PHONE,
     CMD_LOG,
     CREEK_RX_CHAR_UUID,
     CREEK_TX_CHAR_UUID,
     FILE_OP_DOWN_END,
     FILE_OP_DOWN_MIDDLE,
     FrameReassembler,
+    build_find_watch_payload,
     build_frame,
     pb_field_varint,
 )
@@ -125,20 +129,39 @@ def print_part_table(parsed: dict) -> None:
 class DumpState:
     """Tracks incoming 0xDB data chunks, 0xDC completion, and sequence continuity."""
 
-    def __init__(self, out_fh: BinaryIO, *, quiet: bool = False) -> None:
+    def __init__(self, out_fh: BinaryIO, *, quiet: bool = False, expected_size: int | None = None) -> None:
         self.out_fh = out_fh
         self.quiet = quiet
+        self.expected_size = expected_size
         self.reassembler = FrameReassembler()
         self.chunks = 0
+        self.dups_ignored = 0
         self.bytes_written = 0
         self.last_seq: int | None = None
+        self.last_payload: bytes | None = None
         self.seq_gaps = 0
         self.done = False
         self.end_err: int | None = None
         self.end_seq: int | None = None
         self.ack_status: list[dict] = []
         self.t_start = time.monotonic()
+        self.t_first_rx: float | None = None
         self.t_last_log = self.t_start
+        self.t_expected_met: float | None = None
+        self.samples: collections.deque[tuple[float, int]] = collections.deque()
+
+    def rolling_kbps(self, now: float | None = None, window_s: float = 5.0) -> float | None:
+        """Return rolling RX throughput in KiB/s over the last `window_s` seconds."""
+        if self.t_first_rx is None:
+            return None
+        now = time.monotonic() if now is None else now
+        if now - self.t_first_rx < window_s:
+            return None
+        cutoff = now - window_s
+        while self.samples and self.samples[0][0] < cutoff:
+            self.samples.popleft()
+        total = sum(n for _, n in self.samples)
+        return (total / 1024.0) / window_s
 
     def feed(self, raw: bytes) -> bool:
         """Process one BLE RX notification. Returns True when 0xDC end frame arrives."""
@@ -148,27 +171,37 @@ class DumpState:
         if op == FILE_OP_DOWN_MIDDLE and len(raw) >= 2:
             seq = raw[1]
             payload = raw[2:]
-            if self.last_seq is not None:
-                expected = (self.last_seq + 1) & 0xFF
-                if seq != expected:
-                    gap = (seq - expected) & 0xFF
-                    self.seq_gaps += 1
-                    print(
-                        f"\n[WARN] seq gap: expected {expected}, got {seq} (skipped ~{gap} pkt(s))",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+            if self.last_seq == seq and self.last_payload == payload:
+                self.dups_ignored += 1
+                return False
+            expected = 0 if self.last_seq is None else ((self.last_seq + 1) & 0xFF)
+            if seq != expected:
+                gap = (seq - expected) & 0xFF
+                self.seq_gaps += 1
+                print(
+                    f"\n[WARN] seq gap: expected {expected}, got {seq} (skipped ~{gap} pkt(s))",
+                    file=sys.stderr,
+                    flush=True,
+                )
             self.last_seq = seq
+            self.last_payload = payload
             self.out_fh.write(payload)
             self.chunks += 1
             self.bytes_written += len(payload)
             now = time.monotonic()
+            if self.t_first_rx is None:
+                self.t_first_rx = now
+            self.samples.append((now, len(payload)))
+            if self.expected_size is not None and self.bytes_written >= self.expected_size and self.t_expected_met is None:
+                self.t_expected_met = now
             if not self.quiet and (now - self.t_last_log >= 0.5 or self.chunks == 1):
                 elapsed = max(now - self.t_start, 1e-6)
                 rate = (self.bytes_written / 1024.0) / elapsed
+                r_rate = self.rolling_kbps(now)
+                r_txt = f", cur={r_rate:.2f}" if r_rate is not None else ""
                 print(
                     f"\rRX: {self.bytes_written} bytes ({self.chunks} chunks, "
-                    f"{rate:.2f} KiB/s, gaps={self.seq_gaps})",
+                    f"{rate:.2f} KiB/s{r_txt}, gaps={self.seq_gaps})",
                     end="",
                     flush=True,
                 )
@@ -188,10 +221,16 @@ class DumpState:
                 err_desc = WORKER_ERR_NAMES.get(self.end_err, f"unknown ({self.end_err})")
                 print(
                     f"\rRX: {self.bytes_written} bytes ({self.chunks} chunks, "
-                    f"{rate:.2f} KiB/s, gaps={self.seq_gaps}) — END seq={self.end_seq} err={self.end_err} [{err_desc}]",
+                    f"{rate:.2f} KiB/s, gaps={self.seq_gaps}, dups={self.dups_ignored}) — "
+                    f"END seq={self.end_seq} err={self.end_err} [{err_desc}]",
                     flush=True,
                 )
             return True
+
+        if op == 0xDA and len(raw) >= 2:
+            if not self.quiet:
+                print(f"[START] 0xDA seq={raw[1]} len={len(raw)-2}", flush=True)
+            return False
 
         frame = self.reassembler.feed(raw)
         if frame is not None:
@@ -215,11 +254,16 @@ async def _run_bleak(
     *,
     timeout: float,
     idle_timeout: float,
+    wake_below_kbps: float = 0.0,
+    wake_cmd: str = "ping",
+    wake_cooldown: float = 20.0,
 ) -> None:
     from bleak import BleakClient
 
     done_evt = asyncio.Event()
     last_rx = [time.monotonic()]
+    last_wake = [0.0]
+    wake_seq = [10]
 
     def on_notify(_sender: int, data: bytearray) -> None:
         last_rx[0] = time.monotonic()
@@ -231,6 +275,19 @@ async def _run_bleak(
             await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
             await asyncio.sleep(0.05)
 
+    async def send_wake() -> None:
+        wake_seq[0] = (wake_seq[0] + 1) & 0x7F or 10
+        seq = wake_seq[0]
+        if wake_cmd == "find":
+            for pkt in build_frame(CMD_FIND_PHONE, build_find_watch_payload(start=True), seq=seq):
+                await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
+            await asyncio.sleep(0.3)
+            for pkt in build_frame(CMD_FIND_PHONE, build_find_watch_payload(start=False), seq=(seq + 1) & 0x7F):
+                await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
+        elif wake_cmd == "ping":
+            for pkt in build_frame(CMD_DEVICE_INFO, b"", seq=seq):
+                await client.write_gatt_char(CREEK_TX_CHAR_UUID, pkt, response=False)
+
     async with BleakClient(mac, timeout=20.0) as client:
         await client.start_notify(CREEK_RX_CHAR_UUID, on_notify)
         sent_stop = False
@@ -239,6 +296,29 @@ async def _run_bleak(
             deadline = time.monotonic() + timeout
             while not done_evt.is_set():
                 now = time.monotonic()
+                if state.t_expected_met is not None and now - state.t_expected_met >= 2.0:
+                    if not state.quiet:
+                        print(
+                            f"\n[INFO] Expected {state.expected_size} B received (0xDC omitted); finishing.",
+                            flush=True,
+                        )
+                    state.done = True
+                    state.end_err = 0
+                    break
+                if wake_below_kbps > 0 and wake_cmd != "none" and state.t_expected_met is None:
+                    cur_rate = state.rolling_kbps(now)
+                    if (
+                        cur_rate is not None
+                        and cur_rate < wake_below_kbps
+                        and (now - state.t_first_rx >= 8.0)
+                        and (now - last_wake[0] >= wake_cooldown)
+                    ):
+                        last_wake[0] = now
+                        print(
+                            f"\n[WAKE] cur={cur_rate:.2f} KiB/s < {wake_below_kbps:.2f} -> sending '{wake_cmd}'",
+                            flush=True,
+                        )
+                        asyncio.create_task(send_wake())
                 if now >= deadline:
                     raise TimeoutError(f"Overall timeout ({timeout}s) waiting for 0xDC end frame.")
                 if now - last_rx[0] >= idle_timeout:
@@ -271,6 +351,9 @@ def _run_bluez(
     *,
     timeout: float,
     idle_timeout: float,
+    wake_below_kbps: float = 0.0,
+    wake_cmd: str = "ping",
+    wake_cooldown: float = 20.0,
 ) -> None:
     import dbus
     import dbus.mainloop.glib
@@ -291,7 +374,10 @@ def _run_bluez(
     if not is_conn:
         import subprocess
 
-        subprocess.run(["bluetoothctl", "le.connect", mac], check=True, capture_output=True)
+        res = subprocess.run(["bluetoothctl", "le.connect", mac], capture_output=True, text=True)
+        if res.returncode != 0:
+            subprocess.run(["bluetoothctl", "--timeout", "6", "scan", "on"], capture_output=True, text=True)
+            subprocess.run(["bluetoothctl", "le.connect", mac], check=True, capture_output=True)
         connected_here = True
         deadline = time.time() + 12.0
         while time.time() < deadline:
@@ -311,15 +397,49 @@ def _run_bluez(
     loop = GLib.MainLoop()
     start_t = time.monotonic()
     last_rx = [start_t]
+    last_wake = [0.0]
+    wake_seq = [10]
     timed_out: list[str] = []
+
+    def write_raw(pkt: bytes) -> None:
+        tx_char.WriteValue(
+            dbus.Array([dbus.Byte(b) for b in pkt], signature="y"),
+            {"type": dbus.String("command")},
+        )
 
     def send_op(value: int, seq: int) -> None:
         for pkt in build_dump_packets(value, seq=seq):
-            tx_char.WriteValue(
-                dbus.Array([dbus.Byte(b) for b in pkt], signature="y"),
-                {"type": dbus.String("command")},
-            )
+            write_raw(pkt)
             time.sleep(0.05)
+
+    def trigger_wake(cur_rate: float) -> None:
+        wake_seq[0] = (wake_seq[0] + 1) & 0x7F or 10
+        seq = wake_seq[0]
+        print(
+            f"\n[WAKE] cur={cur_rate:.2f} KiB/s < {wake_below_kbps:.2f} -> sending '{wake_cmd}'",
+            flush=True,
+        )
+        try:
+            if wake_cmd == "find":
+                for pkt in build_frame(CMD_FIND_PHONE, build_find_watch_payload(start=True), seq=seq):
+                    write_raw(pkt)
+
+                def stop_find() -> bool:
+                    try:
+                        for p in build_frame(
+                            CMD_FIND_PHONE, build_find_watch_payload(start=False), seq=(seq + 1) & 0x7F
+                        ):
+                            write_raw(p)
+                    except Exception:
+                        pass
+                    return False
+
+                GLib.timeout_add(300, stop_find)
+            elif wake_cmd == "ping":
+                for pkt in build_frame(CMD_DEVICE_INFO, b"", seq=seq):
+                    write_raw(pkt)
+        except Exception as exc:
+            print(f"\n[WAKE] failed: {exc}", file=sys.stderr, flush=True)
 
     def on_props_changed(iface, changed, _invalidated, path=None):
         if path != rx_path or iface != "org.bluez.GattCharacteristic1":
@@ -336,6 +456,26 @@ def _run_bluez(
         if state.done:
             loop.quit()
             return False
+        if state.t_expected_met is not None and now - state.t_expected_met >= 2.0:
+            if not state.quiet:
+                print(
+                    f"\n[INFO] Expected {state.expected_size} B received (0xDC omitted); finishing.",
+                    flush=True,
+                )
+            state.done = True
+            state.end_err = 0
+            loop.quit()
+            return False
+        if wake_below_kbps > 0 and wake_cmd != "none" and state.t_expected_met is None and state.t_first_rx is not None:
+            cur_rate = state.rolling_kbps(now)
+            if (
+                cur_rate is not None
+                and cur_rate < wake_below_kbps
+                and (now - state.t_first_rx >= 8.0)
+                and (now - last_wake[0] >= wake_cooldown)
+            ):
+                last_wake[0] = now
+                trigger_wake(cur_rate)
         if now - start_t >= timeout:
             timed_out.append(f"Overall timeout ({timeout}s) waiting for 0xDC end frame.")
             loop.quit()
@@ -358,6 +498,10 @@ def _run_bluez(
     )
     try:
         rx_char.StartNotify()
+        time.sleep(0.25)
+        ctx = GLib.MainContext.default()
+        while ctx.pending():
+            ctx.iteration(False)
         send_op(op, seq=1)
         GLib.timeout_add(200, on_tick)
         loop.run()
@@ -428,6 +572,29 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=float, default=600.0, help="Overall timeout in seconds")
     parser.add_argument("--idle-timeout", type=float, default=15.0, help="Idle notification timeout in seconds")
+    parser.add_argument(
+        "--expected-size",
+        type=int,
+        help="Expected partition byte count; finishes 2s after reaching it if 0xDC is omitted",
+    )
+    parser.add_argument(
+        "--wake-below-kbps",
+        type=float,
+        default=0.0,
+        help="Send a wake command if 5s rolling rate drops below this KiB/s (0=disabled)",
+    )
+    parser.add_argument(
+        "--wake-cmd",
+        choices=("ping", "find", "none"),
+        default="ping",
+        help="Wake command: 'ping' (read-only 0x0001), 'find' (0x0018 300ms pulse to wake screen), or 'none'",
+    )
+    parser.add_argument(
+        "--wake-cooldown",
+        type=float,
+        default=20.0,
+        help="Minimum seconds between wake commands",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print encoded CMD 0x0020 frame(s) without connecting")
     parser.add_argument("--json", action="store_true", help="Print parsed partition table / summary as JSON")
     parser.add_argument("--quiet", action="store_true", help="Suppress live progress line")
@@ -481,7 +648,7 @@ def main() -> int:
     assert out_path is not None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("wb") as fh:
-        state = DumpState(fh, quiet=args.quiet)
+        state = DumpState(fh, quiet=args.quiet, expected_size=args.expected_size)
         try:
             if backend == "bleak":
                 asyncio.run(
@@ -491,6 +658,9 @@ def main() -> int:
                         state,
                         timeout=args.timeout,
                         idle_timeout=args.idle_timeout,
+                        wake_below_kbps=args.wake_below_kbps,
+                        wake_cmd=args.wake_cmd,
+                        wake_cooldown=args.wake_cooldown,
                     )
                 )
             else:
@@ -500,6 +670,9 @@ def main() -> int:
                     state,
                     timeout=args.timeout,
                     idle_timeout=args.idle_timeout,
+                    wake_below_kbps=args.wake_below_kbps,
+                    wake_cmd=args.wake_cmd,
+                    wake_cooldown=args.wake_cooldown,
                 )
         except KeyboardInterrupt:
             print(

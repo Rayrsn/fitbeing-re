@@ -71,7 +71,8 @@ Keys: `1-9` / `Tab` switch tabs · `↑/↓` or `j/k` scroll · `o` focus Tools 
 | [scripts/check_firmware_update.py](scripts/check_firmware_update.py) | Queries FitBeing/Creek firmware upgrade endpoints (`/service-device/v1/upgrade` and `open.creekcould.com/v1/upgrade`) using the recovered `DeviceUpgradeRequestModel` schema |
 | [scripts/cloud_query.py](scripts/cloud_query.py) | Cloud API helper for dials, ephemeris, manuals, user info, timezones, weather search, health data, token refresh, and signed S3 asset downloads |
 | [scripts/build_flash_dumper_ota.py](scripts/build_flash_dumper_ota.py) | Compiles and applies the minimal 204-byte `v1.0.6` BLE SPI-NOR flash-dumper patch and recomputes inner/outer CRCs |
-| [scripts/ble_dump_flash.py](scripts/ble_dump_flash.py) | Read-only BLE receiver for the patched `v1.0.6` dumper (`--part-table`, `--part <id>`, `--stop`, `--parse-part-table`, `--dry-run`) |
+| [scripts/ble_dump_flash.py](scripts/ble_dump_flash.py) | Read-only BLE receiver for the patched `v1.0.6` dumper (`--part-table`, `--part <id>`, `--stop`, `--parse-part-table`, `--expected-size`, `--wake-below-kbps`, `--dry-run`) |
+| [scripts/ble_ota_flash.py](scripts/ble_ota_flash.py) | BlueZ BLE OTA flasher (`0xD1`/`0xD2`/`0xD4`, `prn=8`) with magic/CRC/device_id/battery pre-flight checks and `--apply` guard |
 
 ## Quick Summary
 

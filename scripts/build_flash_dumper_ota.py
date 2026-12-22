@@ -17,6 +17,10 @@ surgical in-place patches inside the XIP `zephyr.bin` payload:
     * op >= 2: resolve partition id == op via 0x100f1390, read
       [nor_offset .. nor_offset + size] through the spi_flash device at
       *(u32*)0x38012af4 (api->read at dev+8 -> api+0) and stream chunks.
+    * Backpressure: after each chunk, wait until the 40-slot stock BLE notify
+      ring buffer (0x38094588) drains via log_ringbuf_is_empty (0x1005f748),
+      sleeping os_sleep(10ms) (0x10039e46) between polls so large partitions
+      cannot overflow the ring buffer (which stalled v1 at ~41-51 chunks).
     * Abort immediately (-4) when upload_cb returns 0.
     * Return 0 -> stock 0x1004e3ec sends the 0xDC end packet with err=0.
 
@@ -60,43 +64,58 @@ PATCH_A = [
 WORKER_C = r"""
 #include <stdint.h>
 
-typedef uint32_t (*upload_fn_t)(void *ctx, const void *buf, uint32_t len);
-typedef const uint32_t *(*part_get_fn_t)(uint32_t part_id);
-typedef int (*flash_read_fn_t)(const void *dev, uint32_t off, void *dst, uint32_t len);
+extern const uint32_t *partition_get_by_id(uint32_t part_id);
+extern uint32_t log_ringbuf_is_empty(void);
+extern void os_sleep(uint32_t ms);
 
-int flash_dump_worker(upload_fn_t upload_cb, void *ctx, uint32_t op) {
+int flash_dump_worker(
+    uint32_t (*upload_cb)(void *ctx, const void *buf, uint32_t len),
+    void *ctx,
+    uint32_t op
+) {
     if (!upload_cb) return -22;
-    if (op == 0) {
-        // Dump 0x300 bytes of g_part_table from SRAM (*(uint32_t*)0x3801c9c4)
-        const uint8_t *p = *(const uint8_t *const *)0x3801c9c4u;
+    const uint8_t *p = 0;
+    const uint32_t *dev = 0;
+    int (*read_fn)(const void *, uint32_t, void *, uint32_t) = 0;
+    uint32_t off = 0, rem = 0x300u;
+    if (!op) {
+        p = *(const uint8_t *const *)0x3801c9c4u;
         if (!p) return -2;
-        for (uint32_t rem = 0x300u; rem > 0; ) {
-            uint32_t n = rem > 240u ? 240u : rem;
-            if (!upload_cb(ctx, p, n)) return -4;
-            p += n;
-            rem -= n;
-        }
-        return 0;
+    } else {
+        const uint32_t *part = partition_get_by_id(op);
+        if (!part) return -2;
+        off = part[3];
+        rem = part[4];
+        dev = *(const uint32_t *const *)0x38012af4u;
+        if (!dev) return -19;
+        read_fn = (int (*)(const void *, uint32_t, void *, uint32_t))((const uint32_t *)dev[2])[0];
     }
-    // op >= 2: dump SPI NOR partition with part_id = op
-    const uint32_t *part = ((part_get_fn_t)0x100f1391u)(op);
-    if (!part) return -2;
-    uint32_t off = part[3]; // +0x0c: nor_offset
-    uint32_t rem = part[4]; // +0x10: size
-    const uint32_t *dev = *(const uint32_t *const *)0x38012af4u; // spi_flash device
-    if (!dev) return -19;
-    const uint32_t *api = (const uint32_t *)dev[2]; // dev->api (+0x08)
-    flash_read_fn_t read_fn = (flash_read_fn_t)api[0]; // api->read (+0x00)
     uint8_t buf[240];
-    while (rem > 0) {
+    while (rem) {
         uint32_t n = rem > 240u ? 240u : rem;
-        if (read_fn(dev, off, buf, n) != 0) return -5;
-        if (!upload_cb(ctx, buf, n)) return -4;
-        off += n;
+        const void *src = p;
+        if (dev) {
+            if (read_fn(dev, off, buf, n)) return -5;
+            src = buf;
+            off += n;
+        } else {
+            p += n;
+        }
+        if (!upload_cb(ctx, src, n)) return -4;
+        while (!log_ringbuf_is_empty()) os_sleep(10u);
         rem -= n;
     }
     return 0;
 }
+"""
+
+WORKER_LD = f"""
+ENTRY(flash_dump_worker)
+SECTIONS {{
+  . = 0x{WORKER_VA:08x};
+  .text : {{ *(.text*) }}
+  /DISCARD/ : {{ *(.ARM.*) *(.comment) *(.note*) }}
+}}
 """
 
 
@@ -105,65 +124,81 @@ def va_to_file_offset(va: int) -> int:
 
 
 def compile_worker(tmpdir: Path) -> bytes:
-    """Compile WORKER_C to a relocation-free Thumb-2 .text payload <= 204 bytes."""
+    """Compile and link WORKER_C at 0x1005c250 as a raw Thumb-2 .text <= 204 bytes."""
     clang = shutil.which("clang")
+    lld = shutil.which("ld.lld")
     objcopy = shutil.which("llvm-objcopy")
     readelf = shutil.which("llvm-readelf")
     nm = shutil.which("llvm-nm")
-    if not all([clang, objcopy, readelf, nm]):
-        missing = [n for n, p in [("clang", clang), ("llvm-objcopy", objcopy), ("llvm-readelf", readelf), ("llvm-nm", nm)] if not p]
+    if not all([clang, lld, objcopy, readelf, nm]):
+        missing = [
+            n
+            for n, p in [
+                ("clang", clang),
+                ("ld.lld", lld),
+                ("llvm-objcopy", objcopy),
+                ("llvm-readelf", readelf),
+                ("llvm-nm", nm),
+            ]
+            if not p
+        ]
         raise SystemExit(f"missing required LLVM tool(s): {', '.join(missing)}")
 
     c_path = tmpdir / "flash_dump_worker.c"
     o_path = tmpdir / "flash_dump_worker.o"
+    ld_path = tmpdir / "flash_dump_worker.ld"
+    elf_path = tmpdir / "flash_dump_worker.elf"
     bin_path = tmpdir / "flash_dump_worker.text.bin"
     c_path.write_text(WORKER_C, encoding="utf-8")
+    ld_path.write_text(WORKER_LD, encoding="utf-8")
 
-    cmd = [
-        clang,
-        "--target=thumbv7em-none-eabihf",
-        "-mcpu=cortex-m4",
-        "-mthumb",
-        "-Os",
-        "-fomit-frame-pointer",
-        "-fno-builtin",
-        "-ffreestanding",
-        "-fno-pic",
-        "-fno-pie",
-        "-mno-unaligned-access",
-        "-fno-unwind-tables",
-        "-fno-asynchronous-unwind-tables",
-        "-c",
-        str(c_path),
-        "-o",
-        str(o_path),
-    ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(
+        [
+            clang,
+            "--target=thumbv7em-none-eabihf",
+            "-mcpu=cortex-m4",
+            "-mthumb",
+            "-Oz",
+            "-fomit-frame-pointer",
+            "-fno-builtin",
+            "-ffreestanding",
+            "-fno-pic",
+            "-fno-pie",
+            "-mno-unaligned-access",
+            "-fno-unwind-tables",
+            "-fno-asynchronous-unwind-tables",
+            "-c",
+            str(c_path),
+            "-o",
+            str(o_path),
+        ],
+        check=True,
+    )
 
-    undef = subprocess.run([nm, "-u", str(o_path)], capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(
+        [
+            lld,
+            "-T",
+            str(ld_path),
+            "--defsym=partition_get_by_id=0x100f1391",
+            "--defsym=log_ringbuf_is_empty=0x1005f749",
+            "--defsym=os_sleep=0x10039e47",
+            str(o_path),
+            "-o",
+            str(elf_path),
+        ],
+        check=True,
+    )
+
+    undef = subprocess.run([nm, "-u", str(elf_path)], capture_output=True, text=True, check=True).stdout.strip()
     if undef:
-        raise SystemExit(f"compiled worker has undefined symbols:\n{undef}")
+        raise SystemExit(f"linked worker has undefined symbols:\n{undef}")
 
-    relocs = subprocess.run([readelf, "-r", str(o_path)], capture_output=True, text=True, check=True).stdout
-    sections = subprocess.run([readelf, "-S", str(o_path)], capture_output=True, text=True, check=True).stdout
-    # LLVM's ARM backend still emits a discardable .ARM.exidx entry for the
-    # function prologue; the only allowed relocation is that EHABI unwind
-    # entry, which is never copied into .text. Any relocation applying to
-    # .text itself (e.g. a call to memcpy / literal in .rodata) is fatal.
-    rel_sec_names = []
-    for line in sections.splitlines():
-        if " .rel" in line:
-            parts = line.split()
-            for p in parts:
-                if p.startswith(".rel"):
-                    rel_sec_names.append(p)
-    bad = [s for s in rel_sec_names if s != ".rel.ARM.exidx"]
-    if bad:
-        raise SystemExit(f"compiled worker has unexpected relocation section(s): {bad}\n{relocs}")
-    if any(s == ".rel.text" for s in rel_sec_names):
-        raise SystemExit(f"compiled worker has .text relocations:\n{relocs}")
+    relocs = subprocess.run([readelf, "-r", str(elf_path)], capture_output=True, text=True, check=True).stdout
+    if "Relocation section" in relocs:
+        raise SystemExit(f"linked worker unexpectedly contains relocations:\n{relocs}")
 
-    subprocess.run([objcopy, "-O", "binary", "--only-section=.text", str(o_path), str(bin_path)], check=True)
+    subprocess.run([objcopy, "-O", "binary", "--only-section=.text", str(elf_path), str(bin_path)], check=True)
     code = bin_path.read_bytes()
     if len(code) > WORKER_MAX_BYTES:
         raise SystemExit(f"worker code too large: {len(code)} > {WORKER_MAX_BYTES} bytes")
