@@ -460,6 +460,18 @@ use super::*;
             .filter(|&(x, y)| px_lum(x, y) > 400)
             .count();
         assert!(globe_lit > 120, "expected globe icon pixels in language_view header, got {globe_lit}");
+        // "Language" header (sans32 A1 continuous bitstream) next to the globe icon.
+        let language_lit = (40..78)
+            .flat_map(|y| (180..330).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 400)
+            .count();
+        assert!(language_lit > 600, "expected 'Language' A1 header pixels, got {language_lit}");
+        // "Next" button label (sans32 A1) inside bottom pill.
+        let next_lit = (380..425)
+            .flat_map(|y| (190..280).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 400)
+            .count();
+        assert!(next_lit > 250, "expected 'Next' A1 button pixels, got {next_lit}");
         // Card interior (#101010 = rgb(16,16,16)) around (x=100..140, y=180..250) must be uniform dark grey, not black.
         let card_fill_px = (180..250)
             .flat_map(|y| (100..140).map(move |x| (x, y)))

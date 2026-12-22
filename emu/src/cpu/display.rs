@@ -64,15 +64,17 @@ pub(super) fn composite_de_frame(
         }
     }
     // DE_CTL bits 25/26/27 (0x02/0x04/0x08 << 24) = l0/l1/l2 enable.
-    // Also handle single-layer direct blit mode (ctl & 0x0e00_0000 == 0, ctl & 0x20 == 0, rt_ctl == 0x80)
+    // Also handle single-layer direct blit mode (ctl & 0x0e00_0000 == 0, ctl & 0x20 == 0)
     // where l2 holds a direct source image (e.g. 40x40 RGB565 icon in language_view).
+    let ctl1 = mm.regs.get(&0x4006_c024).copied().unwrap_or(0) as u32;
+    let abmp_ctl = mm.regs.get(&0x4006_c340).copied().unwrap_or(0) as u32;
     let direct_l2 = (ctl & 0x0e00_0000) == 0 && (ctl & (1 << 5)) == 0;
-    for (en_bit, base) in [
-        (1u32 << 25, 0x4006_c100u64),
-        (1u32 << 26, 0x4006_c200u64),
-        (1u32 << 27, 0x4006_c700u64),
+    for (layer_idx, en_bit, base) in [
+        (0u32, 1u32 << 25, 0x4006_c100u64),
+        (1u32, 1u32 << 26, 0x4006_c200u64),
+        (2u32, 1u32 << 27, 0x4006_c700u64),
     ] {
-        if (ctl & en_bit) == 0 && !(direct_l2 && base == 0x4006_c700) {
+        if (ctl & en_bit) == 0 && !(direct_l2 && layer_idx == 2) {
             continue;
         }
         let l_raw = mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32;
@@ -83,7 +85,6 @@ pub(super) fn composite_de_frame(
         let l_addr = dma_to_cpu_addr(l_raw);
         let l_pos = mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32;
         let l_stride = mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as usize;
-        let l_len = mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as usize;
         let l_def = mm.regs.get(&(base + 0x1c)).copied().unwrap_or(0) as u32;
         let lx = (l_pos & 0xffff) as usize;
         let ly = ((l_pos >> 16) & 0xffff) as usize;
@@ -97,11 +98,12 @@ pub(super) fn composite_de_frame(
         if l_addr == wb_addr {
             continue;
         }
-        let px_count = lw * lh;
         let dr_def = ((l_def >> 16) & 0xff) as u32;
         let dg_def = ((l_def >> 8) & 0xff) as u32;
         let db_def = (l_def & 0xff) as u32;
-        let def_565 = (((dr_def >> 3) << 11) | ((dg_def >> 2) << 5) | (db_def >> 3)) as u16;
+        let sr_def = dr_def >> 3;
+        let sg_def = dg_def >> 2;
+        let sb_def = db_def >> 3;
         let copy_bytes = (lw * 2).min(stride);
 
         let blend_565 = |dst_p: u16, sr: u32, sg: u32, sb: u32, a: u32| -> u16 {
@@ -121,71 +123,115 @@ pub(super) fn composite_de_frame(
             ((rr << 11) | (rg << 5) | rb) as u16
         };
 
-        let is_a1 = l_len > 0 && l_len <= (px_count + 7) / 8 + 1 && l_stride <= (lw + 7) / 8;
-        let is_a8 = !is_a1 && ((l_len == px_count) || (l_stride == lw && l_def != 0));
+        // Exact ATS3085S DE format decode from firmware table @ 0x101af7f4:
+        //   - l2 format code: DE_CTL1 (0x4006_c024) bits [25:21]
+        //   - l0/l1/l2 alpha/index sub-format: lx_abmp_ctl (0x4006_c340) bits [7:0]/[15:8]/[23:16]
+        //     (0x00/0x08 = 8bpp, 0x05/0x0d = 4bpp, 0x87/0x0f = 2bpp, 0x86/0x0e = 1bpp MSB-first)
+        let fmt_code = if layer_idx == 2 {
+            (ctl1 >> 21) & 0x1f
+        } else {
+            0x00
+        };
+        let abmp_sub = (abmp_ctl >> (layer_idx * 8)) & 0xff;
 
-        if is_a1 {
-            // Packed 1-bit MSB-first font glyph mask tinted with l_def_color (0x00RRGGBB).
-            let bit_len = (px_count + 7) / 8;
-            if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
-                let sr = dr_def >> 3;
-                let sg = dg_def >> 2;
-                let sb = db_def >> 3;
+        match (fmt_code, abmp_sub) {
+            (0x07, 0x86 | 0x0e | 0x82) => {
+                // A1: packed 1-bit MSB-first continuous bitstream tinted with l_def_color (0x00RRGGBB).
+                let bit_len = (lw * lh + 7) / 8;
+                if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
+                    let out_p = ((sr_def << 11) | (sg_def << 5) | sb_def) as u16;
+                    for y in 0..lh {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let bi = y * lw + x;
+                            let set = ((bits[bi >> 3] >> (7 - (bi & 7))) & 1) != 0;
+                            if set {
+                                dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                            }
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
+                }
+            }
+            (0x07, 0x87 | 0x0f) => {
+                // A2: packed 2-bit MSB-first alpha mask tinted with l_def_color.
+                let row_str = if l_stride == 0 { (lw + 3) / 4 } else { l_stride };
+                let row_bytes = (lw + 3) / 4;
                 for y in 0..lh {
-                    let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
-                    let mut dst_row = uc
-                        .mem_read_as_vec(dst_addr, copy_bytes)
-                        .unwrap_or_else(|_| vec![0u8; copy_bytes]);
-                    for x in 0..lw.min(copy_bytes / 2) {
-                        let bi = y * lw + x;
-                        let set = ((bits[bi >> 3] >> (7 - (bi & 7))) & 1) != 0;
-                        if set {
-                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&def_565.to_le_bytes());
-                            let _ = (sr, sg, sb);
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, row_bytes) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let shift = (3 - (x & 3)) * 2;
+                            let a = (((src_row[x >> 2] >> shift) & 0x03) as u32) * 85;
+                            if a == 0 {
+                                continue;
+                            }
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
                     }
-                    let _ = uc.mem_write(dst_addr, &dst_row);
                 }
             }
-        } else if is_a8 {
-            // 8-bit alpha mask tinted with l_def_color (0x00RRGGBB).
-            let sr = dr_def >> 3;
-            let sg = dg_def >> 2;
-            let sb = db_def >> 3;
-            let row_str = if l_stride == 0 { lw } else { l_stride };
-            for y in 0..lh {
-                if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw) {
-                    let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
-                    let mut dst_row = uc
-                        .mem_read_as_vec(dst_addr, copy_bytes)
-                        .unwrap_or_else(|_| vec![0u8; copy_bytes]);
-                    for x in 0..lw.min(copy_bytes / 2) {
-                        let a = src_row[x] as u32;
-                        if a == 0 {
-                            continue;
+            (0x07, 0x05 | 0x0d | 0x01) => {
+                // A4: packed 4-bit MSB-first alpha mask tinted with l_def_color.
+                let row_str = if l_stride == 0 { (lw + 1) / 2 } else { l_stride };
+                let row_bytes = (lw + 1) / 2;
+                for y in 0..lh {
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, row_bytes) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let nib = if (x & 1) == 0 { src_row[x >> 1] >> 4 } else { src_row[x >> 1] & 0x0f };
+                            let a = (nib as u32) * 17;
+                            if a == 0 {
+                                continue;
+                            }
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
-                        let out_p = blend_565(d, sr, sg, sb, a);
-                        dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        let _ = uc.mem_write(dst_addr, &dst_row);
                     }
-                    let _ = uc.mem_write(dst_addr, &dst_row);
                 }
             }
-        } else if l_stride > 0 {
-            let bpp = if l_stride >= lw * 4 {
-                4
-            } else if l_stride >= lw * 3 {
-                3
-            } else {
-                2
-            };
-            for y in 0..lh {
-                if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, lw * bpp) {
-                    let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
-                    if bpp == 2 {
-                        let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
-                    } else if bpp == 3 {
-                        // ARGB8565: RGB565 LE + A8 at [x*3 + 2]
+            (0x07, 0x00 | 0x08) => {
+                // A8: 8-bit alpha mask tinted with l_def_color.
+                let row_str = if l_stride == 0 { lw } else { l_stride };
+                for y in 0..lh {
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let a = src_row[x] as u32;
+                            if a == 0 {
+                                continue;
+                            }
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
+                }
+            }
+            (0x06, _) => {
+                // ARGB8565: RGB565 LE + A8 at [x*3 + 2].
+                let row_str = if l_stride == 0 { lw * 3 } else { l_stride };
+                for y in 0..lh {
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 3) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
                             .mem_read_as_vec(dst_addr, copy_bytes)
                             .unwrap_or_else(|_| vec![0u8; copy_bytes]);
@@ -206,7 +252,15 @@ pub(super) fn composite_de_frame(
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
                         let _ = uc.mem_write(dst_addr, &dst_row);
-                    } else {
+                    }
+                }
+            }
+            (0x03, _) => {
+                // ARGB8888 / BGRA8888: 4 bytes per pixel.
+                let row_str = if l_stride == 0 { lw * 4 } else { l_stride };
+                for y in 0..lh {
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 4) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
                             .mem_read_as_vec(dst_addr, copy_bytes)
                             .unwrap_or_else(|_| vec![0u8; copy_bytes]);
@@ -223,6 +277,35 @@ pub(super) fn composite_de_frame(
                     }
                 }
             }
+            (0x02, _) => {
+                // RGB888 (opaque 24-bit BGR).
+                let row_str = if l_stride == 0 { lw * 3 } else { l_stride };
+                for y in 0..lh {
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 3) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = vec![0u8; copy_bytes];
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let b = (src_row[x * 3] as u16) >> 3;
+                            let g = (src_row[x * 3 + 1] as u16) >> 2;
+                            let r = (src_row[x * 3 + 2] as u16) >> 3;
+                            let out_p = (r << 11) | (g << 5) | b;
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
+                }
+            }
+            (0x00, _) => {
+                // RGB565 (16 bpp direct copy).
+                let row_str = if l_stride == 0 { lw * 2 } else { l_stride };
+                for y in 0..lh {
+                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 2) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
