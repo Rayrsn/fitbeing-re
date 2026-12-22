@@ -937,6 +937,21 @@ use super::*;
         let before = s.read_framebuffer_rgba(466, 466).expect("read view 59");
         let target = s.cycle_carousel_view(1).expect("cycle carousel right to Activity");
         assert_eq!(target, 55, "expected view 55 (Daily Activity) after view 59");
+        // Verify DE_CTL1 bit 0 Q12 bilinear scaling on view 51 ("Suggestions" / "Recently" icons):
+        // the middle Camera icon (x=181..285, y=226..310) must be rounded at the bottom (corners dark)
+        // and lit near bottom-center instead of flat-clipped.
+        let v51_raw = s.uc.mem_read_as_vec(0x3820_b1c0, 466 * 466 * 2).expect("read view 51 buffer");
+        let v51_rgba = crate::cpu::display::decode_rgb565_to_rgba(&v51_raw, 466, 466);
+        let lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 466 + x) * 4;
+            v51_rgba[i] as u32 + v51_rgba[i + 1] as u32 + v51_rgba[i + 2] as u32
+        };
+        let cam_bot_mid = lum(233, 305);
+        let cam_bot_corner = lum(182, 307);
+        assert!(
+            cam_bot_mid > 250 && cam_bot_corner < 120,
+            "expected scaled rounded Camera icon on view 51, got mid={cam_bot_mid} corner={cam_bot_corner}"
+        );
         let after = s.read_framebuffer_rgba(466, 466).expect("read view 55");
         let diff_px = before
             .chunks_exact(4)

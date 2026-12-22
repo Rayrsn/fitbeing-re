@@ -310,6 +310,93 @@ pub(super) fn composite_de_frame(
             }
             (0x06, _) => {
                 // ARGB8565: RGB565 LE + A8 at [x*3 + 2].
+                // When DE_CTL1 bit 0 (scale_en) is set on layer 2, ATS3085S DE scales the source
+                // using Q12 registers 0x4006_c600 (src size), 0x4006_c604 (y/x step), 0x4006_c608 (phase).
+                let scale_en = layer_idx == 2 && (ctl1 & 1) != 0;
+                if scale_en {
+                    let sc_sz = mm.regs.get(&0x4006_c600).copied().unwrap_or(0) as u32;
+                    let sc_step = mm.regs.get(&0x4006_c604).copied().unwrap_or(0) as u32;
+                    let sc_ph = mm.regs.get(&0x4006_c608).copied().unwrap_or(0) as u32;
+                    let src_w = (sc_sz & 0xffff) as usize + 1;
+                    let src_h = ((sc_sz >> 16) & 0xffff) as usize + 1;
+                    let x_step = (sc_step & 0xffff) as u32;
+                    let y_step = ((sc_step >> 16) & 0xffff) as u32;
+                    let x_ph0 = (sc_ph & 0xffff) as u32;
+                    let y_ph0 = ((sc_ph >> 16) & 0xffff) as u32;
+                    let row_str = if l_stride == 0 { src_w * 3 } else { l_stride };
+                    if src_w > 0 && src_h > 0 && x_step > 0 && y_step > 0 && row_str * src_h <= 2 * 1024 * 1024 {
+                        if let Ok(src_buf) = uc.mem_read_as_vec(l_addr, row_str * src_h) {
+                            let sample_px = |sx: usize, sy: usize| -> (u32, u32, u32, u32) {
+                                let off = sy * row_str + sx * 3;
+                                if off + 3 > src_buf.len() {
+                                    return (0, 0, 0, 0);
+                                }
+                                let p = u16::from_le_bytes([src_buf[off], src_buf[off + 1]]);
+                                (
+                                    ((p >> 11) & 0x1f) as u32,
+                                    ((p >> 5) & 0x3f) as u32,
+                                    (p & 0x1f) as u32,
+                                    src_buf[off + 2] as u32,
+                                )
+                            };
+                            for y in 0..lh {
+                                let sy_q = y_ph0 + (y as u32) * y_step;
+                                let sy0 = ((sy_q >> 12) as usize).min(src_h - 1);
+                                let sy1 = (sy0 + 1).min(src_h - 1);
+                                let fy = sy_q & 0xfff;
+                                let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                                let mut dst_row = uc
+                                    .mem_read_as_vec(dst_addr, copy_bytes)
+                                    .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                                for x in 0..lw.min(copy_bytes / 2) {
+                                    let sx_q = x_ph0 + (x as u32) * x_step;
+                                    let sx0 = ((sx_q >> 12) as usize).min(src_w - 1);
+                                    let sx1 = (sx0 + 1).min(src_w - 1);
+                                    let fx = sx_q & 0xfff;
+                                    let (r00, g00, b00, a00) = sample_px(sx0, sy0);
+                                    let (r10, g10, b10, a10) = sample_px(sx1, sy0);
+                                    let (r01, g01, b01, a01) = sample_px(sx0, sy1);
+                                    let (r11, g11, b11, a11) = sample_px(sx1, sy1);
+                                    let w00 = ((4096 - fx) * (4096 - fy)) as u64;
+                                    let w10 = (fx * (4096 - fy)) as u64;
+                                    let w01 = ((4096 - fx) * fy) as u64;
+                                    let w11 = (fx * fy) as u64;
+                                    let a_num = (a00 as u64) * w00
+                                        + (a10 as u64) * w10
+                                        + (a01 as u64) * w01
+                                        + (a11 as u64) * w11;
+                                    let a = (a_num >> 24).min(255) as u32;
+                                    if a == 0 {
+                                        continue;
+                                    }
+                                    let sr = (((r00 as u64) * (a00 as u64) * w00
+                                        + (r10 as u64) * (a10 as u64) * w10
+                                        + (r01 as u64) * (a01 as u64) * w01
+                                        + (r11 as u64) * (a11 as u64) * w11)
+                                        / a_num.max(1))
+                                    .min(31) as u32;
+                                    let sg = (((g00 as u64) * (a00 as u64) * w00
+                                        + (g10 as u64) * (a10 as u64) * w10
+                                        + (g01 as u64) * (a01 as u64) * w01
+                                        + (g11 as u64) * (a11 as u64) * w11)
+                                        / a_num.max(1))
+                                    .min(63) as u32;
+                                    let sb = (((b00 as u64) * (a00 as u64) * w00
+                                        + (b10 as u64) * (a10 as u64) * w10
+                                        + (b01 as u64) * (a01 as u64) * w01
+                                        + (b11 as u64) * (a11 as u64) * w11)
+                                        / a_num.max(1))
+                                    .min(31) as u32;
+                                    let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                                    let out_p = blend_565(d, sr, sg, sb, a);
+                                    dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                                }
+                                let _ = uc.mem_write(dst_addr, &dst_row);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let row_str = if l_stride == 0 { lw * 3 } else { l_stride };
                 for y in 0..lh {
                     if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 3) {

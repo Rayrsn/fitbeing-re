@@ -322,6 +322,20 @@ Even better: multi-view compositing revealed that tapping **`Next`** on `view 76
 - **`9e2d772`** — Added virtual I2C slave responses (`CST816T` `0x15` with live touch regs & `CHIP_ID=0xB5`, `LIS2DH12` `0x18/0x19` with `WHO_AM_I=0x33` & `+1g` Z, `HX3918` `0x44` with ID `0x27`) and immediate `PMUADC_CTL` → pending completion for masked channels (including temperature ch3).
 - Signature-resolved `view_cache_set_focus_view` (`0x100e_fd5c`) and `g_view_cache` (`0x3800_9928`), factored `composite_view_surfaces_rgba` into `display.rs` (shared by GUI and `--dump-fb`), and wired horizontal swipe gestures in `krono-emu ui` to `cycle_carousel_view(±1)` so swiping left from the watchface (`view 59`) switches live to Daily Activity (`view 55`, real `part_42_user.bin` data) (`23/23` tests passing).
 
+### Hardware `DE` Q12 Bilinear Scaling (`view 51` `Suggestions` Icons)
+
+Disassembling the Display Engine driver at `0x101f_7978` revealed the exact hardware scaler registers:
+- **`0x4006_c024` bit 0 (`DE_CTL1`):** `scale_en`
+- **`0x4006_c600`:** `rt_src_img_size` = `((src_h - 1) << 16) | (src_w - 1)` (`120×120` = `0x0077_0077`)
+- **`0x4006_c604`:** `scale_step` = `(y_step_q12 << 16) | x_step_q12` (`0x16f0_127c` -> `120×120` → `104×84`)
+- **`0x4006_c608`:** initial Q12 `(x_phase, y_phase)`
+
+Implementing `u64`-safe Q12 bilinear premultiplied-alpha scaling for `ARGB8565` in `emu/src/cpu/display.rs` immediately turned the flat-clipped `Suggestions` / `Recently` icons into crisp, fully rounded squircles.
+
+![Real unmodified v1.0.6 Suggestions view 51 with DE Q12 bilinear scaled icons](images/15_suggestions_view51_scaled.png)
+
+*Figure 15 — Unmodified `v1.0.6` `Suggestions` (`view 51`) after implementing exact ATS3085S `DE` Q12 bilinear scaling (`0x4006_c600..0x4006_c608`): Infinity, Camera, and Runner icons render as crisp, fully rounded squircles.*
+
 ---
 
 ## Reproducing the Captures
