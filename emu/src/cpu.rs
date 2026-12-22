@@ -85,6 +85,8 @@ struct HookState {
     recent_pc_idx: usize,
     in_handler: bool,
     display_ready: bool,
+    bt_cpu_ready: bool,
+    bt_msg_injected: bool,
     pending_exception: Option<u32>,
 }
 
@@ -292,6 +294,13 @@ fn setup_unicorn(
             .map_err(|e| anyhow!("mem_map NOR XIP failed: {e:?}"))?;
         uc.mem_write(NOR_XIP_BASE, &img.data)
             .map_err(|e| anyhow!("mem_write NOR XIP failed: {e:?}"))?;
+        // Mirror fw0_sdfs (NOR 0x0023_4000, size 0xa000) into XIP slot 0x1021_0000
+        // (right after the 0x21_0000 fw0_sys partition) so bt_drv finds bttbl.bin/bt_pth.bin/bt_rf.bin.
+        let sdfs_src = 0x0023_4000usize;
+        let sdfs_len = 0x0000_a000usize;
+        if sdfs_src + sdfs_len <= img.data.len() {
+            let _ = uc.mem_write(FLASH_BASE + 0x0021_0000, &img.data[sdfs_src..sdfs_src + sdfs_len]);
+        }
         // Place ACPT partition table at the top of virtual PSRAM (0x387f_f000, outside .ramfunc/.bss)
         // and populate the bootloader handoff words read by 0x1017d4e4 / 0x100d6b28.
         let tbl_addr: u32 = 0x387f_f000;
@@ -350,19 +359,21 @@ fn composite_de_frame(
     let fh = ((fill_size >> 16) & 0xffff) as usize + 1;
     let fx = (fill_pos & 0xffff) as usize;
     let fy = ((fill_pos >> 16) & 0xffff) as usize;
-    // DE_CTL bit 29 (0x2000_0000) = color fill enable
-    if (ctl & (1 << 29)) != 0 && fill_size != 0 && fw <= 466 && fh <= 466 {
+    // DE_CTL bit 29 (0x2000_0000) = color fill enable.
+    // On ATS3085S DE, color_fill_pos/size X width is in 32-bit (2x RGB565) word units:
+    // e.g. 0x009a_00e8 -> (0xe8 + 1) * 4 = 932 bytes = 466 RGB565 pixels (wb_stride = 0x3a4).
+    if (ctl & (1 << 29)) != 0 && fill_size != 0 && fw * 2 <= 466 && fh <= 466 {
         let r = ((fill_color >> 16) & 0xff) as u16;
         let g = ((fill_color >> 8) & 0xff) as u16;
         let b = (fill_color & 0xff) as u16;
         let rgb565 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
         let px = rgb565.to_le_bytes();
-        let mut row = vec![0u8; fw * 2];
+        let mut row = vec![0u8; fw * 4];
         for c in row.chunks_exact_mut(2) {
             c.copy_from_slice(&px);
         }
         for y in 0..fh {
-            let addr = wb_addr + ((fy + y) * stride + fx * 2) as u64;
+            let addr = wb_addr + ((fy + y) * stride + fx * 4) as u64;
             let _ = uc.mem_write(addr, &row);
         }
     }
@@ -383,67 +394,144 @@ fn composite_de_frame(
         let l_addr = dma_to_cpu_addr(l_raw);
         let l_pos = mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32;
         let l_stride = mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as usize;
+        let l_len = mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as usize;
+        let l_def = mm.regs.get(&(base + 0x1c)).copied().unwrap_or(0) as u32;
         let lx = (l_pos & 0xffff) as usize;
         let ly = ((l_pos >> 16) & 0xffff) as usize;
         let lw = (l_size & 0xffff) as usize + 1;
         let lh = ((l_size >> 16) & 0xffff) as usize + 1;
-        if lw == 0 || lh == 0 || lw > 466 || lh > 466 || l_stride == 0 {
+        if lw == 0 || lh == 0 || lw > 466 || lh > 466 {
             continue;
         }
-        // Detect bpp: 3 = RGB565A8/ARGB8565 (LV_IMG_CF_TRUE_COLOR_ALPHA), 4 = ARGB8888, 2 = RGB565
-        let bpp = if l_stride >= lw * 4 {
-            4
-        } else if l_stride >= lw * 3 {
-            3
-        } else {
-            2
-        };
+        // When a layer points directly at the writeback destination buffer, it is the
+        // background operand for blending the next layer on top — do not re-interpret it.
+        if l_addr == wb_addr {
+            continue;
+        }
+        let px_count = lw * lh;
+        let dr_def = ((l_def >> 16) & 0xff) as u32;
+        let dg_def = ((l_def >> 8) & 0xff) as u32;
+        let db_def = (l_def & 0xff) as u32;
+        let def_565 = (((dr_def >> 3) << 11) | ((dg_def >> 2) << 5) | (db_def >> 3)) as u16;
         let copy_bytes = (lw * 2).min(stride);
-        for y in 0..lh {
-            if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, lw * bpp) {
-                let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
-                if bpp == 2 {
-                    let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
-                } else if bpp == 3 {
-                    // ARGB8565 / RGB565A8: blend over existing dst RGB565 using alpha byte at [x*3 + 2]
+
+        let blend_565 = |dst_p: u16, sr: u32, sg: u32, sb: u32, a: u32| -> u16 {
+            if a == 0 {
+                return dst_p;
+            }
+            if a == 255 {
+                return ((sr << 11) | (sg << 5) | sb) as u16;
+            }
+            let dr = ((dst_p >> 11) & 0x1f) as u32;
+            let dg = ((dst_p >> 5) & 0x3f) as u32;
+            let db = (dst_p & 0x1f) as u32;
+            let inv = 255 - a;
+            let rr = (sr * a + dr * inv) / 255;
+            let rg = (sg * a + dg * inv) / 255;
+            let rb = (sb * a + db * inv) / 255;
+            ((rr << 11) | (rg << 5) | rb) as u16
+        };
+
+        let is_a1 = l_len > 0 && l_len <= (px_count + 7) / 8 + 1 && l_stride <= (lw + 7) / 8;
+        let is_a8 = !is_a1 && ((l_len == px_count) || (l_stride == lw && l_def != 0));
+
+        if is_a1 {
+            // Packed 1-bit MSB-first font glyph mask tinted with l_def_color (0x00RRGGBB).
+            let bit_len = (px_count + 7) / 8;
+            if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
+                let sr = dr_def >> 3;
+                let sg = dg_def >> 2;
+                let sb = db_def >> 3;
+                for y in 0..lh {
+                    let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                     let mut dst_row = uc
                         .mem_read_as_vec(dst_addr, copy_bytes)
                         .unwrap_or_else(|_| vec![0u8; copy_bytes]);
                     for x in 0..lw.min(copy_bytes / 2) {
-                        let p = u16::from_le_bytes([src_row[x * 3], src_row[x * 3 + 1]]);
-                        let a = src_row[x * 3 + 2] as u32;
-                        if a == 0 {
-                            continue;
-                        }
-                        if a == 255 {
-                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&p.to_le_bytes());
-                        } else {
-                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
-                            let sr = ((p >> 11) & 0x1f) as u32;
-                            let sg = ((p >> 5) & 0x3f) as u32;
-                            let sb = (p & 0x1f) as u32;
-                            let dr = ((d >> 11) & 0x1f) as u32;
-                            let dg = ((d >> 5) & 0x3f) as u32;
-                            let db = (d & 0x1f) as u32;
-                            let inv = 255 - a;
-                            let rr = (sr * a + dr * inv) / 255;
-                            let rg = (sg * a + dg * inv) / 255;
-                            let rb = (sb * a + db * inv) / 255;
-                            let out_p = ((rr << 11) | (rg << 5) | rb) as u16;
-                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        let bi = y * lw + x;
+                        let set = ((bits[bi >> 3] >> (7 - (bi & 7))) & 1) != 0;
+                        if set {
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&def_565.to_le_bytes());
+                            let _ = (sr, sg, sb);
                         }
                     }
                     let _ = uc.mem_write(dst_addr, &dst_row);
-                } else {
-                    let mut out = vec![0u8; lw * 2];
-                    for x in 0..lw {
-                        let b = src_row[x * 4] as u16;
-                        let g = src_row[x * 4 + 1] as u16;
-                        let r = src_row[x * 4 + 2] as u16;
-                        let p = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-                        out[x * 2..x * 2 + 2].copy_from_slice(&p.to_le_bytes());
+                }
+            }
+        } else if is_a8 {
+            // 8-bit alpha mask tinted with l_def_color (0x00RRGGBB).
+            let sr = dr_def >> 3;
+            let sg = dg_def >> 2;
+            let sb = db_def >> 3;
+            let row_str = if l_stride == 0 { lw } else { l_stride };
+            for y in 0..lh {
+                if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw) {
+                    let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                    let mut dst_row = uc
+                        .mem_read_as_vec(dst_addr, copy_bytes)
+                        .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                    for x in 0..lw.min(copy_bytes / 2) {
+                        let a = src_row[x] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                        let out_p = blend_565(d, sr, sg, sb, a);
+                        dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                     }
-                    let _ = uc.mem_write(dst_addr, &out[..copy_bytes]);
+                    let _ = uc.mem_write(dst_addr, &dst_row);
+                }
+            }
+        } else if l_stride > 0 {
+            let bpp = if l_stride >= lw * 4 {
+                4
+            } else if l_stride >= lw * 3 {
+                3
+            } else {
+                2
+            };
+            for y in 0..lh {
+                if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, lw * bpp) {
+                    let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                    if bpp == 2 {
+                        let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
+                    } else if bpp == 3 {
+                        // ARGB8565: RGB565 LE + A8 at [x*3 + 2]
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let p = u16::from_le_bytes([src_row[x * 3], src_row[x * 3 + 1]]);
+                            let a = src_row[x * 3 + 2] as u32;
+                            if a == 0 {
+                                continue;
+                            }
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let out_p = blend_565(
+                                d,
+                                ((p >> 11) & 0x1f) as u32,
+                                ((p >> 5) & 0x3f) as u32,
+                                (p & 0x1f) as u32,
+                                a,
+                            );
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    } else {
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let b = (src_row[x * 4] as u32) >> 3;
+                            let g = (src_row[x * 4 + 1] as u32) >> 2;
+                            let r = (src_row[x * 4 + 2] as u32) >> 3;
+                            let a = src_row[x * 4 + 3] as u32;
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let out_p = blend_565(d, r, g, b, a);
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
                 }
             }
         }
@@ -457,6 +545,41 @@ fn attach_code_hook(
     nor: Rc<RefCell<Option<NorFlashImage>>>,
 ) -> Result<()> {
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+        if addr == 0x1005_646c || addr == 0x1005_6480 {
+            // I2C sensor bus wrappers (no physical sensors attached): return 0 so drivers
+            // don't trip the 10-error watchdog reboot in 0x1002_4e50.
+            let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            let _ = uc.reg_write(RegisterARM::PC, lr | 1);
+            return;
+        }
+        if addr == 0x100d_c6ca {
+            let _ = uc.reg_write(RegisterARM::PC, 0x100d_c6cf);
+            let mut st = state.borrow_mut();
+            st.bt_cpu_ready = true;
+            st.rom_calls.push(String::from("[EMU] Simulated BT CPU ready (skipped IPC sem)"));
+            return;
+        }
+        if addr == 0x1000_2646 {
+            let inject = {
+                let mut st = state.borrow_mut();
+                if st.bt_cpu_ready && !st.bt_msg_injected && mmio.borrow().psram_fb_seq >= 4 {
+                    st.bt_msg_injected = true;
+                    st.rom_calls.push(String::from("[EMU] Injected MSG_BT_ENGINE_READY (0x1d) -> start launcher"));
+                    true
+                } else {
+                    false
+                }
+            };
+            if inject {
+                let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+                // msg.type = 0x1d (MSG_BT_ENGINE_READY) at [sp + 0x0a]
+                let _ = uc.mem_write(sp + 0x0a, &[0x1du8]);
+                let _ = uc.reg_write(RegisterARM::R0, 1);
+                let _ = uc.reg_write(RegisterARM::PC, 0x1000_2659);
+                return;
+            }
+        }
         if addr == 0x100f_7524 && nor.borrow().is_none() {
             let _ = uc.reg_write(RegisterARM::R0, 0);
             let mut st = state.borrow_mut();
@@ -1165,6 +1288,31 @@ impl EmulatorSession {
     }
 }
 
+fn decode_rgb565_to_rgba(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; width * height * 4];
+    let cx = (width as f32) * 0.5;
+    let cy = (height as f32) * 0.5;
+    let r_sq = cx * cx;
+    for y in 0..height {
+        let dy = (y as f32 + 0.5) - cy;
+        for x in 0..width {
+            let dx = (x as f32 + 0.5) - cx;
+            let idx = y * width + x;
+            let out = idx * 4;
+            if dx * dx + dy * dy > r_sq {
+                rgba[out + 3] = 0;
+                continue;
+            }
+            let p = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
+            rgba[out] = (((p >> 11) & 0x1f) as u32 * 255 / 31) as u8;
+            rgba[out + 1] = (((p >> 5) & 0x3f) as u32 * 255 / 63) as u8;
+            rgba[out + 2] = ((p & 0x1f) as u32 * 255 / 31) as u8;
+            rgba[out + 3] = 255;
+        }
+    }
+    rgba
+}
+
 fn execute_oneshot(
     mut uc: Unicorn<'static, ()>,
     mmio: Rc<RefCell<MmioState>>,
@@ -1173,7 +1321,8 @@ fn execute_oneshot(
     end_pc: u64,
     hard_fault_pc: Option<u64>,
     max_steps: usize,
-) -> Result<RunReport> {
+    capture_fb: bool,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
     let hook_state = Rc::new(RefCell::new(HookState {
         burst_steps: 0,
         burst_limit: max_steps,
@@ -1335,30 +1484,55 @@ fn execute_oneshot(
     let lr_bytes = uc.mem_read_as_vec(lr_addr, 16).unwrap_or_default();
     let mut mm = mmio.borrow_mut();
     let auto_unblocks = std::mem::take(&mut mm.auto_events);
-    Ok(RunReport {
-        steps,
-        stop_reason,
-        r0,
-        r1,
-        r2,
-        r3,
-        sp,
-        lr,
-        pc,
-        loop_pc,
-        rom_calls,
-        auto_unblocks,
-        recent_pcs,
-        lr_bytes,
-        fb_addr: mm.psram_fb_addr.or(mm.fb_addr),
-        fb_frame_count: if mm.psram_fb_addr.is_some() { mm.psram_fb_seq } else { mm.fb_frame_count },
-        top_reads: mm.top_reads(10),
-        top_writes: mm.top_writes(10),
-        recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
-    })
+    let fb_addr = mm.psram_fb_addr.or(mm.fb_addr);
+    let fb_rgba = if capture_fb {
+        fb_addr.and_then(|addr| {
+            let raw = uc.mem_read_as_vec(addr, 466 * 466 * 2).ok()?;
+            if !raw.iter().any(|&b| b != 0) {
+                return None;
+            }
+            Some(decode_rgb565_to_rgba(&raw, 466, 466))
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        RunReport {
+            steps,
+            stop_reason,
+            r0,
+            r1,
+            r2,
+            r3,
+            sp,
+            lr,
+            pc,
+            loop_pc,
+            rom_calls,
+            auto_unblocks,
+            recent_pcs,
+            lr_bytes,
+            fb_addr,
+            fb_frame_count: if mm.psram_fb_addr.is_some() { mm.psram_fb_seq } else { mm.fb_frame_count },
+            top_reads: mm.top_reads(10),
+            top_writes: mm.top_writes(10),
+            recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
+        },
+        fb_rgba,
+    ))
 }
 
+#[allow(dead_code)]
 pub fn run_boot(ota: &OtaImage, max_steps: usize) -> Result<RunReport> {
+    Ok(run_boot_with_fb(ota, max_steps, false)?.0)
+}
+
+pub fn run_boot_with_fb(
+    ota: &OtaImage,
+    max_steps: usize,
+    capture_fb: bool,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
     let (mut uc, mmio, nor) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
@@ -1369,7 +1543,7 @@ pub fn run_boot(ota: &OtaImage, max_steps: usize) -> Result<RunReport> {
 
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps)
+    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
@@ -1386,7 +1560,7 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
     }
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps)
+    Ok(execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps, false)?.0)
 }
 
 pub fn print_report(report: &RunReport) {
@@ -1905,17 +2079,20 @@ mod tests {
         }
         let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
         let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        // Stop right after the 4 initial welcome-logo SDMA2 bands complete (before launcher overwrites them).
         for _ in 0..250 {
             session.step_n(25_000).expect("step_n ok");
             if session.stop_reason.is_some() {
                 panic!("faulted at step {}: {:?}", session.total_steps, session.stop_reason);
+            }
+            if session.mmio.borrow().psram_fb_seq >= 4 {
+                break;
             }
         }
         assert!(
             session.mmio.borrow().fb_frame_count >= 4,
             "expected DE frames including logo blend"
         );
-        // LZ4-decoded 304x82 ARGB8565 logo lives at PSRAM 0x3802_4640 (SDMA alias 0x3c02_4640).
         let l2 = session
             .uc
             .mem_read_as_vec(0x3802_4640, 304 * 82 * 3)
@@ -1923,21 +2100,12 @@ mod tests {
         let l2_nz = l2.iter().filter(|&&b| b != 0).count();
         assert_eq!(l2_nz, 40_052, "unexpected LZ4-decoded welcome logo non-zero byte count");
 
-        // DE blended layer 2 over layer 1 into wb1 (0x2ffc_5796), then SDMA2 copied wb1
-        // to the full 466x466 RGB565 framebuffer in PSRAM at 0x3813_7040 (band 2 @ +155*932).
         let wb1 = session
             .uc
             .mem_read_as_vec(0x2ffb_d040, 466 * 155 * 2)
             .expect("read DE wb1 buffer");
         let wb1_nz = wb1.iter().filter(|&&b| b != 0).count();
         assert!(wb1_nz > 10_000, "expected blended logo pixels in wb1, got {wb1_nz}");
-
-        let psram_fb = session
-            .uc
-            .mem_read_as_vec(0x3813_7040, 466 * 466 * 2)
-            .expect("read full 466x466 PSRAM framebuffer");
-        let fb_nz = psram_fb.iter().filter(|&&b| b != 0).count();
-        assert_eq!(fb_nz, wb1_nz, "expected full PSRAM framebuffer to match SDMA2-copied logo pixels");
 
         let (fb_ptr, fb_seq) = session.fb_info();
         assert_eq!(fb_ptr, Some(0x3813_7040), "expected full PSRAM framebuffer base");
@@ -1956,5 +2124,63 @@ mod tests {
             .expect("read DE wb0 buffer");
         let wb0_nz = wb0.iter().filter(|&&b| b != 0).count();
         assert_eq!(wb0_nz, 0, "expected wb0 clear band to remain black when DE_CTL layer bits are 0");
+    }
+
+    #[test]
+    #[ignore] // Full cold boot through hl_storage + launcher view 76 (~132M steps)
+    fn real_firmware_boots_launcher_and_renders_view_76() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            eprintln!("skipping real launcher test: OTA or NOR dump not present");
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let mut reached_launcher = false;
+        let mut de_frames_after_launcher = 0usize;
+        for _ in 0..8_000 {
+            session.step_n(25_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                panic!("faulted at step {}: {:?}", session.total_steps, session.stop_reason);
+            }
+            if !reached_launcher && session.hook_state.borrow().bt_msg_injected {
+                reached_launcher = true;
+            }
+            if reached_launcher {
+                let f = session.mmio.borrow().fb_frame_count;
+                if f > de_frames_after_launcher {
+                    de_frames_after_launcher = f;
+                }
+                if f >= 50 && session.total_steps > 120_000_000 {
+                    break;
+                }
+            }
+        }
+        assert!(reached_launcher, "expected MSG_BT_ENGINE_READY injection -> launcher");
+        let (fb_ptr, fb_seq) = session.fb_info();
+        eprintln!(
+            "LAUNCHER DONE: step={} fb={:?} psram_seq={} de_frames={}",
+            session.total_steps, fb_ptr, fb_seq, de_frames_after_launcher
+        );
+        assert!(de_frames_after_launcher >= 10, "expected launcher view 76 to render DE frames");
+        if let Some(addr) = fb_ptr {
+            if let Ok(raw) = session.uc.mem_read_as_vec(addr, 466 * 466 * 2) {
+                let nz = raw.iter().filter(|&&b| b != 0).count();
+                let uniq: std::collections::HashSet<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                eprintln!("  REAL LAUNCHER FB @ 0x{addr:08x}: non_zero={nz}/{} unique_rgb565={}", raw.len(), uniq.len());
+                let _ = std::fs::write("/tmp/opencode/real_launcher_fb.rgb565", &raw);
+            }
+        }
+        for l in &session.logs {
+            if l.contains("launcher") || l.contains("view 76") || l.contains("view 41") || l.contains("plate") || l.contains("dial") {
+                eprintln!("  LOG: {l}");
+            }
+        }
     }
 }

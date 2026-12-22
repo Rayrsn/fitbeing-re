@@ -34,6 +34,9 @@ enum Commands {
         /// Maximum instructions to execute before stopping
         #[arg(long, default_value_t = 50_000)]
         max_steps: usize,
+        /// Optional path to save the final 466x466 RGB565 framebuffer as PNG
+        #[arg(long)]
+        dump_fb: Option<PathBuf>,
     },
     /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
     Call {
@@ -95,7 +98,11 @@ fn main() -> Result<()> {
             }
             println!("Result: ALL CHECKS PASSED");
         }
-        Commands::Boot { ota: path, max_steps } => {
+        Commands::Boot {
+            ota: path,
+            max_steps,
+            dump_fb,
+        } => {
             let img = OtaImage::from_file(&path)?;
             let (ok, _) = img.verify();
             if !ok {
@@ -106,8 +113,18 @@ fn main() -> Result<()> {
                 "  Handing off to Reset_Handler @ 0x{:08x} (SP=0x{:08x}, max_steps={max_steps})",
                 img.vectors.reset_handler, img.vectors.initial_sp
             );
-            let report = cpu::run_boot(&img, max_steps)?;
+            let (report, fb_rgba) = cpu::run_boot_with_fb(&img, max_steps, dump_fb.is_some())?;
             cpu::print_report(&report);
+            if let Some(out_path) = dump_fb {
+                if let Some(rgba) = fb_rgba {
+                    let img_buf: image::RgbaImage = image::RgbaImage::from_raw(466, 466, rgba)
+                        .ok_or_else(|| anyhow::anyhow!("invalid 466x466 RGBA buffer"))?;
+                    img_buf.save(&out_path)?;
+                    println!("  Saved framebuffer PNG: {}", out_path.display());
+                } else {
+                    println!("  No non-empty framebuffer captured.");
+                }
+            }
         }
         Commands::Call {
             ota: path,
