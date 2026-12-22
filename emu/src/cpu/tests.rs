@@ -522,6 +522,42 @@ use super::*;
     }
 
     #[test]
+    fn real_firmware_boots_dial_ui_via_ui_step_loop() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        session.set_skip_oobe(true);
+        session.mmio.borrow_mut().rtc_override = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+            .and_then(|d| d.and_hms_opt(16, 0, 0));
+        // Mirror ui.rs's exact full-speed burst loop (step_n(250_000) until fb_frame >= 8).
+        for _ in 0..2_000 {
+            let (_, fb_frame) = session.fb_info();
+            if fb_frame >= 8 || session.total_steps >= 200_000_000 {
+                break;
+            }
+            session.step_n(250_000).expect("step_n ok");
+            assert!(session.stop_reason.is_none(), "UI boot halted: {:?}", session.stop_reason);
+        }
+        let (fb_ptr, fb_frame) = session.fb_info();
+        assert_eq!(fb_ptr, Some(0x3813_7040), "expected full PSRAM framebuffer");
+        assert!(fb_frame >= 8, "expected UI loop to paint dial_ui (got {fb_frame} frames at {} steps)", session.total_steps);
+        let rgba = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read 466x466 RGBA framebuffer");
+        let non_black = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] == 255 && (p[0] > 8 || p[1] > 8 || p[2] > 8))
+            .count();
+        assert!(non_black > 140_000, "expected full CW06G_187_04@LC pixels, got {non_black}");
+    }
+
+    #[test]
     fn real_firmware_boots_dial_ui_view_59() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),

@@ -258,6 +258,21 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-22 | `812c986`–`60bcd58` | Mounted real 16 MiB NOR dump, emulated `DE`/`LCDC`/`SDMA2`/`VGLite` + ROM `LZ4`, rendered real **Zeblaze** logo |
 | 2026-12-22 | `e3c863e`–`f770300` | Wired `466×466` PSRAM FB into GUI, booted `launcher` (`view 76`), added `A1`/`A8`/word-fill & `--dump-fb` |
 | 2026-12-22 | `2e40f6e` | Fixed `DE_CTL` bit 5, direct `l2` blit, ROM `strcat` (`0x7054`) & rotated gfx stubs (`0x70b8`/`0x70d0`/`0x70ec`); verified `view 76` & `view 59` (**10/10 tests passing**) |
+| 2026-12-22 | `05b4e1a`–`d901837` | Modularized `emu/src/`; removed `PendSV` RAM hack; added `I2C_0/1` FIFO+IRQ, signature-based `FirmwareProfile`, exact `DE_CTL1`/`lx_abmp_ctl` decoder, host-synced `RTC`, `60 Hz` `LCDC` TE VSync, `CST816T` `tp_queue`, `PMUADC` `BATADC`, and UI full-speed boot loop (**16/16 tests passing**) |
+
+### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
+
+After `2e40f6e`, we replaced shortcuts with real silicon behavior across six commits:
+- **`05b4e1a`** — Modularized `cpu.rs`, `rom.rs`, `ui.rs`, and `watch_os.rs` into focused submodules.
+- **`994246f`** — Removed the `_kernel.ready_q.cache` (`0x3800_a158`) `PendSV` hack, implemented `I2C_0`/`I2C_1` (`0x4004_4000`/`0x4004_8000`) FIFO + NVIC IRQ 18/19 emulation (verified against real `i2c_acts_isr` `0x101281b5`), and replaced hardcoded `v1.0.6` hook addresses with unique Thumb-2 signature scanning in `FirmwareProfile::detect`.
+- **`4846727`** — Replaced all DE stride/length heuristics with exact `DE_CTL1` (`0x4006_c024`) + `lx_abmp_ctl` (`0x4006_c340`) format decoding from the firmware's table at `0x101af7f4`, catching and fixing `sans32` `A1` continuous bitstream packing.
+- **`8602ab0`** — Emulated the Actions RTC (`0x4000_c000`) from the host's local clock (`chrono::Local::now()`), immediately moving the watchface from frozen `2016-12-31 16:00:00 SAT` to the real current date, time, weekday, and activity sub-dials from `part_42_user.bin`.
+- **`3d6cfc5`** — Added `60 Hz` `LCDC` TE VSync (`IRQ 43` / `exc 59`), signature-derived `CST816T` `tp_queue` (`0x3801_f9d8`), and GUI touch forwarding.
+- **`d901837`** — Scaled 14-bit `PMUADC` `BATADC_DATA` (`0x4000_4214`) from `battery_pct` and added MMIO unit tests.
+
+![CW06G_187_04@LC running live against host-synced RTC on Tuesday Dec 22, 2026](images/10_dial_ui_live_rtc.png)
+
+*Figure 10 — Unmodified `v1.0.6` `CW06G_187_04@LC` watchface reading the emulated host-synced RTC at **`Tue 22 Dec 2026, ~18:19:30`**: hour hand just past 6, minute hand approaching 20, second hand near 30, weekday needle on **`TUE`**, and real activity sub-dial positions loaded from `part_42_user.bin`.*
 
 ---
 

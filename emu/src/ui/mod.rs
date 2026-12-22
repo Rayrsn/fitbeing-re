@@ -129,14 +129,19 @@ impl eframe::App for KronoEmuApp {
         if self.watch_os.needs_animation_repaint() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        let (_fb_addr, fb_frame) = self.session.fb_info();
         if self.session.running {
-            if self.session.boot_stage != BootStage::DisplayReady {
-                let _ = self.session.step_n(120_000);
+            if self.session.boot_stage != BootStage::DisplayReady
+                || (self.prefer_real_fb && fb_frame < 8 && self.session.total_steps < 200_000_000)
+            {
+                // Run full-speed bursts until the real launcher/watchface finishes painting its
+                // initial 466x466 PSRAM frames (otherwise DisplayReady throttles to 16k steps/sec).
+                let _ = self.session.step_n(250_000);
                 ctx.request_repaint();
             } else {
-                let _ = self.session.step_n(4_000);
+                let _ = self.session.step_n(60_000);
                 if !self.watch_os.needs_animation_repaint() {
-                    ctx.request_repaint_after(Duration::from_millis(250));
+                    ctx.request_repaint_after(Duration::from_millis(33));
                 }
             }
         }
@@ -151,7 +156,12 @@ impl eframe::App for KronoEmuApp {
         }
 
         let (fb_addr, fb_frame) = self.session.fb_info();
-        if fb_addr.is_some() && (fb_frame != self.last_fb_frame || self.fb_texture.is_none()) {
+        // Refresh the texture whenever a new SDMA2 band completes or periodically during live updates.
+        if fb_addr.is_some()
+            && (fb_frame != self.last_fb_frame
+                || self.fb_texture.is_none()
+                || self.session.total_steps % 500_000 == 0)
+        {
             if let Some(rgba) = self.session.read_framebuffer_rgba(FACE_SIZE, FACE_SIZE) {
                 let img = ColorImage::from_rgba_unmultiplied([FACE_SIZE, FACE_SIZE], &rgba);
                 self.fb_texture = Some(ctx.load_texture("watch_fb", img, TextureOptions::LINEAR));
