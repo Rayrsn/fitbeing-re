@@ -8,6 +8,7 @@ pub use runner::{print_report, run_boot_with_fb, run_function};
 #[cfg(test)]
 pub use runner::run_boot_with_options;
 
+use display::decode_rgb565_to_rgba;
 use exc::{enter_exception, handle_exc_return};
 use hooks::{attach_code_hook, attach_intr_hook};
 use profile::FirmwareProfile;
@@ -882,6 +883,60 @@ impl EmulatorSession {
     }
 
     pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {
+        // Prefer real view_cache surface compositing so offscreen preloads (e.g. view 51/67 at
+        // x=+/-466) never overwrite the active view (e.g. view 59 watchface at x=0) in the UI,
+        // and horizontal/vertical slides composite smoothly just like the real AMOLED panel.
+        let tracked = self.mmio.borrow().view_surfaces.clone();
+        if !tracked.is_empty() {
+            let mut visible: Vec<(u8, i32, i32, u64)> = Vec::new();
+            let mut entry = [0u8; 0x24];
+            for (surf, data) in tracked {
+                if surf >= 0x40 && self.uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+                    let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]) as i32;
+                    let y1 = i16::from_le_bytes([entry[0x1a], entry[0x1b]]) as i32;
+                    let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]) as i32;
+                    let y2 = i16::from_le_bytes([entry[0x1e], entry[0x1f]]) as i32;
+                    let focus = entry[0x22];
+                    let valid_rect = (x2 - x1 + 1) == width as i32 && (y2 - y1 + 1) == height as i32;
+                    let intersects = x2 >= 0 && y2 >= 0 && x1 < width as i32 && y1 < height as i32;
+                    if valid_rect && intersects {
+                        visible.push((focus, x1, y1, data));
+                    }
+                }
+            }
+            if !visible.is_empty() {
+                visible.sort_by_key(|&(focus, _, _, _)| focus);
+                let byte_len = width * height * 2;
+                let mut rgb565 = vec![0u8; byte_len];
+                let mut any_nz = false;
+                for (_, ox, oy, data) in visible {
+                    if let Ok(src) = self.uc.mem_read_as_vec(data, byte_len) {
+                        if !src.iter().any(|&b| b != 0) {
+                            continue;
+                        }
+                        any_nz = true;
+                        let sy_start = (-oy).max(0) as usize;
+                        let sy_end = (height as i32 - oy).clamp(0, height as i32) as usize;
+                        let sx_start = (-ox).max(0) as usize;
+                        let sx_end = (width as i32 - ox).clamp(0, width as i32) as usize;
+                        if sx_end <= sx_start || sy_end <= sy_start {
+                            continue;
+                        }
+                        for sy in sy_start..sy_end {
+                            let dy = (sy as i32 + oy) as usize;
+                            let dx = (sx_start as i32 + ox) as usize;
+                            let copy_b = (sx_end - sx_start) * 2;
+                            let s_off = (sy * width + sx_start) * 2;
+                            let d_off = (dy * width + dx) * 2;
+                            rgb565[d_off..d_off + copy_b].copy_from_slice(&src[s_off..s_off + copy_b]);
+                        }
+                    }
+                }
+                if any_nz {
+                    return Some(decode_rgb565_to_rgba(&rgb565, width, height));
+                }
+            }
+        }
         let fb_addr = {
             let mm = self.mmio.borrow();
             mm.psram_fb_addr.or(mm.fb_addr)?
@@ -891,31 +946,7 @@ impl EmulatorSession {
         if !raw.iter().any(|&b| b != 0) {
             return None;
         }
-        let mut rgba = vec![0u8; width * height * 4];
-        let cx = (width as f32) * 0.5;
-        let cy = (height as f32) * 0.5;
-        let r_sq = cx * cx;
-        for y in 0..height {
-            let dy = (y as f32 + 0.5) - cy;
-            for x in 0..width {
-                let dx = (x as f32 + 0.5) - cx;
-                let idx = y * width + x;
-                let out = idx * 4;
-                if dx * dx + dy * dy > r_sq {
-                    rgba[out + 3] = 0;
-                    continue;
-                }
-                let p = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
-                let r = (((p >> 11) & 0x1f) as u32 * 255 / 31) as u8;
-                let g = (((p >> 5) & 0x3f) as u32 * 255 / 63) as u8;
-                let b = ((p & 0x1f) as u32 * 255 / 31) as u8;
-                rgba[out] = r;
-                rgba[out + 1] = g;
-                rgba[out + 2] = b;
-                rgba[out + 3] = 255;
-            }
-        }
-        Some(rgba)
+        Some(decode_rgb565_to_rgba(&raw, width, height))
     }
 }
 

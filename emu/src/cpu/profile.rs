@@ -26,6 +26,8 @@ pub(crate) struct FirmwareProfile {
     pub lvgl_task_handler_addr: Option<u64>,
     /// Derived LVGL crown encoder ring buffer base (`0x3800_18e8` on v1.0.6).
     pub lv_crown_rb_addr: Option<u64>,
+    /// Hook inside `surface_get_draw_buf` (`0x1008_4716` on v1.0.6) right after `r0 = buf_ptr`.
+    pub surface_get_draw_buf_hook: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -256,6 +258,15 @@ impl FirmwareProfile {
             ]) as u64)
         });
 
+        let surface_get_draw_buf_hook = find_unique(
+            xip,
+            &[
+                0x2d, 0xe9, 0xf0, 0x41, 0x04, 0x46, 0x00, 0x7d, 0x70, 0xb1, 0x90, 0x46, 0x0e,
+                0x46, 0xc8, 0x07, 0x1a, 0xd1, 0x60, 0x7d, 0x84, 0xf8, 0x30, 0x60,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64 + 0x1e);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -268,6 +279,7 @@ impl FirmwareProfile {
             lv_touch_state_addr,
             lvgl_task_handler_addr,
             lv_crown_rb_addr,
+            surface_get_draw_buf_hook,
         }
     }
 }

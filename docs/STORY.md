@@ -298,6 +298,25 @@ With exact `SDMA2` 2D copy and real `PendSV` + `display_workq` flushing, draggin
 
 *Figure 12 — Live drag-scroll on `view 76`: unmodified `v1.0.6` firmware scrolled to **`Português`**, localized header/button to **`Idioma`** / **`Próximo`**, and rendered Cyrillic **`Русский`** via `DE` + `SDMA2` 2D strided partial redraws.*
 
+### Multi-View `view_cache` Compositing (`view 59` + Real Activity `view 55` + `Suggestions` `view 51`)
+
+Tracing `surface_get_draw_buf` (`0x1008_46f8`, now signature-derived in `FirmwareProfile::detect`) revealed how unmodified `launcher` manages its horizontal carousel in PSRAM:
+- **`0x3813_7040` (`view 59` watchface):** `rect = (0, 0)..(465, 465)`, `focus = 0x02`
+- **`0x381a_1100` (`view 55` Daily Activity):** `rect = (+466, 0)..(931, 465)` — preloaded right neighbor showing real step/kcal/min totals from `part_42_user.bin` (**`2,308 / 8,000` steps**, **`90 / 350` kcal**, **`2 / 30` min**)
+- **`0x3820_b1c0` (`view 51` Suggestions):** `rect = (-466, 0)..(-1, 465)` — preloaded left neighbor
+
+Previously, `psram_fb_addr` switched to the last preloaded buffer (`0x3820_b1c0`), hiding the watchface on boot. `EmulatorSession::read_framebuffer_rgba` now composites every tracked view surface whose `entry->rect` intersects `[0..466, 0..466]`, keeping `view 59` locked on screen until views actually slide.
+
+![Real unmodified v1.0.6 Daily Activity view 55 rendered from part_42_user.bin](images/13_activity_view55_real_data.png)
+
+*Figure 13 — Real unmodified `v1.0.6` Daily Activity screen (`view 55`, preloaded at `x=+466` in `0x381a_1100`), displaying real user data from dumped `part_42_user.bin`: **`2,308 / 8,000` steps**, **`90 / 350` KCAL**, **`2 / 30` MIN**.*
+
+Even better: multi-view compositing revealed that tapping **`Next`** on `view 76` actually opens **OOBE Page 1 (`"Welcome — To set up the watch..."`, dot 1 of 3)** at `(0, 0)` while preloading **Page 2 (the Fitbeing QR code, dot 2 of 3)** offscreen at `x=+466` (`0x3813_7040`) — our earlier single-buffer reader had shown Page 2 instead of Page 1!
+
+![Real unmodified v1.0.6 OOBE Page 1 Welcome screen](images/14_oobe_welcome_page1.png)
+
+*Figure 14 — Unmodified `v1.0.6` OOBE Page 1 (`dot 1 of 3`) displayed accurately at `(0, 0)` right after tapping **`Next`** on `view 76` (`20/20` tests passing).*
+
 ---
 
 ## Reproducing the Captures

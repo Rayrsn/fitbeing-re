@@ -522,6 +522,7 @@ use super::*;
         assert_eq!(p.lv_touch_state_addr, Some(0x3800_a388));
         assert_eq!(p.lvgl_task_handler_addr, Some(0x1008_1030));
         assert_eq!(p.lv_crown_rb_addr, Some(0x3800_18e8));
+        assert_eq!(p.surface_get_draw_buf_hook, Some(0x1008_4716));
     }
 
     #[test]
@@ -656,12 +657,65 @@ use super::*;
                 assert!(session.inject_touch_and_pump(233, 400, true), "inject press");
                 assert!(session.inject_touch_and_pump(233, 400, false), "inject release");
                 tapped = true;
+                // Let the slide animation finish moving the new QR screen surface into x=0.
+                let w0 = session.idle_wfi_hits;
+                let mut last_p = w0;
+                for _ in 0..4_000 {
+                    if session.idle_wfi_hits >= w0 + 600 || session.stop_reason.is_some() {
+                        break;
+                    }
+                    let _ = session.step_n(200_000);
+                    if session.idle_wfi_hits >= last_p + 33 {
+                        last_p = session.idle_wfi_hits;
+                        let _ = session.pump_lvgl_task_handler();
+                    }
+                }
+                break;
             }
         }
         assert!(tapped, "expected to reach language_view (view 76) and tap Next");
-        let rgba = session
+        // With real view_cache multi-view compositing, tapping Next lands on OOBE Page 1
+        // ("Welcome ... Fitbeing ...", dot 1 of 3) at (0,0) and preloads Page 2 (QR code, dot 2 of 3)
+        // at x=+466 (0x3813_7040).
+        let welcome_rgba = session
             .read_framebuffer_rgba(466, 466)
-            .expect("read 466x466 RGBA framebuffer");
+            .expect("read composited OOBE Page 1 framebuffer");
+        let is_blue = |buf: &[u8], x: usize, y: usize| -> bool {
+            let i = (y * 466 + x) * 4;
+            buf[i + 2] > buf[i] + 30 && buf[i + 2] > 100
+        };
+        let is_bright = |buf: &[u8], x: usize, y: usize| -> bool {
+            let i = (y * 466 + x) * 4;
+            buf[i] as u32 + buf[i + 1] as u32 + buf[i + 2] as u32 > 650
+        };
+        let welcome_title_white = (65..115)
+            .flat_map(|y| (130..340).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_bright(&welcome_rgba, x, y))
+            .count();
+        let welcome_blue = (240..285)
+            .flat_map(|y| (100..235).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_blue(&welcome_rgba, x, y))
+            .count();
+        assert!(welcome_title_white > 1_000, "expected 'Welcome' title on Page 1, got {welcome_title_white}");
+        assert!(welcome_blue > 200, "expected blue 'Fitbeing' on Page 1, got {welcome_blue}");
+        // Page 2 (Fitbeing QR code) is preloaded at x=+466 in the tracked offscreen surface.
+        let qr_data = session
+            .mmio
+            .borrow()
+            .view_surfaces
+            .iter()
+            .find_map(|&(surf, data)| {
+                let mut e = [0u8; 0x20];
+                session.uc.mem_read(surf - 0x40, &mut e).ok()?;
+                let x1 = i16::from_le_bytes([e[0x18], e[0x19]]);
+                (x1 == 466).then_some(data)
+            })
+            .expect("expected preloaded QR surface at x=+466");
+        let qr_raw = session
+            .uc
+            .mem_read_as_vec(qr_data, 466 * 466 * 2)
+            .expect("read QR PSRAM buffer");
+        let rgba = crate::cpu::display::decode_rgb565_to_rgba(&qr_raw, 466, 466);
         let px_lum = |x: usize, y: usize| -> u32 {
             let i = (y * 466 + x) * 4;
             rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
@@ -679,10 +733,7 @@ use super::*;
         // Highlighted blue "Fitbeing" text (A2 continuous 2-bit font) at ~x=240..360, y=280..320.
         let fitbeing_blue = (280..320)
             .flat_map(|y| (240..360).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let i = (y * 466 + x) * 4;
-                rgba[i + 2] > rgba[i] + 30 && rgba[i + 2] > 100
-            })
+            .filter(|&(x, y)| is_blue(&rgba, x, y))
             .count();
         assert!(fitbeing_blue > 200, "expected blue 'Fitbeing' A2 text pixels, got {fitbeing_blue}");
     }
@@ -804,4 +855,53 @@ use super::*;
         assert!(region_diff(180, 320, 40, 85) > 200, "expected header localization diff");
         assert!(region_diff(120, 346, 140, 320) > 2_000, "expected roller scroll diff");
         assert!(region_diff(150, 316, 370, 430) > 200, "expected button localization diff");
+    }
+
+    #[test]
+    fn real_firmware_compositor_keeps_active_watchface_over_preloads() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        // Let view_cache preload both neighbor views (Activity @ +466, Suggestions @ -466).
+        let w0 = s.idle_wfi_hits;
+        let mut iters = 0usize;
+        while s.idle_wfi_hits < w0 + 300 && iters < 3_500 {
+            iters += 1;
+            let _ = s.step_n(200_000);
+            if s.stop_reason.is_some() {
+                break;
+            }
+        }
+        let tracked = s.mmio.borrow().view_surfaces.clone();
+        assert!(
+            tracked.len() >= 3,
+            "expected view 59 + preloaded neighbor surfaces, got {tracked:?}"
+        );
+        // Even after psram_fb_addr moved to the offscreen preload buffer (0x3820_b1c0),
+        // read_framebuffer_rgba must still composite the active watchface at (0, 0).
+        let composited = s
+            .read_framebuffer_rgba(466, 466)
+            .expect("read composited framebuffer");
+        let dial_raw = s
+            .uc
+            .mem_read_as_vec(0x3813_7040, 466 * 466 * 2)
+            .expect("read view 59 buffer");
+        let dial_rgba = crate::cpu::display::decode_rgb565_to_rgba(&dial_raw, 466, 466);
+        assert_eq!(
+            composited, dial_rgba,
+            "expected active compositor output to match focused view 59 (0x3813_7040), not offscreen preload"
+        );
     }

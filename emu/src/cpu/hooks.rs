@@ -69,6 +69,22 @@ pub(super) fn attach_code_hook(
             let mut st = state.borrow_mut();
             st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
         }
+        if profile.surface_get_draw_buf_hook == Some(addr) {
+            let surf = uc.reg_read(RegisterARM::R4).unwrap_or(0);
+            let buf = uc.reg_read(RegisterARM::R0).unwrap_or(0);
+            let mut b = [0u8; 4];
+            if surf != 0 && buf != 0 && uc.mem_read(buf + 0x0c, &mut b).is_ok() {
+                let data = u32::from_le_bytes(b) as u64;
+                if (0x3800_0000..0x3880_0000).contains(&data) {
+                    let mut mm = mmio.borrow_mut();
+                    if let Some(slot) = mm.view_surfaces.iter_mut().find(|(s, _)| *s == surf) {
+                        slot.1 = data;
+                    } else if mm.view_surfaces.len() < 16 {
+                        mm.view_surfaces.push((surf, data));
+                    }
+                }
+            }
+        }
         if (ROM_STUB_BASE..ROM_STUB_END).contains(&addr) && (addr - ROM_STUB_BASE) % 4 == 0 {
             if let Some(msg) = handle_rom_stub(uc, addr) {
                 state.borrow_mut().rom_calls.push(msg);
