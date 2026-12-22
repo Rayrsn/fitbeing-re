@@ -563,8 +563,30 @@ fn attach_code_hook(
                     mm.sdma2_trigger.take()
                 };
                 if let Some((ctl, dst, src, len)) = trig {
-                    let mm = mmio.borrow();
-                    execute_sdma2(uc, &mm, ctl, dst, src, len);
+                    let (dst_cpu, src_cpu) = {
+                        let mm = mmio.borrow();
+                        execute_sdma2(uc, &mm, ctl, dst, src, len);
+                        (dma_to_cpu_addr(dst), dma_to_cpu_addr(src))
+                    };
+                    // Track full 466x466 RGB565 framebuffer assembled in PSRAM from SRAM DE bands.
+                    let row_bytes = 466 * 2;
+                    let fb_bytes = (466 * 466 * 2) as u64;
+                    if (ctl & 0x0100_0000) == 0
+                        && (0x3800_0000..0x3880_0000).contains(&dst_cpu)
+                        && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+                        && len > 0
+                        && (len as usize) % row_bytes == 0
+                    {
+                        let mut mm = mmio.borrow_mut();
+                        let reset_base = match mm.psram_fb_addr {
+                            None => true,
+                            Some(b) => dst_cpu < b || dst_cpu >= b + fb_bytes,
+                        };
+                        if reset_base {
+                            mm.psram_fb_addr = Some(dst_cpu);
+                        }
+                        mm.psram_fb_seq += 1;
+                    }
                 }
                 st.pending_exception = Some(55); // IRQ 39 (dma2d_lite_acts / SDMA ch2)
                 let _ = uc.emu_stop();
@@ -1098,13 +1120,23 @@ impl EmulatorSession {
 
     pub fn fb_info(&self) -> (Option<u64>, usize) {
         let mm = self.mmio.borrow();
-        (mm.fb_addr, mm.fb_frame_count)
+        if let Some(psram_fb) = mm.psram_fb_addr {
+            (Some(psram_fb), mm.psram_fb_seq)
+        } else {
+            (mm.fb_addr, mm.fb_frame_count)
+        }
     }
 
     pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {
-        let fb_addr = self.mmio.borrow().fb_addr?;
+        let fb_addr = {
+            let mm = self.mmio.borrow();
+            mm.psram_fb_addr.or(mm.fb_addr)?
+        };
         let byte_len = width * height * 2;
         let raw = self.uc.mem_read_as_vec(fb_addr, byte_len).ok()?;
+        if !raw.iter().any(|&b| b != 0) {
+            return None;
+        }
         let mut rgba = vec![0u8; width * height * 4];
         let cx = (width as f32) * 0.5;
         let cy = (height as f32) * 0.5;
@@ -1318,8 +1350,8 @@ fn execute_oneshot(
         auto_unblocks,
         recent_pcs,
         lr_bytes,
-        fb_addr: mm.fb_addr,
-        fb_frame_count: mm.fb_frame_count,
+        fb_addr: mm.psram_fb_addr.or(mm.fb_addr),
+        fb_frame_count: if mm.psram_fb_addr.is_some() { mm.psram_fb_seq } else { mm.fb_frame_count },
         top_reads: mm.top_reads(10),
         top_writes: mm.top_writes(10),
         recent_mmio: mm.recent.iter().rev().take(8).cloned().rev().collect(),
@@ -1906,6 +1938,16 @@ mod tests {
             .expect("read full 466x466 PSRAM framebuffer");
         let fb_nz = psram_fb.iter().filter(|&&b| b != 0).count();
         assert_eq!(fb_nz, wb1_nz, "expected full PSRAM framebuffer to match SDMA2-copied logo pixels");
+
+        let (fb_ptr, fb_seq) = session.fb_info();
+        assert_eq!(fb_ptr, Some(0x3813_7040), "expected full PSRAM framebuffer base");
+        assert!(fb_seq >= 4, "expected all 4 SDMA2 bands copied");
+        let rgba = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read 466x466 RGBA framebuffer");
+        assert_eq!(rgba.len(), 466 * 466 * 4);
+        let lit_px = rgba.chunks_exact(4).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+        assert!(lit_px > 2_000, "expected lit logo pixels in 466x466 RGBA framebuffer, got {lit_px}");
 
         // Verify wb0 (0x2ff8_8000) was NOT polluted by disabled DE layers.
         let wb0 = session

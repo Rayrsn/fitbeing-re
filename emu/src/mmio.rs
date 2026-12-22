@@ -30,6 +30,8 @@ pub struct MmioState {
     pub nvic_iser1: u32,
     pub fb_addr: Option<u64>,
     pub fb_frame_count: usize,
+    pub psram_fb_addr: Option<u64>,
+    pub psram_fb_seq: usize,
     poll_counts: HashMap<(u64, u64), usize>,
     timer_ticks: u64,
     pub auto_events: Vec<String>,

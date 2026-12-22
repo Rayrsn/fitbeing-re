@@ -29,6 +29,7 @@ struct KronoEmuApp {
     override_status: String,
     fb_texture: Option<TextureHandle>,
     last_fb_frame: usize,
+    prefer_real_fb: bool,
     face_mgr: WatchFaceManager,
     face_texture: Option<TextureHandle>,
     last_face_key: (usize, bool, u32, u32),
@@ -62,6 +63,7 @@ impl KronoEmuApp {
             override_status: String::new(),
             fb_texture: None,
             last_fb_frame: 0,
+            prefer_real_fb: true,
             face_mgr,
             face_texture: None,
             last_face_key: (usize::MAX, false, 99, 99),
@@ -403,16 +405,36 @@ impl KronoEmuApp {
             && self.session.boot_stage == BootStage::DisplayReady
             && splash_elapsed;
 
-        if let Some(tex) = &self.fb_texture {
-            // Priority 1: Real firmware PSRAM framebuffer
-            p.image(
-                tex.id(),
-                screen_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        if self.prefer_real_fb {
+            if let Some(tex) = &self.fb_texture {
+                // Priority 1: Real firmware PSRAM framebuffer
+                p.image(
+                    tex.id(),
+                    screen_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else if show_face {
+                // Priority 3: Interactive Kriki OS watch UI & default watch face (Dynamic 1)
+                let fade = self
+                    .display_ready_at
+                    .map(|t| (t.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                self.watch_os.draw_screen(
+                    &p,
+                    center,
+                    screen_r,
+                    &self.face_mgr,
+                    &self.face_texture,
+                    fade,
+                    self.battery_pct,
+                );
+            } else if self.session.boot_ok && self.session.boot_stage != BootStage::Faulted {
+                // Priority 2: Authentic Zeblaze / Kriki OS boot splash
+                self.draw_boot_splash(&p, center, screen_r);
+            }
         } else if show_face {
-            // Priority 3: Interactive Kriki OS watch UI & default watch face (Dynamic 1)
+            // Mock Kriki OS watch UI override
             let fade = self
                 .display_ready_at
                 .map(|t| (t.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
@@ -427,7 +449,6 @@ impl KronoEmuApp {
                 self.battery_pct,
             );
         } else if self.session.boot_ok && self.session.boot_stage != BootStage::Faulted {
-            // Priority 2: Authentic Zeblaze / Kriki OS boot splash
             self.draw_boot_splash(&p, center, screen_r);
         }
 
@@ -893,12 +914,13 @@ impl eframe::App for KronoEmuApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_sized([220.0, 30.0], egui::Button::new("↺ Reboot Watch")).clicked() {
+                    if ui.add_sized([152.0, 30.0], egui::Button::new("↺ Reboot Watch")).clicked() {
                         self.apply_watch_action(WatchAction::RebootWatch);
                     }
                     if ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay").changed() {
                         self.watch_os.hud_active = self.show_hud_overlay;
                     }
+                    ui.checkbox(&mut self.prefer_real_fb, "Real FW FB");
                 });
 
                 ui.add_space(8.0);
