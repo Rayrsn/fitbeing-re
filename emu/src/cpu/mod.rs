@@ -626,6 +626,7 @@ impl EmulatorSession {
             RegisterARM::R11,
             RegisterARM::R12,
             RegisterARM::SP,
+            RegisterARM::PSP,
             RegisterARM::LR,
             RegisterARM::PC,
             RegisterARM::CPSR,
@@ -647,7 +648,7 @@ impl EmulatorSession {
                 st.stop_reason.take(),
             );
             st.burst_steps = 0;
-            st.burst_limit = 35_000_000;
+            st.burst_limit = 120_000_000;
             st.in_handler = false;
             prev
         };
@@ -660,14 +661,20 @@ impl EmulatorSession {
         };
         let _ = self.uc.reg_write(RegisterARM::R0, r0);
         let _ = self.uc.reg_write(RegisterARM::R1, r1);
+        // Run synchronous firmware calls on a dedicated 64 KiB scratch stack in PSRAM (below ACPT
+        // @ 0x387f_f000) so deep call trees like view_cache_set_focus_view never overflow the
+        // interrupted Zephyr thread's stack guard (e.g. ui_service sp_b=0x2ff8_40e8).
+        const SCRATCH_SP: u64 = 0x387f_0000;
+        let _ = self.uc.reg_write(RegisterARM::SP, SCRATCH_SP);
+        let _ = self.uc.reg_write(RegisterARM::PSP, SCRATCH_SP);
         let _ = self.uc.reg_write(RegisterARM::PRIMASK, 0);
         let _ = self.uc.reg_write(RegisterARM::BASEPRI, 0);
         let _ = self.uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1);
         let mut cur_pc = fn_addr | 1;
-        let mut total_budget = 35_000_000usize;
+        let mut total_budget = 120_000_000usize;
         let mut exc_iters = 0usize;
         let mut ok = false;
-        while total_budget > 0 && exc_iters < 8_000 {
+        while total_budget > 0 && exc_iters < 40_000 {
             let _ = self
                 .uc
                 .emu_start(cur_pc | 1, RETURN_SENTINEL, 8_000_000, total_budget);
@@ -728,7 +735,7 @@ impl EmulatorSession {
                 }
             }
             total_budget = total_budget.saturating_sub(50_000);
-            if self.hook_state.borrow().burst_steps >= 34_500_000 {
+            if self.hook_state.borrow().burst_steps >= 119_500_000 {
                 break;
             }
         }
@@ -838,6 +845,7 @@ impl EmulatorSession {
         else {
             return false;
         };
+        self.mmio.borrow_mut().view_surfaces.clear();
         let _ = self.call_thumb_fn(fn_addr, view_id as u64, 0);
         let w0 = self.idle_wfi_hits;
         for _ in 0..2_000 {

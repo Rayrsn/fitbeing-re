@@ -920,6 +920,13 @@ use super::*;
         let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
         let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
         s.set_skip_oobe(true);
+        // Pin RTC to the date with recorded activity data in captures/part_42_user.bin (Dec 22, 2026)
+        // so the test is deterministic regardless of the host wall clock date.
+        s.mmio.borrow_mut().rtc_override = Some(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+                .and_then(|d| d.and_hms_opt(18, 20, 0))
+                .unwrap(),
+        );
         for _ in 0..2_000 {
             if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
                 break;
@@ -968,4 +975,16 @@ use super::*;
             })
             .count();
         assert!(green_arc > 300, "expected green steps arc pixels on view 55, got {green_arc}");
+        // Multi-hop carousel verification: 55 -> 51 (Suggestions) -> 59 (watchface) with zero overflow.
+        let prev = s.cycle_carousel_view(-2).expect("cycle back to view 51");
+        assert_eq!(prev, 51, "expected view 51 (Suggestions)");
+        let back = s.cycle_carousel_view(1).expect("cycle back to view 59");
+        assert_eq!(back, 59, "expected view 59 (watchface)");
+        let back_rgba = s.read_framebuffer_rgba(466, 466).expect("read view 59 after round-trip");
+        let back_diff_55 = after
+            .chunks_exact(4)
+            .zip(back_rgba.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(back_diff_55 > 100_000, "expected view 59 back at (0,0), got diff_vs_55={back_diff_55}");
     }
