@@ -39,7 +39,8 @@ const SCS_BASE: u64 = 0xe000_0000;
 const SCS_SIZE: u64 = 1024 * 1024;
 pub(super) const RETURN_SENTINEL: u64 = 0x103f_fffe;
 pub(super) const MMIO_POLL_THRESHOLD: usize = 5_000;
-pub(super) const CPU_SPIN_THRESHOLD: usize = 500_000;
+// Higher than the real 2 MiB SPI NOR resource checksum loop (0x1f7df0 / 4 = 515,964 iterations).
+pub(super) const CPU_SPIN_THRESHOLD: usize = 1_000_000;
 const MAX_LOGS: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

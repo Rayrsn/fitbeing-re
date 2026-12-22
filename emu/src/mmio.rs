@@ -26,6 +26,9 @@ pub struct MmioState {
     pub sdma2_irq_pending: bool,
     pub i2c0_irq_pending: bool,
     pub i2c1_irq_pending: bool,
+    pub dma0_irq_pending: Option<u32>,
+    pub dma0_spi_trigger: Option<(u32, u32, u32)>,
+    pub spi2_reg: u8,
     i2c_xfer_rem: [u32; 2],
     i2c_tx_phase: [u8; 2],
     i2c_slave_addr: [u8; 2],
@@ -236,6 +239,7 @@ impl MmioState {
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
         if addr == 0x4000_4208
+            || addr == 0x4001_c000
             || addr == 0x4006_c30c
             || addr == 0x4006_4048
             || addr == 0x4007_8004
@@ -294,6 +298,29 @@ impl MmioState {
             let cur = self.regs.get(&0x4004_8008).copied().unwrap_or(0);
             self.regs.insert(0x4004_8008, cur | 0x04);
             self.i2c1_irq_pending = true;
+        } else if (0x4001_c104..=0x4001_ca04).contains(&addr)
+            && ((addr - 0x4001_c104) % 0x100) == 0
+            && (value & 1) != 0
+        {
+            // Actions DMA_0 (0x4001_c000): channel ch = (addr - 0x4001_c104) / 0x100.
+            // Completes SPI_2 (0x4003_0008/0x4003_000c) transfers immediately, latches DMA_IP (bit ch),
+            // and pends IRQ 27 + ch (exc 43 + ch) when enabled in DMA_IE (0x4001_c004).
+            let ch = ((addr - 0x4001_c104) / 0x100) as u32;
+            let ch_base = 0x4001_c100 + (ch as u64) * 0x100;
+            let src = self.regs.get(&(ch_base + 0x08)).copied().unwrap_or(0) as u32;
+            let dst = self.regs.get(&(ch_base + 0x10)).copied().unwrap_or(0) as u32;
+            let bc = self.regs.get(&(ch_base + 0x18)).copied().unwrap_or(0) as u32;
+            self.regs.insert(addr, 0);
+            if src == 0x4003_000c || dst == 0x4003_0008 {
+                self.dma0_spi_trigger = Some((src, dst, bc));
+            }
+            let ip = self.regs.get(&0x4001_c000).copied().unwrap_or(0);
+            let ie = self.regs.get(&0x4001_c004).copied().unwrap_or(0);
+            let bit = 1u64 << ch;
+            self.regs.insert(0x4001_c000, ip | bit);
+            if (ie & bit) != 0 {
+                self.dma0_irq_pending = Some(27 + ch);
+            }
         }
         if addr == 0x4000_4204 && value != 0 {
             self.pmuadc_irq_pending = true;
@@ -533,5 +560,24 @@ mod tests {
         mm.auto_unblock = false;
         assert_eq!(mm.read(0, 0x4003_0004, 4), 0x10); // TX_EMPTY=1, TX_FULL=0, RX_EMPTY=0, BUSY=0
         assert_eq!(mm.read(0, 0x4003_000c, 4), 0x33); // LIS2DH12 WHO_AM_I
+    }
+
+    #[test]
+    fn dma0_completes_spi2_transfer_and_pends_channel_irq() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        // Enable DMA_0 ch 5 TC interrupt (IRQ = 27 + 5 = 32)
+        mm.write(0, 0x4001_c004, 4, 1 << 5);
+        mm.write(0, 0x4001_c608, 4, 0x4003_000c); // SADDR0 = SPI_2 RXDAT
+        mm.write(0, 0x4001_c610, 4, 0x2ff7_8000); // DADDR0
+        mm.write(0, 0x4001_c618, 4, 1); // BC = 1
+        mm.write(0, 0x4001_c604, 4, 1); // START ch 5
+        assert_eq!(mm.read(0, 0x4001_c604, 4), 0); // START self-clears
+        assert_eq!(mm.dma0_irq_pending, Some(32));
+        assert_eq!(mm.dma0_spi_trigger, Some((0x4003_000c, 0x2ff7_8000, 1)));
+        assert_eq!(mm.read(0, 0x4001_c000, 4) & (1 << 5), 1 << 5);
+        // W1C clears DMA_IP bit 5
+        mm.write(0, 0x4001_c000, 4, 1 << 5);
+        assert_eq!(mm.read(0, 0x4001_c000, 4) & (1 << 5), 0);
     }
 }

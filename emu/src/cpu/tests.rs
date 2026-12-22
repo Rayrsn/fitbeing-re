@@ -499,8 +499,6 @@ use super::*;
         assert!(empty.main_recv_msg.is_none());
         assert!(empty.bind_is_bound_call.is_none());
         assert!(empty.bind_state_addr.is_none());
-        assert!(empty.i2c_wrap_read.is_none());
-        assert!(empty.i2c_wrap_write.is_none());
         assert!(empty.res_file_check_ret.is_none());
 
         let ota_path = Path::new(
@@ -515,8 +513,6 @@ use super::*;
         assert_eq!(p.main_recv_msg, Some(0x1000_2646));
         assert_eq!(p.bind_is_bound_call, Some(0x1009_a522));
         assert_eq!(p.bind_state_addr, Some(0x3800_7bfd));
-        assert_eq!(p.i2c_wrap_read, Some(0x1005_646c));
-        assert_eq!(p.i2c_wrap_write, Some(0x1005_6480));
         assert_eq!(p.res_file_check_ret, Some(0x100f_7524));
         assert_eq!(p.tp_queue_addr, Some(0x3801_f9d8));
         assert_eq!(p.lv_touch_state_addr, Some(0x3800_a388));

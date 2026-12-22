@@ -13,9 +13,6 @@ pub(crate) struct FirmwareProfile {
     /// `is_device_bound()` call site in `binding_view_init` and the derived `bindinfo` state byte.
     pub bind_is_bound_call: Option<u64>,
     pub bind_state_addr: Option<u64>,
-    /// Sensor `SPI_2` (`0x4003_0000`) vtable wrapper functions (real `I2C_0`/`I2C_1` are unbypassed).
-    pub i2c_wrap_read: Option<u64>,
-    pub i2c_wrap_write: Option<u64>,
     /// Return site of `_res_file_check()` (fallback when no real SPI NOR dump is mounted).
     pub res_file_check_ret: Option<u64>,
     /// Derived `tpkey` 5-slot touch ring buffer base (`0x3801_f9d8` on v1.0.6).
@@ -148,23 +145,6 @@ impl FirmwareProfile {
             (Some(FLASH_BASE + call_off as u64), derive_bind_state_addr(xip, call_off))
         })
         .unwrap_or((None, None));
-
-        let i2c_wrap_read = find_unique(
-            xip,
-            &[
-                0xbc, 0xb5, 0x07, 0x4c, 0x64, 0x68, 0x00, 0x2c, 0x0f, 0xbf, 0x00, 0x20, 0x06,
-                0x9d, 0x00, 0x95,
-            ],
-        )
-        .map(|off| FLASH_BASE + off as u64);
-
-        let i2c_wrap_write = find_unique(
-            xip,
-            &[
-                0x02, 0x4b, 0x9b, 0x68, 0x03, 0xb1, 0x18, 0x47, 0x00, 0x20, 0x70, 0x47,
-            ],
-        )
-        .map(|off| FLASH_BASE + off as u64);
 
         let res_file_check_ret = find_unique(
             xip,
@@ -354,8 +334,6 @@ impl FirmwareProfile {
             main_recv_msg,
             bind_is_bound_call,
             bind_state_addr,
-            i2c_wrap_read,
-            i2c_wrap_write,
             res_file_check_ret,
             tp_queue_addr,
             lv_touch_state_addr,

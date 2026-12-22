@@ -29,14 +29,6 @@ pub(super) fn attach_code_hook(
                 let _ = uc.mem_write(bind_addr, &[2u8]);
             }
         }
-        if profile.i2c_wrap_read == Some(addr) || profile.i2c_wrap_write == Some(addr) {
-            // Sensor SPI_2 (0x4003_0000) vtable wrappers (devfd=0 -> SPI_2, api=0x101d_08f8);
-            // return 0 while SPI_2 DMA completion is unemulated. Real I2C_0/I2C_1 run unbypassed.
-            let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
-            let _ = uc.reg_write(RegisterARM::R0, 0);
-            let _ = uc.reg_write(RegisterARM::PC, lr | 1);
-            return;
-        }
         if profile.bt_ipc_sem_wait == Some(addr) {
             let _ = uc.reg_write(RegisterARM::PC, (addr + 4) | 1);
             let mut st = state.borrow_mut();
@@ -250,6 +242,53 @@ pub(super) fn attach_code_hook(
                 st.pending_exception = Some(59); // IRQ 43 (lcdc_acts)
                 let _ = uc.emu_stop();
                 return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().dma0_irq_pending.is_some() {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                let (irq, trig) = {
+                    let mut mm = mmio.borrow_mut();
+                    (mm.dma0_irq_pending.take(), mm.dma0_spi_trigger.take())
+                };
+                if let Some((src, dst, bc)) = trig {
+                    let n = (bc as usize).min(4096);
+                    if dst == 0x4003_0008 && n > 0 {
+                        // SPI_2 TX DMA: remember register address (mask off R/W bit 0x80).
+                        let mut b = [0u8; 1];
+                        if uc.mem_read(dma_to_cpu_addr(src), &mut b).is_ok() {
+                            mmio.borrow_mut().spi2_reg = b[0] & 0x7f;
+                        }
+                    } else if src == 0x4003_000c && n > 0 {
+                        // SPI_2 RX DMA: return virtual LIS2DH12 register bytes (WHO_AM_I=0x33, Z_H=+1g).
+                        let mut reg = mmio.borrow().spi2_reg;
+                        let mut rx = vec![0u8; n];
+                        for slot in &mut rx {
+                            *slot = match reg {
+                                0x0f => 0x33,
+                                0x2d => 0x40,
+                                _ => 0x00,
+                            };
+                            reg = reg.wrapping_add(1);
+                        }
+                        mmio.borrow_mut().spi2_reg = reg;
+                        let _ = uc.mem_write(dma_to_cpu_addr(dst), &rx);
+                    }
+                }
+                if let Some(irq_num) = irq {
+                    let enabled = if irq_num < 32 {
+                        (mmio.borrow().nvic_iser0 & (1 << irq_num)) != 0
+                    } else {
+                        (mmio.borrow().nvic_iser1 & (1 << (irq_num - 32))) != 0
+                    };
+                    if enabled {
+                        st.pending_exception = Some(16 + irq_num);
+                        let _ = uc.emu_stop();
+                        return;
+                    }
+                }
             }
         }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().i2c0_irq_pending {
