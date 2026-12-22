@@ -30,8 +30,8 @@ pub(super) fn attach_code_hook(
             }
         }
         if profile.i2c_wrap_read == Some(addr) || profile.i2c_wrap_write == Some(addr) {
-            // Sensor I2C vtable wrappers (no physical sensors attached): return 0 so drivers
-            // don't trip the 10-error watchdog reboot counter.
+            // Sensor SPI_2 (0x4003_0000) vtable wrappers (devfd=0 -> SPI_2, api=0x101d_08f8);
+            // return 0 while SPI_2 itself is unemulated. Real I2C_0/I2C_1 run unbypassed.
             let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
             let _ = uc.reg_write(RegisterARM::R0, 0);
             let _ = uc.reg_write(RegisterARM::PC, lr | 1);

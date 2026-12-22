@@ -414,6 +414,7 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0x4000_c000..=0x4000_cfff => "WDT/Timers",
         0x4000_e000..=0x4000_efff => "UART/SPI/I2C",
         0x4000_f000..=0x4000_ffff => "SYS/IRQ Ctrl",
+        0x4003_0000..=0x4003_0fff => "SPI_2 (sensors)",
         0x4004_4000..=0x4004_8fff => "I2C (i2c_acts)",
         0x4006_4000..=0x4006_4fff => "LCDC",
         0x4006_8000..=0x4006_8fff => "GPIO",

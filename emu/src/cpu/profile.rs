@@ -13,7 +13,7 @@ pub(crate) struct FirmwareProfile {
     /// `is_device_bound()` call site in `binding_view_init` and the derived `bindinfo` state byte.
     pub bind_is_bound_call: Option<u64>,
     pub bind_state_addr: Option<u64>,
-    /// Sensor I2C vtable wrapper functions (no physical sensors attached).
+    /// Sensor `SPI_2` (`0x4003_0000`) vtable wrapper functions (real `I2C_0`/`I2C_1` are unbypassed).
     pub i2c_wrap_read: Option<u64>,
     pub i2c_wrap_write: Option<u64>,
     /// Return site of `_res_file_check()` (fallback when no real SPI NOR dump is mounted).
