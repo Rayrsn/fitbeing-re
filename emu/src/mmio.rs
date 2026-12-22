@@ -27,6 +27,12 @@ pub struct MmioState {
     pub i2c0_irq_pending: bool,
     pub i2c1_irq_pending: bool,
     i2c_xfer_rem: [u32; 2],
+    i2c_tx_phase: [u8; 2],
+    i2c_slave_addr: [u8; 2],
+    i2c_reg: [u8; 2],
+    pub touch_x: u16,
+    pub touch_y: u16,
+    pub touch_pressed: bool,
     pub sdma2_trigger: Option<(u32, u32, u32, u32)>,
     pub de_wb_trigger: Option<(u64, u32, u32, u32, u32, u32)>,
     pub vtor: u64,
@@ -72,6 +78,32 @@ impl MmioState {
         }
     }
 
+    /// Virtual I2C slave responses for the Zeblaze Btalk 3 GPS attached sensors:
+    /// - I2C_0 @ 0x15: CST816T touch controller (CHIP_ID = 0xB5, live touch regs 0x02..0x06)
+    /// - I2C_1 @ 0x18/0x19: LIS2DH12 accelerometer (WHO_AM_I = 0x33, resting flat +1g on Z)
+    /// - I2C_1 @ 0x44: HX3918/HX3690L PPG sensor (chip ID = 0x27)
+    fn read_virtual_i2c_slave(&self, bus: usize, slave: u8, reg: u8) -> u8 {
+        match (bus, slave, reg) {
+            // CST816T touch controller on I2C_0 (0x15)
+            (0, 0x15, 0x01) => 0x00, // gesture ID
+            (0, 0x15, 0x02) => u8::from(self.touch_pressed),
+            (0, 0x15, 0x03) => ((self.touch_x >> 8) as u8 & 0x0f) | if self.touch_pressed { 0x80 } else { 0x40 },
+            (0, 0x15, 0x04) => (self.touch_x & 0xff) as u8,
+            (0, 0x15, 0x05) => (self.touch_y >> 8) as u8 & 0x0f,
+            (0, 0x15, 0x06) => (self.touch_y & 0xff) as u8,
+            (0, 0x15, 0xa7) => 0xb5, // CST816T CHIP_ID
+            (0, 0x15, 0xa9) => 0x01, // FW version
+            // LIS2DH12 accelerometer on I2C_1 (0x18 / 0x19)
+            (1, 0x18 | 0x19, 0x0f) => 0x33, // WHO_AM_I
+            (1, 0x18 | 0x19, 0x28..=0x2b) => 0x00, // X/Y = 0g
+            (1, 0x18 | 0x19, 0x2c) => 0x00, // Z_L
+            (1, 0x18 | 0x19, 0x2d) => 0x40, // Z_H (+1g @ ±2g scale)
+            // HX3918 / HX3690L PPG on I2C_1 (0x44)
+            (1, 0x44, 0x00) => 0x27,
+            _ => 0x00,
+        }
+    }
+
     pub fn advance_timer(&mut self, delta: u64) {
         self.timer_ticks = self.timer_ticks.wrapping_add(delta);
     }
@@ -92,10 +124,13 @@ impl MmioState {
                 }
                 0x4000_420c..=0x4000_4210 | 0x4000_4218..=0x4000_423c => 0x0c00,
                 0x4004_4014 | 0x4004_8014 => {
-                    // I2C_RXDAT: advance RX byte counter; returns 0x00 (no physical sensor attached).
+                    // I2C_RXDAT: serve virtual slave register byte and auto-increment register ptr.
                     let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
                     self.i2c_xfer_rem[idx] = self.i2c_xfer_rem[idx].saturating_sub(1);
-                    0x00
+                    let slave = self.i2c_slave_addr[idx];
+                    let reg = self.i2c_reg[idx];
+                    self.i2c_reg[idx] = reg.wrapping_add(1);
+                    self.read_virtual_i2c_slave(idx, slave, reg) as u64
                 }
                 0x4004_401c | 0x4004_801c => {
                     // I2C_FIFOCTL: TX/RX FIFO reset bits (0x06) are self-clearing.
@@ -209,20 +244,39 @@ impl MmioState {
             self.regs.insert(addr, value);
         }
         if addr == 0x4004_4010 || addr == 0x4004_8010 {
-            // I2C_TXDAT: consume one byte from the pending transfer counter.
+            // I2C_TXDAT: consume one byte; byte 0 = (addr7 << 1) | rw, byte 1 = register offset.
             let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
             self.i2c_xfer_rem[idx] = self.i2c_xfer_rem[idx].saturating_sub(1);
+            let b = (value & 0xff) as u8;
+            match self.i2c_tx_phase[idx] {
+                0 => {
+                    self.i2c_slave_addr[idx] = b >> 1;
+                    self.i2c_tx_phase[idx] = 1;
+                }
+                1 => {
+                    self.i2c_reg[idx] = b;
+                    self.i2c_tx_phase[idx] = 2;
+                }
+                _ => {
+                    self.i2c_reg[idx] = self.i2c_reg[idx].wrapping_add(1);
+                }
+            }
         } else if addr == 0x4004_401c || addr == 0x4004_801c {
             // I2C_FIFOCTL reset bits (0x06) clear immediately once reset finishes.
             self.regs.insert(addr, value & !0x06);
             if (value & 0x06) != 0 {
                 let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
                 self.i2c_xfer_rem[idx] = 0;
+                self.i2c_tx_phase[idx] = 0;
             }
         } else if addr == 0x4004_4018 && value != 0 {
             // I2C_0 CMD: load byte count from I2C_DATCNT (+0x24), latch STAT.TC (bit 2), pend IRQ 18 (exc 34).
             let cnt = self.regs.get(&0x4004_4024).copied().unwrap_or(0) as u32;
             self.i2c_xfer_rem[0] = cnt;
+            // Reset TX phase on START (bit 0) or RESTART (bit 1) when not continuing a write-then-read.
+            if (value & 0x01) != 0 && (value & 0x02) == 0 {
+                self.i2c_tx_phase[0] = 0;
+            }
             let cur = self.regs.get(&0x4004_4008).copied().unwrap_or(0);
             self.regs.insert(0x4004_4008, cur | 0x04);
             self.i2c0_irq_pending = true;
@@ -230,6 +284,9 @@ impl MmioState {
             // I2C_1 CMD: load byte count from I2C_DATCNT (+0x24), latch STAT.TC (bit 2), pend IRQ 19 (exc 35).
             let cnt = self.regs.get(&0x4004_8024).copied().unwrap_or(0) as u32;
             self.i2c_xfer_rem[1] = cnt;
+            if (value & 0x01) != 0 && (value & 0x02) == 0 {
+                self.i2c_tx_phase[1] = 0;
+            }
             let cur = self.regs.get(&0x4004_8008).copied().unwrap_or(0);
             self.regs.insert(0x4004_8008, cur | 0x04);
             self.i2c1_irq_pending = true;
@@ -237,6 +294,15 @@ impl MmioState {
         if addr == 0x4000_4204 && value != 0 {
             self.pmuadc_irq_pending = true;
             self.regs.insert(0x4000_4208, value);
+        } else if addr == 0x4000_4200 && (value & 0x0fff) != 0 {
+            // Complete newly enabled PMUADC channels (including temp ch3 = 0x08) immediately
+            // when their interrupt mask bits are enabled in PMUADC_INTMASK (0x4000_4204).
+            let mask = self.regs.get(&0x4000_4204).copied().unwrap_or(0) & value & 0x0fff;
+            if mask != 0 {
+                let cur = self.regs.get(&0x4000_4208).copied().unwrap_or(0);
+                self.regs.insert(0x4000_4208, cur | mask);
+                self.pmuadc_irq_pending = true;
+            }
         }
         if addr == 0xe000_ed08 {
             self.vtor = value & 0xffff_ff80;
@@ -403,5 +469,56 @@ mod tests {
         assert_eq!(mm.read(0, 0x4004_4020, 4), 0x00);
         mm.write(0, 0x4004_4010, 4, 0x55);
         assert_eq!(mm.read(0, 0x4004_4020, 4), 0x01); // TC set
+    }
+
+    #[test]
+    fn virtual_i2c_slaves_return_chip_ids_and_live_touch() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        mm.touch_x = 0x0123;
+        mm.touch_y = 0x00ab;
+        mm.touch_pressed = true;
+        // CST816T CHIP_ID (0x15 reg 0xA7 -> 0xB5) on I2C_0
+        mm.write(0, 0x4004_401c, 4, 0x06);
+        mm.write(0, 0x4004_4018, 4, 0x01); // START
+        mm.write(0, 0x4004_4010, 4, 0x15 << 1);
+        mm.write(0, 0x4004_4010, 4, 0xa7);
+        assert_eq!(mm.read(0, 0x4004_4014, 4), 0xb5);
+        // Live touch coordinates (0x02..0x06)
+        mm.write(0, 0x4004_4018, 4, 0x01);
+        mm.write(0, 0x4004_4010, 4, 0x15 << 1);
+        mm.write(0, 0x4004_4010, 4, 0x02);
+        assert_eq!(mm.read(0, 0x4004_4014, 4), 0x01); // pressed
+        assert_eq!(mm.read(0, 0x4004_4014, 4), 0x81); // X_H | down event
+        assert_eq!(mm.read(0, 0x4004_4014, 4), 0x23); // X_L
+        assert_eq!(mm.read(0, 0x4004_4014, 4), 0x00); // Y_H
+        assert_eq!(mm.read(0, 0x4004_4014, 4), 0xab); // Y_L
+        // LIS2DH12 WHO_AM_I (0x19 reg 0x0F -> 0x33) and Z_H (+1g) on I2C_1
+        mm.write(0, 0x4004_801c, 4, 0x06);
+        mm.write(0, 0x4004_8018, 4, 0x01);
+        mm.write(0, 0x4004_8010, 4, 0x19 << 1);
+        mm.write(0, 0x4004_8010, 4, 0x0f);
+        assert_eq!(mm.read(0, 0x4004_8014, 4), 0x33);
+        mm.write(0, 0x4004_8018, 4, 0x01);
+        mm.write(0, 0x4004_8010, 4, 0x19 << 1);
+        mm.write(0, 0x4004_8010, 4, 0x2d);
+        assert_eq!(mm.read(0, 0x4004_8014, 4), 0x40);
+        // HX3918 chip ID (0x44 reg 0x00 -> 0x27) on I2C_1
+        mm.write(0, 0x4004_8018, 4, 0x01);
+        mm.write(0, 0x4004_8010, 4, 0x44 << 1);
+        mm.write(0, 0x4004_8010, 4, 0x00);
+        assert_eq!(mm.read(0, 0x4004_8014, 4), 0x27);
+    }
+
+    #[test]
+    fn pmuadc_ctl_completes_masked_temp_channel() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        mm.write(0, 0x4000_4204, 4, 0x08); // INTMASK ch3 (temp)
+        mm.write(0, 0x4000_4208, 4, 0x08); // clear pending
+        mm.pmuadc_irq_pending = false;
+        mm.write(0, 0x4000_4200, 4, 0x08); // enable ch3 conversion
+        assert!(mm.pmuadc_irq_pending);
+        assert_eq!(mm.read(0, 0x4000_4208, 4) & 0x08, 0x08);
     }
 }

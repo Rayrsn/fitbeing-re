@@ -576,6 +576,12 @@ impl EmulatorSession {
     /// Injects a touch event directly into the firmware's `tpkey` ring buffer (`CST816T` decoded format).
     /// Returns `true` if the firmware profile resolved `tp_queue_addr`.
     pub fn inject_touch(&mut self, x: u16, y: u16, pressed: bool) -> bool {
+        {
+            let mut mm = self.mmio.borrow_mut();
+            mm.touch_x = x.min(465);
+            mm.touch_y = y.min(465);
+            mm.touch_pressed = pressed;
+        }
         let Some(base) = self.hook_state.borrow().profile.tp_queue_addr else {
             return false;
         };
