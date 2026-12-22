@@ -45,6 +45,8 @@ pub struct MmioState {
     /// Tracked `(surface_ptr, fb_data_ptr)` pairs from `surface_get_draw_buf` for real
     /// multi-view `view_cache` screen compositing (avoids showing offscreen preload buffers).
     pub view_surfaces: Vec<(u64, u64)>,
+    /// Active `plate_dial_ctx*` captured when the watchface initializes (for live 1s hand ticks).
+    pub plate_dial_ctx: Option<u64>,
     pub rtc_override: Option<NaiveDateTime>,
     pub battery_pct: u8,
     poll_counts: HashMap<(u64, u64), usize>,

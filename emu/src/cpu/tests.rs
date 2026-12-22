@@ -525,6 +525,9 @@ use super::*;
         assert_eq!(p.surface_get_draw_buf_hook, Some(0x1008_4716));
         assert_eq!(p.view_cache_set_focus_view_addr, Some(0x100e_fd5c));
         assert_eq!(p.g_view_cache_addr, Some(0x3800_9928));
+        assert_eq!(p.plate_dial_tick_addr, Some(0x100d_9188));
+        assert_eq!(p.plate_dial_ctx_hook, Some(0x1015_c9e4));
+        assert_eq!(p.rtc_cache_holder_addr, Some(0x3800_7dc0));
     }
 
     #[test]
@@ -987,4 +990,53 @@ use super::*;
             .filter(|(a, b)| a != b)
             .count();
         assert!(back_diff_55 > 100_000, "expected view 59 back at (0,0), got diff_vs_55={back_diff_55}");
+    }
+
+    #[test]
+    fn real_firmware_ticks_watchface_second_hand_live() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        let t0 = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+            .and_then(|d| d.and_hms_opt(10, 10, 0))
+            .unwrap();
+        let t1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+            .and_then(|d| d.and_hms_opt(10, 10, 15))
+            .unwrap();
+        s.mmio.borrow_mut().rtc_override = Some(t0);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let w0 = s.idle_wfi_hits;
+        while s.idle_wfi_hits < w0 + 150 && s.stop_reason.is_none() {
+            let _ = s.step_n(200_000);
+        }
+        assert!(
+            s.mmio.borrow().plate_dial_ctx.is_some(),
+            "expected plate_dial_ctx to be captured during view 59 load"
+        );
+        let before = s.read_framebuffer_rgba(466, 466).expect("read view 59 at 10:10:00");
+        // Advance RTC by +15s and trigger the firmware's own plate_dial_tick(ctx, 1000).
+        s.mmio.borrow_mut().rtc_override = Some(t1);
+        assert!(s.tick_watchface(1_000), "tick_watchface should succeed");
+        let after = s.read_framebuffer_rgba(466, 466).expect("read view 59 at 10:10:15");
+        let diff_px = before
+            .chunks_exact(4)
+            .zip(after.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_px > 500,
+            "expected live second-hand redraw after plate_dial_tick(+15s), got diff_px={diff_px}"
+        );
     }

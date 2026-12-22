@@ -871,6 +871,52 @@ impl EmulatorSession {
         self.focus_view(target).then_some(target)
     }
 
+    /// Invokes unmodified `plate_dial_tick(ctx, delta_ms)` (`0x100d_9188` on v1.0.6) and pumps
+    /// LVGL so the watchface hands, weekday needle, and sub-dials tick live against the host RTC.
+    pub fn tick_watchface(&mut self, delta_ms: u32) -> bool {
+        let Some(tick_fn) = self.hook_state.borrow().profile.plate_dial_tick_addr else {
+            return false;
+        };
+        let Some(ctx) = self.mmio.borrow().plate_dial_ctx else {
+            return false;
+        };
+        // Only tick when watchface view 59 is active in view_cache (if carousel is initialized).
+        if let Some((idx, ids)) = self.carousel_state() {
+            if ids.get(idx).copied() != Some(59) {
+                return false;
+            }
+        }
+        // Sync the firmware's software-cached rtc_time_t (`*(*(rtc_cache_holder + 0x1c))`)
+        // from our emulated RTC (rtc_override or live host local clock) before ticking widgets.
+        if let Some(holder) = self.hook_state.borrow().profile.rtc_cache_holder_addr {
+            let mut ptr_b = [0u8; 4];
+            if self.uc.mem_read(holder + 0x1c, &mut ptr_b).is_ok() {
+                let rtc_ptr = u32::from_le_bytes(ptr_b) as u64;
+                if (0x3800_0000..0x3880_0000).contains(&rtc_ptr) || (0x2ff0_0000..0x3010_0000).contains(&rtc_ptr) {
+                    use chrono::{Datelike, Local, Timelike};
+                    let now = self
+                        .mmio
+                        .borrow()
+                        .rtc_override
+                        .unwrap_or_else(|| Local::now().naive_local());
+                    let mut buf = [0u8; 8];
+                    buf[0..2].copy_from_slice(&(now.year() as u16).to_le_bytes());
+                    buf[2] = now.month() as u8;
+                    buf[3] = now.day() as u8;
+                    buf[4] = now.hour() as u8;
+                    buf[5] = now.minute() as u8;
+                    buf[6] = now.second() as u8;
+                    buf[7] = now.weekday().num_days_from_monday() as u8;
+                    let _ = self.uc.mem_write(rtc_ptr, &buf);
+                }
+            }
+        }
+        let (ok, _) = self.call_thumb_fn(tick_fn, ctx, delta_ms as u64);
+        let _ = self.pump_lvgl_task_handler();
+        self.mmio.borrow_mut().psram_fb_seq += 1;
+        ok
+    }
+
     pub fn clear_stall(&mut self) {
         self.stop_reason = None;
         self.loop_pc = None;

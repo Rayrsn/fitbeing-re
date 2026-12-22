@@ -36,6 +36,7 @@ struct KronoEmuApp {
     battery_pct: u8,
     boot_started_at: Instant,
     display_ready_at: Option<Instant>,
+    last_rtc_tick: Option<Instant>,
     watch_os: WatchOsState,
     // Gesture tracking
     screen_press_start: Option<(Pos2, Instant)>,
@@ -72,6 +73,7 @@ impl KronoEmuApp {
             battery_pct: 78,
             boot_started_at: Instant::now(),
             display_ready_at: None,
+            last_rtc_tick: None,
             watch_os: WatchOsState::new(),
             screen_press_start: None,
             screen_long_fired: false,
@@ -115,6 +117,7 @@ impl KronoEmuApp {
                 self.last_fb_frame = 0;
                 self.boot_started_at = Instant::now();
                 self.display_ready_at = None;
+                self.last_rtc_tick = None;
                 self.watch_os.reset();
                 self.aod_dimmed = false;
             }
@@ -140,6 +143,21 @@ impl eframe::App for KronoEmuApp {
                 ctx.request_repaint();
             } else {
                 let _ = self.session.step_n(60_000);
+                // Tick the real firmware watchface once per wall-clock second against the host RTC.
+                if self.prefer_real_fb && self.skip_oobe {
+                    let due = self
+                        .last_rtc_tick
+                        .map(|t| t.elapsed() >= Duration::from_secs(1))
+                        .unwrap_or(true);
+                    if due {
+                        let elapsed_ms = self
+                            .last_rtc_tick
+                            .map(|t| t.elapsed().as_millis().clamp(1, 5_000) as u32)
+                            .unwrap_or(1_000);
+                        self.last_rtc_tick = Some(Instant::now());
+                        let _ = self.session.tick_watchface(elapsed_ms);
+                    }
+                }
                 if !self.watch_os.needs_animation_repaint() {
                     ctx.request_repaint_after(Duration::from_millis(33));
                 }

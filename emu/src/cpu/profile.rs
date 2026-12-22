@@ -32,6 +32,13 @@ pub(crate) struct FirmwareProfile {
     pub view_cache_set_focus_view_addr: Option<u64>,
     /// Derived `g_view_cache` struct address (`0x3800_9928` on v1.0.6).
     pub g_view_cache_addr: Option<u64>,
+    /// `plate_dial_tick(plate_dial_ctx *ctx, int delta_ms)` (`0x100d_9188` on v1.0.6).
+    pub plate_dial_tick_addr: Option<u64>,
+    /// Hook capturing active `plate_dial_ctx` in `r6` (`0x1015_c9e4` on v1.0.6).
+    pub plate_dial_ctx_hook: Option<u64>,
+    /// Derived pointer to the firmware's RTC cache struct holder (`0x3800_7dc0` on v1.0.6;
+    /// actual `rtc_time_t*` lives at `*(addr + 0x1c)`).
+    pub rtc_cache_holder_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -300,6 +307,48 @@ impl FirmwareProfile {
             ]) as u64)
         });
 
+        let plate_dial_tick_addr = find_unique(
+            xip,
+            &[
+                0xf8, 0xb5, 0x05, 0x46, 0xd0, 0xf8, 0x78, 0x06, 0x0c, 0x46, 0x01, 0x68, 0x11,
+                0xb1, 0x05, 0xf2, 0x7c, 0x60, 0x88, 0x47, 0x05, 0xf1, 0xd8, 0x06,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let plate_dial_ctx_hook = find_unique(
+            xip,
+            &[
+                0xd6, 0xf8, 0x78, 0x06, 0x01, 0x68, 0x11, 0xb1, 0x06, 0xf2, 0x7c, 0x60, 0x88,
+                0x47, 0x21, 0x68, 0x20, 0x46, 0x88, 0x47,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let rtc_cache_holder_addr = find_unique(
+            xip,
+            &[
+                0x10, 0xb5, 0x05, 0x49, 0xc9, 0x69, 0x0a, 0x68, 0x4b, 0x68, 0x8c, 0x68, 0xc9,
+                0x68, 0x02, 0x60, 0x43, 0x60, 0x84, 0x60, 0xc1, 0x60, 0x10, 0xbd,
+            ],
+        )
+        .and_then(|off| {
+            let hw = u16::from_le_bytes([xip[off + 2], xip[off + 3]]);
+            if (hw & 0xf800) != 0x4800 {
+                return None;
+            }
+            let lit_off = ((off + 6) & !3) + ((hw & 0xff) as usize) * 4;
+            if lit_off + 4 > xip.len() {
+                return None;
+            }
+            Some(u32::from_le_bytes([
+                xip[lit_off],
+                xip[lit_off + 1],
+                xip[lit_off + 2],
+                xip[lit_off + 3],
+            ]) as u64)
+        });
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -315,6 +364,9 @@ impl FirmwareProfile {
             surface_get_draw_buf_hook,
             view_cache_set_focus_view_addr,
             g_view_cache_addr,
+            plate_dial_tick_addr,
+            plate_dial_ctx_hook,
+            rtc_cache_holder_addr,
         }
     }
 }

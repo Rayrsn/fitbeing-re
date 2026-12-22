@@ -69,6 +69,12 @@ pub(super) fn attach_code_hook(
             let mut st = state.borrow_mut();
             st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
         }
+        if profile.plate_dial_ctx_hook == Some(addr) {
+            let ctx = uc.reg_read(RegisterARM::R6).unwrap_or(0);
+            if (0x3800_0000..0x3880_0000).contains(&ctx) {
+                mmio.borrow_mut().plate_dial_ctx = Some(ctx);
+            }
+        }
         if profile.surface_get_draw_buf_hook == Some(addr) {
             let surf = uc.reg_read(RegisterARM::R4).unwrap_or(0);
             let buf = uc.reg_read(RegisterARM::R0).unwrap_or(0);

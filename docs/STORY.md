@@ -336,6 +336,18 @@ Implementing `u64`-safe Q12 bilinear premultiplied-alpha scaling for `ARGB8565` 
 
 *Figure 15 — Unmodified `v1.0.6` `Suggestions` (`view 51`) after implementing exact ATS3085S `DE` Q12 bilinear scaling (`0x4006_c600..0x4006_c608`): Infinity, Camera, and Runner icons render as crisp, fully rounded squircles.*
 
+### Live Ticking Second Hand (`plate_dial_tick` + Cached `rtc_time_t`)
+
+Disassembling `plate_dial` revealed why the watchface didn't tick automatically after boot:
+- `0x100d_9188` (`plate_dial_tick(ctx, delta_ms)`) refreshes `ctx->rtc_time` and decrements every widget timer in the 40-slot table at `ctx + 0xd8` (`count` at `ctx + 0x698`, 13 widgets on `CW06G_187_04@LC` with `1000 ms` / `800 ms` periods).
+- `0x100f_7ebc` reads the firmware's software-cached `rtc_time_t` (`*(*(0x3800_7dc0 + 0x1c))`: `u16 year`, `u8 month 1..12`, `u8 day`, `u8 hour`, `u8 min`, `u8 sec`, `u8 wday 0=MON..6=SUN`) rather than polling `0x4000_c018` directly.
+
+Both addresses plus `plate_dial_ctx_hook` (`0x1015_c9e4`) are signature-derived in `FirmwareProfile::detect`. `krono-emu ui` now calls `EmulatorSession::tick_watchface(elapsed_ms)` every wall-clock second so the unmodified `CW06G_187_04@LC` second hand ticks live against the host RTC.
+
+![Real unmodified v1.0.6 CW06G_187_04@LC ticked live from 10:10:00 to 10:10:15](images/16_dial_ui_live_tick_10_10_15.png)
+
+*Figure 16 — Live `plate_dial_tick` advancing unmodified `v1.0.6` `CW06G_187_04@LC` from `10:10:00` to **`10:10:15`**, with the weekday needle locked on **`TUE`** (`24/24` tests passing).*
+
 ---
 
 ## Reproducing the Captures
