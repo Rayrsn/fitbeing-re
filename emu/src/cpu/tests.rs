@@ -519,6 +519,8 @@ use super::*;
         assert_eq!(p.i2c_wrap_write, Some(0x1005_6480));
         assert_eq!(p.res_file_check_ret, Some(0x100f_7524));
         assert_eq!(p.tp_queue_addr, Some(0x3801_f9d8));
+        assert_eq!(p.lv_touch_state_addr, Some(0x3800_a388));
+        assert_eq!(p.lvgl_task_handler_addr, Some(0x1008_1030));
     }
 
     #[test]
@@ -625,4 +627,61 @@ use super::*;
         assert!(session.inject_touch(233, 400, false));
         let up = session.uc.mem_read_as_vec(tp_q, 12).expect("read slot 0 up");
         assert_eq!(u16::from_le_bytes([up[4], up[5]]), 0);
+    }
+
+    #[test]
+    fn real_firmware_touch_taps_next_to_fitbeing_qr_screen() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let mut tapped = false;
+        for _ in 0..200_000 {
+            if session.total_steps >= 165_000_000 {
+                break;
+            }
+            session.step_n(100_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                break;
+            }
+            if !tapped && session.logs.iter().any(|l| l.contains("view 76 layout finished")) {
+                // Tap the real "Next" button (112..353, 358..445) through LVGL's own task handler.
+                assert!(session.inject_touch_and_pump(233, 400, false), "clear wait_until_release");
+                assert!(session.inject_touch_and_pump(233, 400, true), "inject press");
+                assert!(session.inject_touch_and_pump(233, 400, false), "inject release");
+                tapped = true;
+            }
+        }
+        assert!(tapped, "expected to reach language_view (view 76) and tap Next");
+        let rgba = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read 466x466 RGBA framebuffer");
+        let px_lum = |x: usize, y: usize| -> u32 {
+            let i = (y * 466 + x) * 4;
+            rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
+        };
+        // Real Fitbeing QR code (I1 1-bit row-padded, 185x185 centered ~x=140..325, y=68..253).
+        let qr_white = (80..240)
+            .flat_map(|y| (150..315).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) > 650)
+            .count();
+        let qr_black = (80..240)
+            .flat_map(|y| (150..315).map(move |x| (x, y)))
+            .filter(|&(x, y)| px_lum(x, y) < 30)
+            .count();
+        assert!(qr_white > 5_000 && qr_black > 5_000, "expected real QR code, got white={qr_white} black={qr_black}");
+        // Highlighted blue "Fitbeing" text (A2 continuous 2-bit font) at ~x=240..360, y=280..320.
+        let fitbeing_blue = (280..320)
+            .flat_map(|y| (240..360).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                rgba[i + 2] > rgba[i] + 30 && rgba[i + 2] > 100
+            })
+            .count();
+        assert!(fitbeing_blue > 200, "expected blue 'Fitbeing' A2 text pixels, got {fitbeing_blue}");
     }

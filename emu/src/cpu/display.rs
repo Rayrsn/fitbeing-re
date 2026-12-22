@@ -135,7 +135,7 @@ pub(super) fn composite_de_frame(
         let abmp_sub = (abmp_ctl >> (layer_idx * 8)) & 0xff;
 
         match (fmt_code, abmp_sub) {
-            (0x07, 0x86 | 0x0e | 0x82) => {
+            (0x07, 0x86 | 0x82) => {
                 // A1: packed 1-bit MSB-first continuous bitstream tinted with l_def_color (0x00RRGGBB).
                 let bit_len = (lw * lh + 7) / 8;
                 if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
@@ -156,7 +156,50 @@ pub(super) fn composite_de_frame(
                     }
                 }
             }
-            (0x07, 0x87 | 0x0f) => {
+            (0x07, 0x0e) => {
+                // I1 (e.g. QR code): row-padded 1-bit MSB-first mask with palette (bit 1 = def_color, bit 0 = white).
+                let row_str = if l_stride == 0 { (lw + 7) / 8 } else { l_stride };
+                let row_bytes = (lw + 7) / 8;
+                let fg_p = ((sr_def << 11) | (sg_def << 5) | sb_def) as u16;
+                let bg_p: u16 = 0xffff;
+                for y in 0..lh {
+                    if let Ok(bits) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, row_bytes) {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = vec![0u8; copy_bytes];
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let set = ((bits[x >> 3] >> (7 - (x & 7))) & 1) != 0;
+                            let out_p = if set { fg_p } else { bg_p };
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
+                }
+            }
+            (0x07, 0x87) => {
+                // A2 (continuous bitstream, e.g. sans24/sans28): packed 2-bit MSB-first alpha mask tinted with l_def_color.
+                let bit_len = (lw * lh * 2 + 7) / 8;
+                if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
+                    for y in 0..lh {
+                        let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
+                        let mut dst_row = uc
+                            .mem_read_as_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                        for x in 0..lw.min(copy_bytes / 2) {
+                            let pi = y * lw + x;
+                            let shift = (3 - (pi & 3)) * 2;
+                            let a = (((bits[pi >> 2] >> shift) & 0x03) as u32) * 85;
+                            if a == 0 {
+                                continue;
+                            }
+                            let d = u16::from_le_bytes([dst_row[x * 2], dst_row[x * 2 + 1]]);
+                            let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
+                            dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(dst_addr, &dst_row);
+                    }
+                }
+            }
+            (0x07, 0x0f) => {
                 // A2: packed 2-bit MSB-first alpha mask tinted with l_def_color.
                 let row_str = if l_stride == 0 { (lw + 3) / 4 } else { l_stride };
                 let row_bytes = (lw + 3) / 4;

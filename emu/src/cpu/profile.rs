@@ -20,6 +20,10 @@ pub(crate) struct FirmwareProfile {
     pub res_file_check_ret: Option<u64>,
     /// Derived `tpkey` 5-slot touch ring buffer base (`0x3801_f9d8` on v1.0.6).
     pub tp_queue_addr: Option<u64>,
+    /// Derived LVGL `last_tp` 20-byte `lv_indev_data_t` state (`0x3800_a388` on v1.0.6).
+    pub lv_touch_state_addr: Option<u64>,
+    /// LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`, `0x1008_1030` on v1.0.6).
+    pub lvgl_task_handler_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -186,6 +190,42 @@ impl FirmwareProfile {
             ]) as u64)
         });
 
+        let lv_touch_state_addr = find_unique(
+            xip,
+            &[
+                0xf0, 0xb5, 0x85, 0xb0, 0x44, 0xf2, 0x68, 0x27, 0xc3, 0xf6, 0x00, 0x07, 0x0c,
+                0x46, 0x69, 0x46, 0x38, 0x46, 0x14, 0x22, 0xea, 0xf0, 0xc6, 0xfb, 0x14, 0x28,
+                0x4a, 0xf2, 0x88, 0x30, 0xc3, 0xf6,
+            ],
+        )
+        .and_then(|off| {
+            // Decode `movw r0, #lo; movt r0, #hi` at off+26..off+34.
+            let decode_mov = |i: usize| -> Option<u32> {
+                let hw1 = u16::from_le_bytes([xip[i], xip[i + 1]]) as u32;
+                let hw2 = u16::from_le_bytes([xip[i + 2], xip[i + 3]]) as u32;
+                let imm4 = hw1 & 0xf;
+                let i_bit = (hw1 >> 10) & 1;
+                let imm3 = (hw2 >> 12) & 0x7;
+                let imm8 = hw2 & 0xff;
+                Some((imm4 << 12) | (i_bit << 11) | (imm3 << 8) | imm8)
+            };
+            if off + 34 > xip.len() {
+                return None;
+            }
+            let lo = decode_mov(off + 26)?;
+            let hi = decode_mov(off + 30)?;
+            Some(((hi << 16) | lo) as u64)
+        });
+
+        let lvgl_task_handler_addr = find_unique(
+            xip,
+            &[
+                0x10, 0xb5, 0x00, 0x20, 0x68, 0xf0, 0xf0, 0xff, 0x60, 0xb1, 0x04, 0x46, 0x20,
+                0x68, 0x40, 0x69, 0x00, 0x28, 0x18, 0xbf, 0xa2, 0xf7, 0xb4, 0xfa,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -195,6 +235,8 @@ impl FirmwareProfile {
             i2c_wrap_write,
             res_file_check_ret,
             tp_queue_addr,
+            lv_touch_state_addr,
+            lvgl_task_handler_addr,
         }
     }
 }

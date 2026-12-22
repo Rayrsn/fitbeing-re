@@ -274,6 +274,18 @@ After `2e40f6e`, we replaced shortcuts with real silicon behavior across six com
 
 *Figure 10 — Unmodified `v1.0.6` `CW06G_187_04@LC` watchface reading the emulated host-synced RTC at **`Tue 22 Dec 2026, ~18:19:30`**: hour hand just past 6, minute hand approaching 20, second hand near 30, weekday needle on **`TUE`**, and real activity sub-dial positions loaded from `part_42_user.bin`.*
 
+### Tapping the Real `Next` Button → Real Scannable QR Screen
+
+We then traced LVGL's pointer input driver (`0x1000_74a0`, `lv_indev_data_t` with `i32 x, i32 y, state @ +0x12`), cleared LVGL's initial `wait_until_release` bit (`0x08` at `proc + 1`), and pumped `lvgl_task_handler` (`0x1008_1030`) with a live touch tap at `(233, 400)`. Both addresses are signature-derived in `FirmwareProfile::detect` (zero hardcoded `v1.0.6` addresses) and wired directly to mouse events in `krono-emu ui`.
+
+The unmodified firmware hit-tested `Next` (`0x3839_37c4`), fired `language_view`'s real callback (`0x1012_d51d`), defocused/deleted `view 76`, and rendered the **Fitbeing QR pairing screen**. That screen also uncovered and let us fix two more Display Engine hardware formats:
+- **`I1` (`fmt=0x07, sub=0x0e`)**: row-padded 1-bit MSB-first QR code (`185×185`, black on white).
+- **`A2` (`fmt=0x07, sub=0x87`)**: continuous 2-bit MSB-first anti-aliased fonts (`Download the Fitbeing app by scanning the QR code` with `#8ba1ff` highlight).
+
+![Real unmodified Fitbeing QR pairing screen reached by tapping Next on view 76](images/11_bind_qr_after_tap_next.png)
+
+*Figure 11 — Reached live by tapping **`Next`** at `(233, 400)` on `view 76` inside unmodified `v1.0.6` firmware: pixel-accurate `I1` QR code and `A2` anti-aliased typography (`17/17` tests passing).*
+
 ---
 
 ## Reproducing the Captures

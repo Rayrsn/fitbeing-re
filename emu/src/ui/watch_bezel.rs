@@ -267,11 +267,13 @@ impl KronoEmuApp {
                 if let Some(pos) = touch_resp.interact_pointer_pos() {
                     let wp = to_watch(pos);
                     if self.prefer_real_fb {
-                        self.session.inject_touch(
-                            wp.x.clamp(0.0, 465.0) as u16,
-                            wp.y.clamp(0.0, 465.0) as u16,
-                            true,
-                        );
+                        let tx = wp.x.clamp(0.0, 465.0) as u16;
+                        let ty = wp.y.clamp(0.0, 465.0) as u16;
+                        if self.screen_press_start.is_none() {
+                            // Clear LVGL wait_until_release before delivering the new press.
+                            self.session.inject_touch_and_pump(tx, ty, false);
+                        }
+                        self.session.inject_touch_and_pump(tx, ty, true);
                     }
                     if self.screen_press_start.is_none() {
                         self.screen_press_start = Some((pos, Instant::now()));
@@ -294,7 +296,7 @@ impl KronoEmuApp {
                     .unwrap_or(start_pos);
                 let w_end = to_watch(end_pos);
                 if self.prefer_real_fb {
-                    self.session.inject_touch(
+                    self.session.inject_touch_and_pump(
                         w_end.x.clamp(0.0, 465.0) as u16,
                         w_end.y.clamp(0.0, 465.0) as u16,
                         false,

@@ -589,6 +589,62 @@ impl EmulatorSession {
         true
     }
 
+    /// Writes a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
+    /// LVGL pointer state and pumps `lvgl_task_handler` (`lv_indev_read_all + lv_timer_handler`)
+    /// once so unmodified firmware buttons, rollers, and views respond immediately.
+    pub fn inject_touch_and_pump(&mut self, x: u16, y: u16, pressed: bool) -> bool {
+        let _ = self.inject_touch(x, y, pressed);
+        let (lv_state, task_fn) = {
+            let p = self.hook_state.borrow().profile;
+            (p.lv_touch_state_addr, p.lvgl_task_handler_addr)
+        };
+        let (Some(state_addr), Some(fn_addr)) = (lv_state, task_fn) else {
+            return false;
+        };
+        let mut data = [0u8; 20];
+        data[0..4].copy_from_slice(&(x.min(465) as i32).to_le_bytes());
+        data[4..8].copy_from_slice(&(y.min(465) as i32).to_le_bytes());
+        data[0x12] = u8::from(pressed);
+        let _ = self.uc.mem_write(state_addr, &data);
+
+        let r0 = self.uc.reg_read(RegisterARM::R0).unwrap_or(0);
+        let r1 = self.uc.reg_read(RegisterARM::R1).unwrap_or(0);
+        let r2 = self.uc.reg_read(RegisterARM::R2).unwrap_or(0);
+        let r3 = self.uc.reg_read(RegisterARM::R3).unwrap_or(0);
+        let sp = self.uc.reg_read(RegisterARM::SP).unwrap_or(0);
+        let lr = self.uc.reg_read(RegisterARM::LR).unwrap_or(0);
+        let pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(0);
+        let ctrl = self.uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+        let primask = self.uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+        let (old_steps, old_limit) = {
+            let mut st = self.hook_state.borrow_mut();
+            let prev = (st.burst_steps, st.burst_limit);
+            st.burst_steps = 0;
+            st.burst_limit = 500_000;
+            prev
+        };
+        let _ = self.uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1);
+        let ok = self
+            .uc
+            .emu_start(fn_addr | 1, RETURN_SENTINEL, 1_000_000, 200_000)
+            .is_ok();
+        {
+            let mut st = self.hook_state.borrow_mut();
+            st.burst_steps = old_steps;
+            st.burst_limit = old_limit;
+        }
+        let _ = self.uc.reg_write(RegisterARM::R0, r0);
+        let _ = self.uc.reg_write(RegisterARM::R1, r1);
+        let _ = self.uc.reg_write(RegisterARM::R2, r2);
+        let _ = self.uc.reg_write(RegisterARM::R3, r3);
+        let _ = self.uc.reg_write(RegisterARM::SP, sp);
+        let _ = self.uc.reg_write(RegisterARM::LR, lr);
+        let _ = self.uc.reg_write(RegisterARM::PC, pc);
+        let _ = self.uc.reg_write(RegisterARM::CONTROL, ctrl);
+        let _ = self.uc.reg_write(RegisterARM::PRIMASK, primask);
+        ok
+    }
+
     pub fn clear_stall(&mut self) {
         self.stop_reason = None;
         self.loop_pc = None;
