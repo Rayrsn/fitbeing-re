@@ -19,6 +19,10 @@ pub(crate) struct FirmwareProfile {
     pub tp_queue_addr: Option<u64>,
     /// Derived LVGL `last_tp` 20-byte `lv_indev_data_t` state (`0x3800_a388` on v1.0.6).
     pub lv_touch_state_addr: Option<u64>,
+    /// Derived `lv_touch_rb` ring buffer read by `lv_touch_read_cb` (`0x3800_4268` on v1.0.6).
+    pub lv_touch_rb_addr: Option<u64>,
+    /// `rbuf_put(rb, data, len)` (`0x100e_d4c0` on v1.0.6).
+    pub rbuf_put_addr: Option<u64>,
     /// LVGL `task_handler` (`lv_indev_read_all + lv_timer_handler`, `0x1008_1030` on v1.0.6).
     pub lvgl_task_handler_addr: Option<u64>,
     /// Derived LVGL crown encoder ring buffer base (`0x3800_18e8` on v1.0.6).
@@ -185,25 +189,34 @@ impl FirmwareProfile {
             ]) as u64)
         });
 
-        let lv_touch_state_addr = find_unique(
+        let decode_mov = |i: usize| -> Option<u32> {
+            let hw1 = u16::from_le_bytes([xip[i], xip[i + 1]]) as u32;
+            let hw2 = u16::from_le_bytes([xip[i + 2], xip[i + 3]]) as u32;
+            let imm4 = hw1 & 0xf;
+            let i_bit = (hw1 >> 10) & 1;
+            let imm3 = (hw2 >> 12) & 0x7;
+            let imm8 = hw2 & 0xff;
+            Some((imm4 << 12) | (i_bit << 11) | (imm3 << 8) | imm8)
+        };
+        let lv_touch_cb_off = find_unique(
             xip,
             &[
                 0xf0, 0xb5, 0x85, 0xb0, 0x44, 0xf2, 0x68, 0x27, 0xc3, 0xf6, 0x00, 0x07, 0x0c,
                 0x46, 0x69, 0x46, 0x38, 0x46, 0x14, 0x22, 0xea, 0xf0, 0xc6, 0xfb, 0x14, 0x28,
                 0x4a, 0xf2, 0x88, 0x30, 0xc3, 0xf6,
             ],
-        )
-        .and_then(|off| {
+        );
+        let lv_touch_rb_addr = lv_touch_cb_off.and_then(|off| {
+            // Decode `movw r7, #lo; movt r7, #hi` at off+4..off+12.
+            if off + 12 > xip.len() {
+                return None;
+            }
+            let lo = decode_mov(off + 4)?;
+            let hi = decode_mov(off + 8)?;
+            Some(((hi << 16) | lo) as u64)
+        });
+        let lv_touch_state_addr = lv_touch_cb_off.and_then(|off| {
             // Decode `movw r0, #lo; movt r0, #hi` at off+26..off+34.
-            let decode_mov = |i: usize| -> Option<u32> {
-                let hw1 = u16::from_le_bytes([xip[i], xip[i + 1]]) as u32;
-                let hw2 = u16::from_le_bytes([xip[i + 2], xip[i + 3]]) as u32;
-                let imm4 = hw1 & 0xf;
-                let i_bit = (hw1 >> 10) & 1;
-                let imm3 = (hw2 >> 12) & 0x7;
-                let imm8 = hw2 & 0xff;
-                Some((imm4 << 12) | (i_bit << 11) | (imm3 << 8) | imm8)
-            };
             if off + 34 > xip.len() {
                 return None;
             }
@@ -211,6 +224,14 @@ impl FirmwareProfile {
             let hi = decode_mov(off + 30)?;
             Some(((hi << 16) | lo) as u64)
         });
+        let rbuf_put_addr = find_unique(
+            xip,
+            &[
+                0xf8, 0xb5, 0x14, 0x46, 0x0e, 0x46, 0xd0, 0xe9, 0x00, 0x12, 0x05, 0x46, 0x80,
+                0x68, 0x82, 0x1a, 0x11, 0x44, 0xa1, 0x42, 0x01, 0xd2, 0x00, 0x24,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
 
         let lvgl_task_handler_addr = find_unique(
             xip,
@@ -337,6 +358,8 @@ impl FirmwareProfile {
             res_file_check_ret,
             tp_queue_addr,
             lv_touch_state_addr,
+            lv_touch_rb_addr,
+            rbuf_put_addr,
             lvgl_task_handler_addr,
             lv_crown_rb_addr,
             surface_get_draw_buf_hook,

@@ -452,6 +452,7 @@ pub fn describe_addr(addr: u64) -> &'static str {
     match addr {
         0x4000_0000..=0x4000_0fff => "CMU/RMU (clocks/reset)",
         0x4000_1000..=0x4000_1fff => "CMU/CLK",
+        0x4000_3000..=0x4000_3fff => "BT IPC/Reset",
         0x4000_4000..=0x4000_4fff => "PMU (power)",
         0x4000_c000..=0x4000_cfff => "WDT/Timers",
         0x4000_e000..=0x4000_efff => "UART/SPI/I2C",

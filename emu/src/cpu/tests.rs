@@ -516,6 +516,8 @@ use super::*;
         assert_eq!(p.res_file_check_ret, Some(0x100f_7524));
         assert_eq!(p.tp_queue_addr, Some(0x3801_f9d8));
         assert_eq!(p.lv_touch_state_addr, Some(0x3800_a388));
+        assert_eq!(p.lv_touch_rb_addr, Some(0x3800_4268));
+        assert_eq!(p.rbuf_put_addr, Some(0x100e_d4c0));
         assert_eq!(p.lvgl_task_handler_addr, Some(0x1008_1030));
         assert_eq!(p.lv_crown_rb_addr, Some(0x3800_18e8));
         assert_eq!(p.surface_get_draw_buf_hook, Some(0x1008_4716));

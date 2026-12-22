@@ -598,8 +598,8 @@ impl EmulatorSession {
     }
 
     /// Saves full CPU context, waits for any in-flight ISR to exit, and invokes a Thumb-2
-    /// firmware function with `(r0, r1)`, servicing `DE`/`SDMA2`/`LCDC`/`PendSV` until return.
-    fn call_thumb_fn(&mut self, fn_addr: u64, r0: u64, r1: u64) -> (bool, u32) {
+    /// firmware function with `(r0, r1, r2)`, servicing `DE`/`SDMA2`/`LCDC`/`PendSV` until return.
+    fn call_thumb_fn(&mut self, fn_addr: u64, r0: u64, r1: u64, r2: u64) -> (bool, u32) {
         // Wait for any just-entered TIMER0/TE ISR to finish so we call in clean thread context.
         for _ in 0..8 {
             if !self.hook_state.borrow().in_handler {
@@ -662,6 +662,7 @@ impl EmulatorSession {
         };
         let _ = self.uc.reg_write(RegisterARM::R0, r0);
         let _ = self.uc.reg_write(RegisterARM::R1, r1);
+        let _ = self.uc.reg_write(RegisterARM::R2, r2);
         // Run synchronous firmware calls on a dedicated 64 KiB scratch stack in PSRAM (below ACPT
         // @ 0x387f_f000) so deep call trees like view_cache_set_focus_view never overflow the
         // interrupted Zephyr thread's stack guard (e.g. ui_service sp_b=0x2ff8_40e8).
@@ -768,22 +769,33 @@ impl EmulatorSession {
         };
         let r0 = self.uc.reg_read(RegisterARM::R0).unwrap_or(0);
         let r1 = self.uc.reg_read(RegisterARM::R1).unwrap_or(0);
-        self.call_thumb_fn(fn_addr, r0, r1).0
+        let r2 = self.uc.reg_read(RegisterARM::R2).unwrap_or(0);
+        self.call_thumb_fn(fn_addr, r0, r1, r2).0
     }
 
-    /// Writes a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
-    /// LVGL pointer state and pumps `lvgl_task_handler` (`lv_indev_read_all + lv_timer_handler`)
-    /// once so unmodified firmware buttons, rollers, and views respond immediately.
+    /// Enqueues a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
+    /// real `lv_touch_rb` ring buffer (`0x3800_4268` via `rbuf_put` `0x100e_d4c0`) so
+    /// `lv_touch_read_cb` (`0x1000_74a0`) consumes it natively, then pumps `lvgl_task_handler`.
     pub fn inject_touch_and_pump(&mut self, x: u16, y: u16, pressed: bool) -> bool {
         let _ = self.inject_touch(x, y, pressed);
-        let Some(state_addr) = self.hook_state.borrow().profile.lv_touch_state_addr else {
-            return false;
-        };
         let mut data = [0u8; 20];
         data[0..4].copy_from_slice(&(x.min(465) as i32).to_le_bytes());
         data[4..8].copy_from_slice(&(y.min(465) as i32).to_le_bytes());
         data[0x12] = u8::from(pressed);
-        let _ = self.uc.mem_write(state_addr, &data);
+
+        let (rb_opt, put_opt, state_opt) = {
+            let p = self.hook_state.borrow().profile;
+            (p.lv_touch_rb_addr, p.rbuf_put_addr, p.lv_touch_state_addr)
+        };
+        if let (Some(rb_addr), Some(put_fn)) = (rb_opt, put_opt) {
+            const SCRATCH_DATA: u64 = 0x387f_e000;
+            let _ = self.uc.mem_write(SCRATCH_DATA, &data);
+            let _ = self.call_thumb_fn(put_fn, rb_addr, SCRATCH_DATA, data.len() as u64);
+        } else if let Some(state_addr) = state_opt {
+            let _ = self.uc.mem_write(state_addr, &data);
+        } else {
+            return false;
+        }
         self.pump_lvgl_task_handler()
     }
 
@@ -847,7 +859,7 @@ impl EmulatorSession {
             return false;
         };
         self.mmio.borrow_mut().view_surfaces.clear();
-        let _ = self.call_thumb_fn(fn_addr, view_id as u64, 0);
+        let _ = self.call_thumb_fn(fn_addr, view_id as u64, 0, 0);
         let w0 = self.idle_wfi_hits;
         for _ in 0..2_000 {
             if self.idle_wfi_hits >= w0 + 100 || self.stop_reason.is_some() {
@@ -912,7 +924,7 @@ impl EmulatorSession {
                 }
             }
         }
-        let (ok, _) = self.call_thumb_fn(tick_fn, ctx, delta_ms as u64);
+        let (ok, _) = self.call_thumb_fn(tick_fn, ctx, delta_ms as u64, 0);
         let _ = self.pump_lvgl_task_handler();
         self.mmio.borrow_mut().psram_fb_seq += 1;
         ok
