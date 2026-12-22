@@ -1,7 +1,7 @@
 use super::display::decode_rgb565_to_rgba;
 use super::exc::{enter_exception, handle_exc_return};
 use super::hooks::{attach_code_hook, attach_intr_hook};
-use super::{setup_unicorn, HookState, RunReport, RETURN_SENTINEL};
+use super::{setup_unicorn, FirmwareProfile, HookState, RunReport, RETURN_SENTINEL};
 use crate::flash::NorFlashImage;
 use crate::mmio::{describe_addr, MmioState};
 use crate::ota::OtaImage;
@@ -20,12 +20,14 @@ fn execute_oneshot(
     max_steps: usize,
     capture_fb: bool,
     skip_oobe: bool,
+    profile: FirmwareProfile,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
     let hook_state = Rc::new(RefCell::new(HookState {
         burst_steps: 0,
         burst_limit: max_steps,
         hard_fault_pc,
         skip_oobe,
+        profile,
         ..Default::default()
     }));
     attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), nor)?;
@@ -243,7 +245,8 @@ pub fn run_boot_with_fb(
 
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe)
+    let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
+    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
@@ -260,7 +263,8 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
     }
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
-    Ok(execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false)?.0)
+    let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
+    Ok(execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile)?.0)
 }
 
 pub fn print_report(report: &RunReport) {

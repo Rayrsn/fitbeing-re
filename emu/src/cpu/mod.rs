@@ -1,12 +1,14 @@
 mod display;
 mod exc;
 mod hooks;
+mod profile;
 mod runner;
 
 pub use runner::{print_report, run_boot_with_fb, run_function};
 
 use exc::{enter_exception, handle_exc_return};
 use hooks::{attach_code_hook, attach_intr_hook};
+use profile::FirmwareProfile;
 use crate::flash::{NorFlashImage, Slot, VirtualFlash, NOR_FW0_SYS_OFFSET};
 use crate::mmio::{describe_addr, MmioAccess, MmioState};
 use crate::ota::{OtaImage, FLASH_BASE, SRAM_BASE, VTOR_ADDR};
@@ -94,6 +96,7 @@ pub(super) struct HookState {
     pub(super) bt_cpu_ready: bool,
     pub(super) bt_msg_injected: bool,
     pub(super) skip_oobe: bool,
+    pub(super) profile: FirmwareProfile,
     pub(super) pending_exception: Option<u32>,
 }
 
@@ -260,8 +263,10 @@ impl EmulatorSession {
 
         let reset = ota.vectors.reset_handler as u64;
         let hf = (ota.vectors.hard_fault & !1) as u64;
+        let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
         let hook_state = Rc::new(RefCell::new(HookState {
             hard_fault_pc: Some(hf),
+            profile,
             ..Default::default()
         }));
         attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), Rc::clone(&nor))?;

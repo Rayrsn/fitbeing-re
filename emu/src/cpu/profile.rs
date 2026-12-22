@@ -1,0 +1,167 @@
+use crate::ota::FLASH_BASE;
+
+/// Signature-resolved firmware hook addresses for unmodified Actions ATS3085S images.
+///
+/// Every entry is `Option` so loading a different firmware revision never jumps into
+/// stale `v1.0.6` addresses mid-instruction.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FirmwareProfile {
+    /// `bl` skipping the secondary BT CPU IPC semaphore wait (`bt_drv`), resuming at `+5` Thumb.
+    pub bt_ipc_sem_wait: Option<u64>,
+    /// `receive_msg` call site inside `main()`'s event loop; resume target at `+0x13` Thumb.
+    pub main_recv_msg: Option<u64>,
+    /// `is_device_bound()` call site in `binding_view_init` and the derived `bindinfo` state byte.
+    pub bind_is_bound_call: Option<u64>,
+    pub bind_state_addr: Option<u64>,
+    /// Sensor I2C vtable wrapper functions (no physical sensors attached).
+    pub i2c_wrap_read: Option<u64>,
+    pub i2c_wrap_write: Option<u64>,
+    /// Return site of `_res_file_check()` (fallback when no real SPI NOR dump is mounted).
+    pub res_file_check_ret: Option<u64>,
+}
+
+fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
+    let mut found = None;
+    let mut offset = 0;
+    while offset + pattern.len() <= xip.len() {
+        if let Some(pos) = xip[offset..].windows(pattern.len()).position(|w| w == pattern) {
+            let abs = offset + pos;
+            if found.is_some() {
+                return None; // Ambiguous signature; refuse to hook.
+            }
+            found = Some(abs);
+            offset = abs + 1;
+        } else {
+            break;
+        }
+    }
+    found
+}
+
+fn decode_thumb_bl_target(xip: &[u8], off: usize) -> Option<usize> {
+    if off + 4 > xip.len() {
+        return None;
+    }
+    let hw1 = u16::from_le_bytes([xip[off], xip[off + 1]]) as u32;
+    let hw2 = u16::from_le_bytes([xip[off + 2], xip[off + 3]]) as u32;
+    if (hw1 & 0xf800) != 0xf000 || (hw2 & 0xd000) != 0xd000 {
+        return None;
+    }
+    let s = (hw1 >> 10) & 1;
+    let imm10 = hw1 & 0x3ff;
+    let j1 = (hw2 >> 13) & 1;
+    let j2 = (hw2 >> 11) & 1;
+    let imm11 = hw2 & 0x7ff;
+    let i1 = (!(j1 ^ s)) & 1;
+    let i2 = (!(j2 ^ s)) & 1;
+    let mut disp = ((s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)) as i32;
+    if s != 0 {
+        disp -= 1 << 25;
+    }
+    let target = (off as isize) + 4 + (disp as isize);
+    if target >= 0 && (target as usize) + 6 <= xip.len() {
+        Some(target as usize)
+    } else {
+        None
+    }
+}
+
+/// Derives `bindinfo` state byte address from `is_device_bound()`:
+/// `ldr r0, [pc, #lit]; ldrb.w r0, [r0, #off]`.
+fn derive_bind_state_addr(xip: &[u8], call_off: usize) -> Option<u64> {
+    let fn_off = decode_thumb_bl_target(xip, call_off)?;
+    let ldr_lit = u16::from_le_bytes([xip[fn_off], xip[fn_off + 1]]);
+    if (ldr_lit & 0xf800) != 0x4800 {
+        return None;
+    }
+    let lit_imm = ((ldr_lit & 0xff) as usize) * 4;
+    let lit_off = ((fn_off + 4) & !3) + lit_imm;
+    if lit_off + 4 > xip.len() {
+        return None;
+    }
+    let base_ptr = u32::from_le_bytes([
+        xip[lit_off],
+        xip[lit_off + 1],
+        xip[lit_off + 2],
+        xip[lit_off + 3],
+    ]) as u64;
+    let hw1 = u16::from_le_bytes([xip[fn_off + 2], xip[fn_off + 3]]);
+    let hw2 = u16::from_le_bytes([xip[fn_off + 4], xip[fn_off + 5]]);
+    // Thumb-2 `ldrb.w r0, [r0, #imm12]`
+    if hw1 != 0xf890 || (hw2 & 0xf000) != 0x0000 {
+        return None;
+    }
+    let field_off = (hw2 & 0x0fff) as u64;
+    Some(base_ptr + field_off)
+}
+
+impl FirmwareProfile {
+    pub(super) fn detect(xip: &[u8]) -> Self {
+        let bt_ipc_sem_wait = find_unique(
+            xip,
+            &[
+                0x05, 0xf1, 0x0c, 0x00, 0xec, 0xf7, 0x4d, 0xfb, 0x4d, 0x48, 0x4d, 0x49, 0x40,
+                0xea, 0x04, 0x20,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64 + 4);
+
+        let main_recv_msg = find_unique(
+            xip,
+            &[
+                0xed, 0xf0, 0x49, 0xfc, 0x01, 0x46, 0x20, 0x46, 0xed, 0xf0, 0x59, 0xfc, 0x00,
+                0x28, 0x00, 0xf0, 0xef, 0x80, 0x9d, 0xf8, 0x0a, 0x20,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let (bind_is_bound_call, bind_state_addr) = find_unique(
+            xip,
+            &[
+                0x0d, 0x48, 0x44, 0xf0, 0x27, 0xf8, 0x55, 0xf0, 0x79, 0xfc, 0x10, 0xb9, 0x0b,
+                0x48, 0x43, 0xf0,
+            ],
+        )
+        .map(|off| {
+            let call_off = off + 6;
+            (Some(FLASH_BASE + call_off as u64), derive_bind_state_addr(xip, call_off))
+        })
+        .unwrap_or((None, None));
+
+        let i2c_wrap_read = find_unique(
+            xip,
+            &[
+                0xbc, 0xb5, 0x07, 0x4c, 0x64, 0x68, 0x00, 0x2c, 0x0f, 0xbf, 0x00, 0x20, 0x06,
+                0x9d, 0x00, 0x95,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let i2c_wrap_write = find_unique(
+            xip,
+            &[
+                0x02, 0x4b, 0x9b, 0x68, 0x03, 0xb1, 0x18, 0x47, 0x00, 0x20, 0x70, 0x47,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let res_file_check_ret = find_unique(
+            xip,
+            &[
+                0xd8, 0xf8, 0x00, 0x00, 0x10, 0xb0, 0xbd, 0xe8, 0xf0, 0x87, 0x00, 0xbf, 0x2f,
+                0x4e, 0x4f, 0x52,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        Self {
+            bt_ipc_sem_wait,
+            main_recv_msg,
+            bind_is_bound_call,
+            bind_state_addr,
+            i2c_wrap_read,
+            i2c_wrap_write,
+            res_file_check_ret,
+        }
+    }
+}

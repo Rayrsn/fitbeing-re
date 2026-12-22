@@ -481,6 +481,34 @@ use super::*;
     }
 
     #[test]
+    fn firmware_profile_resolves_v106_signatures_and_skips_unknown_images() {
+        let empty = FirmwareProfile::detect(&vec![0u8; 4096]);
+        assert!(empty.bt_ipc_sem_wait.is_none());
+        assert!(empty.main_recv_msg.is_none());
+        assert!(empty.bind_is_bound_call.is_none());
+        assert!(empty.bind_state_addr.is_none());
+        assert!(empty.i2c_wrap_read.is_none());
+        assert!(empty.i2c_wrap_write.is_none());
+        assert!(empty.res_file_check_ret.is_none());
+
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        if !ota_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let p = FirmwareProfile::detect(ota.zephyr_xip_bytes());
+        assert_eq!(p.bt_ipc_sem_wait, Some(0x100d_c6ca));
+        assert_eq!(p.main_recv_msg, Some(0x1000_2646));
+        assert_eq!(p.bind_is_bound_call, Some(0x1009_a522));
+        assert_eq!(p.bind_state_addr, Some(0x3800_7bfd));
+        assert_eq!(p.i2c_wrap_read, Some(0x1005_646c));
+        assert_eq!(p.i2c_wrap_write, Some(0x1005_6480));
+        assert_eq!(p.res_file_check_ret, Some(0x100f_7524));
+    }
+
+    #[test]
     fn real_firmware_boots_dial_ui_view_59() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),

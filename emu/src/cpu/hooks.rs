@@ -18,28 +18,33 @@ pub(super) fn attach_code_hook(
     mmio: Rc<RefCell<MmioState>>,
     nor: Rc<RefCell<Option<NorFlashImage>>>,
 ) -> Result<()> {
+    let profile = state.borrow().profile;
     uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-        if addr == 0x1009_a522 && state.borrow().skip_oobe {
-            // Simulate a paired watch (bindinfo state == 2) so binding_view_init
-            // still runs its setup callbacks and launcher opens dial_ui (view 59) instead of OOBE.
-            let _ = uc.mem_write(0x3800_7bfd, &[2u8]);
+        if let (Some(call_addr), Some(bind_addr)) =
+            (profile.bind_is_bound_call, profile.bind_state_addr)
+        {
+            if addr == call_addr && state.borrow().skip_oobe {
+                // Simulate a paired watch (bindinfo state == 2) so binding_view_init
+                // still runs its setup callbacks and launcher opens dial_ui (view 59) instead of OOBE.
+                let _ = uc.mem_write(bind_addr, &[2u8]);
+            }
         }
-        if addr == 0x1005_646c || addr == 0x1005_6480 {
-            // I2C sensor bus wrappers (no physical sensors attached): return 0 so drivers
-            // don't trip the 10-error watchdog reboot in 0x1002_4e50.
+        if profile.i2c_wrap_read == Some(addr) || profile.i2c_wrap_write == Some(addr) {
+            // Sensor I2C vtable wrappers (no physical sensors attached): return 0 so drivers
+            // don't trip the 10-error watchdog reboot counter.
             let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
             let _ = uc.reg_write(RegisterARM::R0, 0);
             let _ = uc.reg_write(RegisterARM::PC, lr | 1);
             return;
         }
-        if addr == 0x100d_c6ca {
-            let _ = uc.reg_write(RegisterARM::PC, 0x100d_c6cf);
+        if profile.bt_ipc_sem_wait == Some(addr) {
+            let _ = uc.reg_write(RegisterARM::PC, (addr + 4) | 1);
             let mut st = state.borrow_mut();
             st.bt_cpu_ready = true;
             st.rom_calls.push(String::from("[EMU] Simulated BT CPU ready (skipped IPC sem)"));
             return;
         }
-        if addr == 0x1000_2646 {
+        if profile.main_recv_msg == Some(addr) {
             let inject = {
                 let mut st = state.borrow_mut();
                 if st.bt_cpu_ready && !st.bt_msg_injected && mmio.borrow().psram_fb_seq >= 4 {
@@ -55,11 +60,11 @@ pub(super) fn attach_code_hook(
                 // msg.type = 0x1d (MSG_BT_ENGINE_READY) at [sp + 0x0a]
                 let _ = uc.mem_write(sp + 0x0a, &[0x1du8]);
                 let _ = uc.reg_write(RegisterARM::R0, 1);
-                let _ = uc.reg_write(RegisterARM::PC, 0x1000_2659);
+                let _ = uc.reg_write(RegisterARM::PC, (addr + 0x12) | 1);
                 return;
             }
         }
-        if addr == 0x100f_7524 && nor.borrow().is_none() {
+        if profile.res_file_check_ret == Some(addr) && nor.borrow().is_none() {
             let _ = uc.reg_write(RegisterARM::R0, 0);
             let mut st = state.borrow_mut();
             st.rom_calls.push(String::from("[EMU] Overrode _res_file_check() return -> 0"));
@@ -142,16 +147,10 @@ pub(super) fn attach_code_hook(
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
             if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
-                // Only enter PendSV if _kernel.ready_q.cache ([_kernel + 0x1c]) is non-NULL
-                let mut cache_ptr = [0u8; 4];
-                let has_next = uc.mem_read(0x3800_a158, &mut cache_ptr).is_ok()
-                    && u32::from_le_bytes(cache_ptr) != 0;
                 mmio.borrow_mut().pendsv_pending = false;
-                if has_next {
-                    st.pending_exception = Some(14);
-                    let _ = uc.emu_stop();
-                    return;
-                }
+                st.pending_exception = Some(14);
+                let _ = uc.emu_stop();
+                return;
             }
         }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().sdma2_irq_pending {
@@ -223,6 +222,32 @@ pub(super) fn attach_code_hook(
                 st.pending_exception = Some(59); // IRQ 43 (lcdc_acts)
                 let _ = uc.emu_stop();
                 return;
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().i2c0_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().i2c0_irq_pending = false;
+                if (mmio.borrow().nvic_iser0 & (1 << 18)) != 0 {
+                    st.pending_exception = Some(34); // IRQ 18 (I2C_0)
+                    let _ = uc.emu_stop();
+                    return;
+                }
+            }
+        }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().i2c1_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().i2c1_irq_pending = false;
+                if (mmio.borrow().nvic_iser0 & (1 << 19)) != 0 {
+                    st.pending_exception = Some(35); // IRQ 19 (I2C_1)
+                    let _ = uc.emu_stop();
+                    return;
+                }
             }
         }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().pmuadc_irq_pending {

@@ -23,6 +23,9 @@ pub struct MmioState {
     pub de_irq_pending: bool,
     pub lcdc_irq_pending: bool,
     pub sdma2_irq_pending: bool,
+    pub i2c0_irq_pending: bool,
+    pub i2c1_irq_pending: bool,
+    i2c_xfer_rem: [u32; 2],
     pub sdma2_trigger: Option<(u32, u32, u32, u32)>,
     pub de_wb_trigger: Option<(u64, u32, u32, u32, u32, u32)>,
     pub vtor: u64,
@@ -63,6 +66,26 @@ impl MmioState {
                 0x4007_0004 => 0x7fff_ffff, // VGLite GPU HW_IDLE = all engines idle
                 0x4000_4208 => self.regs.get(&0x4000_4208).copied().unwrap_or(0),
                 0x4000_420c..=0x4000_423c => 0x0c00,
+                0x4004_4014 | 0x4004_8014 => {
+                    // I2C_RXDAT: advance RX byte counter; returns 0x00 (no physical sensor attached).
+                    let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
+                    self.i2c_xfer_rem[idx] = self.i2c_xfer_rem[idx].saturating_sub(1);
+                    0x00
+                }
+                0x4004_401c | 0x4004_801c => {
+                    // I2C_FIFOCTL: TX/RX FIFO reset bits (0x06) are self-clearing.
+                    self.regs.get(&addr).copied().unwrap_or(0) & !0x06
+                }
+                0x4004_4020 | 0x4004_8020 => {
+                    // I2C_FIFOSTAT: report ACKed transfer (NACK bit 1 = 0). Set TC (bit 0) once
+                    // remaining FIFO bytes reach 0; keep TX_FULL (bit 5) and RX_EMPTY (bit 2) clear.
+                    let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
+                    if self.i2c_xfer_rem[idx] == 0 {
+                        0x01
+                    } else {
+                        0x00
+                    }
+                }
                 0x4005_c008 => 0x0000_0010,
                 0x4000_c108 | 0x4000_c128 | 0x4000_c148 => {
                     self.timer_ticks = self.timer_ticks.wrapping_add(64);
@@ -131,11 +154,43 @@ impl MmioState {
     }
 
     pub fn write(&mut self, pc: u64, addr: u64, size: usize, value: u64) {
-        if addr == 0x4000_4208 || addr == 0x4006_c30c || addr == 0x4006_4048 || addr == 0x4007_8004 {
+        if addr == 0x4000_4208
+            || addr == 0x4006_c30c
+            || addr == 0x4006_4048
+            || addr == 0x4007_8004
+            || addr == 0x4004_4008
+            || addr == 0x4004_8008
+        {
             let cur = self.regs.get(&addr).copied().unwrap_or(0);
             self.regs.insert(addr, cur & !value);
         } else {
             self.regs.insert(addr, value);
+        }
+        if addr == 0x4004_4010 || addr == 0x4004_8010 {
+            // I2C_TXDAT: consume one byte from the pending transfer counter.
+            let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
+            self.i2c_xfer_rem[idx] = self.i2c_xfer_rem[idx].saturating_sub(1);
+        } else if addr == 0x4004_401c || addr == 0x4004_801c {
+            // I2C_FIFOCTL reset bits (0x06) clear immediately once reset finishes.
+            self.regs.insert(addr, value & !0x06);
+            if (value & 0x06) != 0 {
+                let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
+                self.i2c_xfer_rem[idx] = 0;
+            }
+        } else if addr == 0x4004_4018 && value != 0 {
+            // I2C_0 CMD: load byte count from I2C_DATCNT (+0x24), latch STAT.TC (bit 2), pend IRQ 18 (exc 34).
+            let cnt = self.regs.get(&0x4004_4024).copied().unwrap_or(0) as u32;
+            self.i2c_xfer_rem[0] = cnt;
+            let cur = self.regs.get(&0x4004_4008).copied().unwrap_or(0);
+            self.regs.insert(0x4004_4008, cur | 0x04);
+            self.i2c0_irq_pending = true;
+        } else if addr == 0x4004_8018 && value != 0 {
+            // I2C_1 CMD: load byte count from I2C_DATCNT (+0x24), latch STAT.TC (bit 2), pend IRQ 19 (exc 35).
+            let cnt = self.regs.get(&0x4004_8024).copied().unwrap_or(0) as u32;
+            self.i2c_xfer_rem[1] = cnt;
+            let cur = self.regs.get(&0x4004_8008).copied().unwrap_or(0);
+            self.regs.insert(0x4004_8008, cur | 0x04);
+            self.i2c1_irq_pending = true;
         }
         if addr == 0x4000_4204 && value != 0 {
             self.pmuadc_irq_pending = true;
@@ -249,6 +304,7 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0x4000_c000..=0x4000_cfff => "WDT/Timers",
         0x4000_e000..=0x4000_efff => "UART/SPI/I2C",
         0x4000_f000..=0x4000_ffff => "SYS/IRQ Ctrl",
+        0x4004_4000..=0x4004_8fff => "I2C (i2c_acts)",
         0x4006_4000..=0x4006_4fff => "LCDC",
         0x4006_8000..=0x4006_8fff => "GPIO",
         0x4006_c000..=0x4006_cfff => "DE (Display Engine)",
