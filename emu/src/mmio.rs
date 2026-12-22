@@ -37,6 +37,7 @@ pub struct MmioState {
     pub psram_fb_addr: Option<u64>,
     pub psram_fb_seq: usize,
     pub rtc_override: Option<NaiveDateTime>,
+    pub battery_pct: u8,
     poll_counts: HashMap<(u64, u64), usize>,
     timer_ticks: u64,
     pub auto_events: Vec<String>,
@@ -63,6 +64,7 @@ impl MmioState {
             regs,
             auto_unblock: true,
             vtor: crate::ota::VTOR_ADDR,
+            battery_pct: 78,
             ..Default::default()
         }
     }
@@ -79,7 +81,13 @@ impl MmioState {
                 0x4000_0100 => self.regs.get(&addr).copied().unwrap_or(0) | 0x1000_0000,
                 0x4007_0004 => 0x7fff_ffff, // VGLite GPU HW_IDLE = all engines idle
                 0x4000_4208 => self.regs.get(&0x4000_4208).copied().unwrap_or(0),
-                0x4000_420c..=0x4000_423c => 0x0c00,
+                0x4000_4214 => {
+                    // PMUADC BATADC_DATA (14-bit): scale battery_pct (0..=100) across 3400..=4200 mV
+                    // (centered around ~0x0c00 at typical charge).
+                    let mv = 3400u32 + (self.battery_pct.min(100) as u32) * 8;
+                    ((mv * 0x0c00) / 3800) as u64 & 0x3fff
+                }
+                0x4000_420c..=0x4000_4210 | 0x4000_4218..=0x4000_423c => 0x0c00,
                 0x4004_4014 | 0x4004_8014 => {
                     // I2C_RXDAT: advance RX byte counter; returns 0x00 (no physical sensor attached).
                     let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
@@ -346,5 +354,51 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0xe000_ed00..=0xe000_ed8f => "SCB (VTOR/ICSR)",
         0xe000_0000..=0xe00f_ffff => "Cortex-M4 SCS",
         _ => "Actions MMIO",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtc_uses_override_and_live_clock() {
+        let mut mm = MmioState::new();
+        let fixed = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
+            .and_then(|d| d.and_hms_opt(10, 15, 30))
+            .unwrap();
+        mm.rtc_override = Some(fixed);
+        assert_eq!(mm.read(0, 0x4000_c018, 4), (10 << 16) | (15 << 8) | 30);
+        assert_eq!(mm.read(0, 0x4000_c01c, 4), (26 << 16) | (12 << 8) | 22);
+        mm.rtc_override = None;
+        let ymd = mm.read(0, 0x4000_c01c, 4);
+        assert!((ymd >> 16) >= 25, "expected real host year >= 2025, got {ymd:#x}");
+    }
+
+    #[test]
+    fn pmuadc_batadc_scales_with_battery_pct() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        mm.battery_pct = 0;
+        let low = mm.read(0, 0x4000_4214, 4);
+        mm.battery_pct = 100;
+        let high = mm.read(0, 0x4000_4214, 4);
+        assert!(high > low && high <= 0x3fff, "low={low:#x} high={high:#x}");
+    }
+
+    #[test]
+    fn i2c_fifo_state_machine_tracks_datcnt_and_tc() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        mm.write(0, 0x4004_401c, 4, 0x06); // FIFO reset self-clears
+        assert_eq!(mm.read(0, 0x4004_401c, 4) & 0x06, 0);
+        mm.write(0, 0x4004_4024, 4, 2); // DATCNT = 2
+        mm.write(0, 0x4004_4018, 4, 0x8f03); // CMD start
+        assert!(mm.i2c0_irq_pending);
+        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x00); // bytes remaining
+        mm.write(0, 0x4004_4010, 4, 0xaa);
+        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x00);
+        mm.write(0, 0x4004_4010, 4, 0x55);
+        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x01); // TC set
     }
 }

@@ -109,6 +109,7 @@ impl KronoEmuApp {
             WatchAction::RebootWatch => {
                 let _ = self.session.reset();
                 self.session.set_skip_oobe(self.skip_oobe);
+                self.session.set_battery_pct(self.battery_pct);
                 self.session.running = self.session.boot_ok;
                 self.fb_texture = None;
                 self.last_fb_frame = 0;

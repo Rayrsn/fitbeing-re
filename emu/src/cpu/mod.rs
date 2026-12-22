@@ -4,7 +4,9 @@ mod hooks;
 mod profile;
 mod runner;
 
-pub use runner::{print_report, run_boot_with_fb, run_boot_with_options, run_function};
+pub use runner::{print_report, run_boot_with_fb, run_function};
+#[cfg(test)]
+pub use runner::run_boot_with_options;
 
 use exc::{enter_exception, handle_exc_return};
 use hooks::{attach_code_hook, attach_intr_hook};
@@ -564,6 +566,10 @@ impl EmulatorSession {
 
     pub fn set_skip_oobe(&mut self, skip: bool) {
         self.hook_state.borrow_mut().skip_oobe = skip;
+    }
+
+    pub fn set_battery_pct(&mut self, pct: u8) {
+        self.mmio.borrow_mut().battery_pct = pct.min(100);
     }
 
     /// Injects a touch event directly into the firmware's `tpkey` ring buffer (`CST816T` decoded format).
