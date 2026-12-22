@@ -18,6 +18,8 @@ pub(crate) struct FirmwareProfile {
     pub i2c_wrap_write: Option<u64>,
     /// Return site of `_res_file_check()` (fallback when no real SPI NOR dump is mounted).
     pub res_file_check_ret: Option<u64>,
+    /// Derived `tpkey` 5-slot touch ring buffer base (`0x3801_f9d8` on v1.0.6).
+    pub tp_queue_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -154,6 +156,36 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let tp_queue_addr = find_unique(
+            xip,
+            &[
+                0x2d, 0xe9, 0xf0, 0x4f, 0x87, 0xb0, 0xdf, 0xf8, 0x7c, 0x82, 0x0c, 0x46, 0x81,
+                0x88, 0x98, 0xf8,
+            ],
+        )
+        .and_then(|off| {
+            // Decode `ldr.w r8, [pc, #imm12]` at off+6 -> literal holding `tp_queue` base.
+            if off + 10 > xip.len() {
+                return None;
+            }
+            let hw1 = u16::from_le_bytes([xip[off + 6], xip[off + 7]]);
+            let hw2 = u16::from_le_bytes([xip[off + 8], xip[off + 9]]);
+            if hw1 != 0xf8df || (hw2 & 0xf000) != 0x8000 {
+                return None;
+            }
+            let imm = (hw2 & 0x0fff) as usize;
+            let lit_off = ((off + 10) & !3) + imm;
+            if lit_off + 4 > xip.len() {
+                return None;
+            }
+            Some(u32::from_le_bytes([
+                xip[lit_off],
+                xip[lit_off + 1],
+                xip[lit_off + 2],
+                xip[lit_off + 3],
+            ]) as u64)
+        });
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -162,6 +194,7 @@ impl FirmwareProfile {
             i2c_wrap_read,
             i2c_wrap_write,
             res_file_check_ret,
+            tp_queue_addr,
         }
     }
 }

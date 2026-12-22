@@ -436,6 +436,8 @@ impl EmulatorSession {
                             .any(|l| l.contains("[GPU] power on"));
                     if display_ready {
                         self.idle_wfi_hits += 1;
+                        let fire_te = self.idle_wfi_hits % 16 == 0
+                            && (self.mmio.borrow().nvic_iser1 & (1 << (43 - 32))) != 0;
                         let vtor = {
                             let mut mm = self.mmio.borrow_mut();
                             mm.advance_timer(32_000);
@@ -443,13 +445,26 @@ impl EmulatorSession {
                                 .entry(0x4000_c100)
                                 .and_modify(|v| *v |= 0x4)
                                 .or_insert(0x4);
+                            if fire_te {
+                                mm.regs
+                                    .entry(0x4006_4048)
+                                    .and_modify(|v| *v |= 0x20)
+                                    .or_insert(0x20);
+                                mm.lcdc_irq_pending = true;
+                            }
                             if primask != 0 || basepri != 0 {
                                 mm.timer0_irq_pending = true;
                             }
                             mm.vtor
                         };
                         if primask == 0 && basepri == 0 {
-                            if let Ok(handler) = enter_exception(&mut self.uc, vtor, 18) {
+                            let exc = if fire_te {
+                                self.mmio.borrow_mut().lcdc_irq_pending = false;
+                                59 // IRQ 43 (LCDC TE VSync, ~60 Hz)
+                            } else {
+                                18 // IRQ 2 (TIMER0)
+                            };
+                            if let Ok(handler) = enter_exception(&mut self.uc, vtor, exc) {
                                 self.hook_state.borrow_mut().in_handler = true;
                                 cur_pc = handler;
                             }
@@ -549,6 +564,23 @@ impl EmulatorSession {
 
     pub fn set_skip_oobe(&mut self, skip: bool) {
         self.hook_state.borrow_mut().skip_oobe = skip;
+    }
+
+    /// Injects a touch event directly into the firmware's `tpkey` ring buffer (`CST816T` decoded format).
+    /// Returns `true` if the firmware profile resolved `tp_queue_addr`.
+    pub fn inject_touch(&mut self, x: u16, y: u16, pressed: bool) -> bool {
+        let Some(base) = self.hook_state.borrow().profile.tp_queue_addr else {
+            return false;
+        };
+        let mut entry = [0u8; 12];
+        entry[0..2].copy_from_slice(&x.min(465).to_le_bytes());
+        entry[2..4].copy_from_slice(&y.min(465).to_le_bytes());
+        entry[4..6].copy_from_slice(&(u16::from(pressed)).to_le_bytes());
+        // Write into slot 0, clear last_ts (so elapsed >= 0x9c420), set write_idx=0, count=1.
+        let _ = self.uc.mem_write(base, &entry);
+        let _ = self.uc.mem_write(base + 0x4c, &0u32.to_le_bytes());
+        let _ = self.uc.mem_write(base + 0x54, &[0u8, 1u8, 0u8]);
+        true
     }
 
     pub fn clear_stall(&mut self) {

@@ -265,6 +265,14 @@ impl KronoEmuApp {
             };
             if touch_resp.is_pointer_button_down_on() {
                 if let Some(pos) = touch_resp.interact_pointer_pos() {
+                    let wp = to_watch(pos);
+                    if self.prefer_real_fb {
+                        self.session.inject_touch(
+                            wp.x.clamp(0.0, 465.0) as u16,
+                            wp.y.clamp(0.0, 465.0) as u16,
+                            true,
+                        );
+                    }
                     if self.screen_press_start.is_none() {
                         self.screen_press_start = Some((pos, Instant::now()));
                         self.screen_long_fired = false;
@@ -274,19 +282,26 @@ impl KronoEmuApp {
                             && t0.elapsed() >= Duration::from_millis(600)
                         {
                             self.screen_long_fired = true;
-                            let ev = crate::watch_os::TouchEvent::LongPress(to_watch(pos));
+                            let ev = crate::watch_os::TouchEvent::LongPress(wp);
                             let act = self.watch_os.handle_touch_event(ev, &mut self.face_mgr);
                             self.apply_watch_action(act);
                         }
                     }
                 }
             } else if let Some((start_pos, t0)) = self.screen_press_start.take() {
+                let end_pos = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .unwrap_or(start_pos);
+                let w_end = to_watch(end_pos);
+                if self.prefer_real_fb {
+                    self.session.inject_touch(
+                        w_end.x.clamp(0.0, 465.0) as u16,
+                        w_end.y.clamp(0.0, 465.0) as u16,
+                        false,
+                    );
+                }
                 if !self.screen_long_fired {
-                    let end_pos = ui
-                        .input(|i| i.pointer.interact_pos())
-                        .unwrap_or(start_pos);
                     let w_start = to_watch(start_pos);
-                    let w_end = to_watch(end_pos);
                     let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());
                     let act = self.watch_os.handle_touch_event(ev, &mut self.face_mgr);
                     self.apply_watch_action(act);

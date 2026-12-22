@@ -518,6 +518,7 @@ use super::*;
         assert_eq!(p.i2c_wrap_read, Some(0x1005_646c));
         assert_eq!(p.i2c_wrap_write, Some(0x1005_6480));
         assert_eq!(p.res_file_check_ret, Some(0x100f_7524));
+        assert_eq!(p.tp_queue_addr, Some(0x3801_f9d8));
     }
 
     #[test]
@@ -560,4 +561,32 @@ use super::*;
             .filter(|&(x, y)| px_lum(x, y) > 350)
             .count();
         assert!(hour_4_lit > 80, "expected 4 o'clock hour hand from ROM 0x70d0/0x70ec, got {hour_4_lit}");
+    }
+
+    #[test]
+    fn inject_touch_writes_cst816t_tp_queue_entry() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        if !ota_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let tp_q = session
+            .hook_state
+            .borrow()
+            .profile
+            .tp_queue_addr
+            .expect("tp_queue_addr resolved");
+        assert!(session.inject_touch(233, 400, true));
+        let entry = session.uc.mem_read_as_vec(tp_q, 12).expect("read slot 0");
+        assert_eq!(u16::from_le_bytes([entry[0], entry[1]]), 233);
+        assert_eq!(u16::from_le_bytes([entry[2], entry[3]]), 400);
+        assert_eq!(u16::from_le_bytes([entry[4], entry[5]]), 1);
+        let meta = session.uc.mem_read_as_vec(tp_q + 0x54, 3).expect("read meta");
+        assert_eq!(meta, vec![0, 1, 0]);
+        assert!(session.inject_touch(233, 400, false));
+        let up = session.uc.mem_read_as_vec(tp_q, 12).expect("read slot 0 up");
+        assert_eq!(u16::from_le_bytes([up[4], up[5]]), 0);
     }
