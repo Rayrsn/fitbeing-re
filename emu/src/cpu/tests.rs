@@ -1036,3 +1036,41 @@ use super::*;
             "expected live second-hand redraw after plate_dial_tick(+15s), got diff_px={diff_px}"
         );
     }
+
+    #[test]
+    fn real_firmware_crown_and_tick_mid_preload_do_not_oom_or_fault() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        if !ota_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load ota");
+        let mut s = EmulatorSession::new(ota).expect("session");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            let (_, fb) = s.fb_info();
+            if fb >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            let _ = s.step_n(250_000);
+        }
+        // Hammer step_n(60_000) + tick_watchface + crown clicks while view_cache is mid-preload.
+        for i in 0..80 {
+            let _ = s.step_n(60_000);
+            assert!(s.stop_reason.is_none(), "faulted at iter {i}: {:?}", s.stop_reason);
+            if i % 3 == 0 {
+                let _ = s.tick_watchface(1_000);
+            }
+            if i >= 20 {
+                let _ = s.inject_crown_and_pump(0, true);
+                let _ = s.inject_crown_and_pump(0, false);
+            }
+            assert!(
+                !s.logs.iter().any(|l| l.contains("lv_mem_buf_get")),
+                "LVGL lv_mem_buf_get OOM at iter {i} (step {})",
+                s.total_steps
+            );
+            assert!(s.stop_reason.is_none(), "faulted after pump at iter {i}: {:?}", s.stop_reason);
+        }
+    }

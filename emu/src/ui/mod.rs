@@ -158,7 +158,9 @@ impl eframe::App for KronoEmuApp {
             } else {
                 let _ = self.session.step_n(60_000);
                 // Tick the real firmware watchface once per wall-clock second against the host RTC.
-                if self.prefer_real_fb && self.skip_oobe {
+                // Tick the real firmware watchface once per wall-clock second when idle at `wfi`
+                // so we never re-enter LVGL mid-frame (prevents lv_mem_buf_get OOM crashes).
+                if self.prefer_real_fb && self.skip_oobe && self.session.is_idle_wfi() {
                     let now = Instant::now();
                     if let Some(last) = self.last_rtc_tick {
                         if last.elapsed() >= Duration::from_secs(1) {
@@ -186,12 +188,8 @@ impl eframe::App for KronoEmuApp {
         }
 
         let (fb_addr, fb_frame) = self.session.fb_info();
-        // Refresh the texture whenever a new SDMA2 band completes or periodically during live updates.
-        if fb_addr.is_some()
-            && (fb_frame != self.last_fb_frame
-                || self.fb_texture.is_none()
-                || self.session.total_steps % 500_000 == 0)
-        {
+        // Refresh the texture whenever a new SDMA2 band/partial redraw completes (or on first frame).
+        if fb_addr.is_some() && (fb_frame != self.last_fb_frame || self.fb_texture.is_none()) {
             if let Some(rgba) = self.session.read_framebuffer_rgba(FACE_SIZE, FACE_SIZE) {
                 let img = ColorImage::from_rgba_unmultiplied([FACE_SIZE, FACE_SIZE], &rgba);
                 self.fb_texture = Some(ctx.load_texture("watch_fb", img, TextureOptions::LINEAR));

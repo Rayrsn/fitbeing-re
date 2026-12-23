@@ -115,6 +115,20 @@ impl MmioState {
         self.timer_ticks = self.timer_ticks.wrapping_add(delta);
     }
 
+    #[inline]
+    pub fn any_irq_pending(&self) -> bool {
+        self.pendsv_pending
+            || self.sdma2_irq_pending
+            || self.de_irq_pending
+            || self.lcdc_irq_pending
+            || self.dma0_irq_pending.is_some()
+            || self.i2c0_irq_pending
+            || self.i2c1_irq_pending
+            || self.btc_irq_pending
+            || self.pmuadc_irq_pending
+            || self.timer0_irq_pending
+    }
+
     pub fn read(&mut self, pc: u64, addr: u64, size: usize) -> u64 {
         let val = if let Some(&ov) = self.overrides.get(&addr) {
             ov

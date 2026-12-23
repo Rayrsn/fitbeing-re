@@ -597,19 +597,30 @@ impl EmulatorSession {
         true
     }
 
-    /// Saves full CPU context, waits for any in-flight ISR to exit, and invokes a Thumb-2
-    /// firmware function with `(r0, r1, r2)`, servicing `DE`/`SDMA2`/`LCDC`/`PendSV` until return.
+    /// Returns true when the CPU is parked cleanly at `k_cpu_idle()` (`wfi`, `0xbf30`).
+    pub fn is_idle_wfi(&self) -> bool {
+        if self.hook_state.borrow().in_handler {
+            return false;
+        }
+        let mut insn = [0u8; 2];
+        self.uc.mem_read(self.pc.saturating_sub(2), &mut insn).is_ok()
+            && insn == [0x30, 0xbf]
+    }
+
+    /// Saves full CPU context, waits until the CPU is parked at idle `wfi` (avoiding LVGL /
+    /// `lv_mem_buf_get` re-entrancy crashes mid-frame), and invokes a Thumb-2 firmware function
+    /// with `(r0, r1, r2)`, servicing `DE`/`SDMA2`/`LCDC`/`PendSV` until return.
     fn call_thumb_fn(&mut self, fn_addr: u64, r0: u64, r1: u64, r2: u64) -> (bool, u32) {
-        // Wait for any just-entered TIMER0/TE ISR to finish so we call in clean thread context.
-        for _ in 0..8 {
-            if !self.hook_state.borrow().in_handler {
+        // Wait for any in-flight ISR or mid-render frame to reach clean thread idle `wfi`.
+        for _ in 0..40 {
+            if self.is_idle_wfi() {
                 break;
             }
             if self.step_n(25_000).is_err() || self.stop_reason.is_some() {
                 break;
             }
         }
-        if self.hook_state.borrow().in_handler {
+        if !self.is_idle_wfi() {
             return (false, 0);
         }
         let regs = [
