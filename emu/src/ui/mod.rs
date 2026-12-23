@@ -137,25 +137,37 @@ impl eframe::App for KronoEmuApp {
             if self.session.boot_stage != BootStage::DisplayReady
                 || (self.prefer_real_fb && fb_frame < 8 && self.session.total_steps < 200_000_000)
             {
-                // Run full-speed bursts until the real launcher/watchface finishes painting its
-                // initial 466x466 PSRAM frames (otherwise DisplayReady throttles to 16k steps/sec).
-                let _ = self.session.step_n(250_000);
+                // Run full-speed bursts for ~40ms per UI frame until the real launcher/watchface
+                // finishes painting its initial 466x466 PSRAM frames (otherwise each 1ms `wfi`
+                // yields back to egui's 60 Hz vsync, making 1,170 bursts take 30-40+ seconds).
+                let frame_start = Instant::now();
+                while frame_start.elapsed() < Duration::from_millis(40)
+                    && self.session.stop_reason.is_none()
+                {
+                    let (_, cur_frame) = self.session.fb_info();
+                    if self.session.boot_stage == BootStage::DisplayReady
+                        && (!self.prefer_real_fb
+                            || cur_frame >= 8
+                            || self.session.total_steps >= 200_000_000)
+                    {
+                        break;
+                    }
+                    let _ = self.session.step_n(250_000);
+                }
                 ctx.request_repaint();
             } else {
                 let _ = self.session.step_n(60_000);
                 // Tick the real firmware watchface once per wall-clock second against the host RTC.
                 if self.prefer_real_fb && self.skip_oobe {
-                    let due = self
-                        .last_rtc_tick
-                        .map(|t| t.elapsed() >= Duration::from_secs(1))
-                        .unwrap_or(true);
-                    if due {
-                        let elapsed_ms = self
-                            .last_rtc_tick
-                            .map(|t| t.elapsed().as_millis().clamp(1, 5_000) as u32)
-                            .unwrap_or(1_000);
-                        self.last_rtc_tick = Some(Instant::now());
-                        let _ = self.session.tick_watchface(elapsed_ms);
+                    let now = Instant::now();
+                    if let Some(last) = self.last_rtc_tick {
+                        if last.elapsed() >= Duration::from_secs(1) {
+                            let elapsed_ms = last.elapsed().as_millis().clamp(1, 5_000) as u32;
+                            self.last_rtc_tick = Some(now);
+                            let _ = self.session.tick_watchface(elapsed_ms);
+                        }
+                    } else {
+                        self.last_rtc_tick = Some(now);
                     }
                 }
                 if !self.watch_os.needs_animation_repaint() {
@@ -194,11 +206,16 @@ impl eframe::App for KronoEmuApp {
                 ui.strong("Krono Virtual Watch");
                 ui.separator();
                 let stage_str = match self.session.boot_stage {
-                    BootStage::Bootloader => "Bootloader",
-                    BootStage::ZephyrInit => "Zephyr OS Booting",
-                    BootStage::KernelReady => "Kernel Ready (uart:~$)",
-                    BootStage::DisplayReady => "Display Ready ([GPU] power on)",
-                    BootStage::Faulted => "Faulted",
+                    BootStage::Bootloader => "Bootloader".to_string(),
+                    BootStage::ZephyrInit => "Zephyr OS Booting".to_string(),
+                    BootStage::KernelReady => "Kernel Ready (uart:~$)".to_string(),
+                    BootStage::DisplayReady if self.prefer_real_fb && fb_frame < 8 => {
+                        let pct = ((self.session.total_steps as f32 / 155_000_000.0) * 100.0)
+                            .clamp(0.0, 99.0) as u32;
+                        format!("Loading Watchface… {pct}% ({}M steps)", self.session.total_steps / 1_000_000)
+                    }
+                    BootStage::DisplayReady => "Display Ready ([GPU] power on)".to_string(),
+                    BootStage::Faulted => "Faulted".to_string(),
                 };
                 ui.colored_label(
                     if self.session.boot_stage == BootStage::DisplayReady {

@@ -540,9 +540,7 @@ use super::*;
         let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
         let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
         session.set_skip_oobe(true);
-        session.mmio.borrow_mut().rtc_override = chrono::NaiveDate::from_ymd_opt(2026, 12, 22)
-            .and_then(|d| d.and_hms_opt(16, 0, 0));
-        // Mirror ui.rs's exact full-speed burst loop (step_n(250_000) until fb_frame >= 8).
+        // Mirror ui.rs's full-speed burst loop (step_n(250_000) until fb_frame >= 8) on live clock.
         for _ in 0..2_000 {
             let (_, fb_frame) = session.fb_info();
             if fb_frame >= 8 || session.total_steps >= 200_000_000 {
