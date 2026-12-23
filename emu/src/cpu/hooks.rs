@@ -323,7 +323,13 @@ pub(super) fn attach_code_hook(
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
             if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
                 mmio.borrow_mut().btc_irq_pending = false;
-                if (mmio.borrow().nvic_iser1 & (1 << (50 - 32))) != 0 {
+                let iser1 = mmio.borrow().nvic_iser1;
+                // BTC->enable (0x1012_9f80) enables IRQ 56 (0x38, exc 72); 0x1012_9a9a also registers IRQ 50 (0x32, exc 66).
+                if (iser1 & (1 << (56 - 32))) != 0 {
+                    st.pending_exception = Some(72); // IRQ 56 (BTC mailbox)
+                    let _ = uc.emu_stop();
+                    return;
+                } else if (iser1 & (1 << (50 - 32))) != 0 {
                     st.pending_exception = Some(66); // IRQ 50 (BTC mailbox)
                     let _ = uc.emu_stop();
                     return;
