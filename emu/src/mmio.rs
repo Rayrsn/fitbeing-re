@@ -26,6 +26,7 @@ pub struct MmioState {
     pub sdma2_irq_pending: bool,
     pub i2c0_irq_pending: bool,
     pub i2c1_irq_pending: bool,
+    pub gpio_irq_pending: bool,
     pub btc_irq_pending: bool,
     pub dma0_irq_pending: Option<u32>,
     pub dma0_spi_trigger: Option<(u32, u32, u32)>,
@@ -35,6 +36,7 @@ pub struct MmioState {
     i2c_tx_phase: [u8; 2],
     i2c_slave_addr: [u8; 2],
     i2c_reg: [u8; 2],
+    i2c_is_read: [bool; 2],
     pub touch_x: u16,
     pub touch_y: u16,
     pub touch_pressed: bool,
@@ -124,9 +126,21 @@ impl MmioState {
             || self.dma0_irq_pending.is_some()
             || self.i2c0_irq_pending
             || self.i2c1_irq_pending
+            || self.gpio_irq_pending
             || self.btc_irq_pending
             || self.pmuadc_irq_pending
             || self.timer0_irq_pending
+    }
+
+    /// Latches a GPIO interrupt pending bit (`grp`: 0=GPIOA, 1=GPIOB, 2=GPIOC) and raises
+    /// `gpio_acts_isr` (`IRQ 37`, `exc 53`).
+    pub fn trigger_gpio_irq(&mut self, grp: usize, pin: u32) {
+        if grp <= 2 && pin < 32 {
+            let pd_addr = 0x4006_8240 + (grp as u64) * 4;
+            let cur = self.regs.get(&pd_addr).copied().unwrap_or(0);
+            self.regs.insert(pd_addr, cur | (1u64 << pin));
+            self.gpio_irq_pending = true;
+        }
     }
 
     pub fn read(&mut self, pc: u64, addr: u64, size: usize) -> u64 {
@@ -166,15 +180,25 @@ impl MmioState {
                     self.regs.get(&addr).copied().unwrap_or(0) & !0x06
                 }
                 0x4004_4020 | 0x4004_8020 => {
-                    // I2C_FIFOSTAT: report ACKed transfer (NACK bit 1 = 0). Set TC (bit 0) once
-                    // remaining FIFO bytes reach 0; keep TX_FULL (bit 5) and RX_EMPTY (bit 2) clear.
+                    // I2C_FIFOSTAT: ACKed transfer (NACK bit 1 = 0, TX_FULL bit 5 = 0).
+                    // Set TC (bit 0) once remaining bytes reach 0; set RX_EMPTY (bit 2) when no RX bytes remain.
                     let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
                     if self.i2c_xfer_rem[idx] == 0 {
-                        0x01
+                        if self.i2c_is_read[idx] { 0x05 } else { 0x01 }
                     } else {
                         0x00
                     }
                 }
+                0x4006_8230..=0x4006_8238 => {
+                    // GPIO_A/B/C IDATA: default pulled-up high; GPIOB pin 31 (TP_INT) active-low.
+                    let base = self.regs.get(&addr).copied().unwrap_or(0xffff_ffff);
+                    if addr == 0x4006_8234 && self.touch_pressed {
+                        base & !(1u64 << 31)
+                    } else {
+                        base
+                    }
+                }
+                0x4006_8240..=0x4006_8248 => self.regs.get(&addr).copied().unwrap_or(0),
                 0x4005_c008 => 0x0000_0010,
                 0x4000_c014 | 0x4000_c018 | 0x4000_c01c => {
                     // Actions RTC (0x4000_c000): serve deterministic override (for tests) or live host local clock.
@@ -212,7 +236,11 @@ impl MmioState {
                 _ => self.regs.get(&addr).copied().unwrap_or(0),
             };
 
-            if self.auto_unblock && !(0x4000_c000..=0x4000_cfff).contains(&addr) {
+            if self.auto_unblock
+                && !(0x4000_c000..=0x4000_cfff).contains(&addr)
+                && !(0x4004_4000..=0x4004_8fff).contains(&addr)
+                && !(0x4006_8000..=0x4006_8fff).contains(&addr)
+            {
                 let cnt = {
                     let e = self.poll_counts.entry((pc, addr)).or_insert(0);
                     *e += 1;
@@ -268,6 +296,7 @@ impl MmioState {
             || addr == 0x4007_8004
             || addr == 0x4004_4008
             || addr == 0x4004_8008
+            || (0x4006_8240..=0x4006_8248).contains(&addr)
         {
             let cur = self.regs.get(&addr).copied().unwrap_or(0);
             self.regs.insert(addr, cur & !value);
@@ -282,6 +311,7 @@ impl MmioState {
             match self.i2c_tx_phase[idx] {
                 0 => {
                     self.i2c_slave_addr[idx] = b >> 1;
+                    self.i2c_is_read[idx] = (b & 1) != 0;
                     self.i2c_tx_phase[idx] = 1;
                 }
                 1 => {
@@ -299,11 +329,12 @@ impl MmioState {
                 let idx = if addr >= 0x4004_8000 { 1 } else { 0 };
                 self.i2c_xfer_rem[idx] = 0;
                 self.i2c_tx_phase[idx] = 0;
+                self.i2c_is_read[idx] = false;
             }
         } else if addr == 0x4004_4018 && value != 0 {
-            // I2C_0 CMD: load byte count from I2C_DATCNT (+0x24), latch STAT.TC (bit 2), pend IRQ 18 (exc 34).
+            // I2C_0 CMD: for RX, queue DATCNT (+0x24) bytes; for TX, drain FIFO immediately so TC=1.
             let cnt = self.regs.get(&0x4004_4024).copied().unwrap_or(0) as u32;
-            self.i2c_xfer_rem[0] = cnt;
+            self.i2c_xfer_rem[0] = if self.i2c_is_read[0] { cnt } else { 0 };
             // Reset TX phase on START (bit 0) or RESTART (bit 1) when not continuing a write-then-read.
             if (value & 0x01) != 0 && (value & 0x02) == 0 {
                 self.i2c_tx_phase[0] = 0;
@@ -312,9 +343,9 @@ impl MmioState {
             self.regs.insert(0x4004_4008, cur | 0x04);
             self.i2c0_irq_pending = true;
         } else if addr == 0x4004_8018 && value != 0 {
-            // I2C_1 CMD: load byte count from I2C_DATCNT (+0x24), latch STAT.TC (bit 2), pend IRQ 19 (exc 35).
+            // I2C_1 CMD: for RX, queue DATCNT (+0x24) bytes; for TX, drain FIFO immediately so TC=1.
             let cnt = self.regs.get(&0x4004_8024).copied().unwrap_or(0) as u32;
-            self.i2c_xfer_rem[1] = cnt;
+            self.i2c_xfer_rem[1] = if self.i2c_is_read[1] { cnt } else { 0 };
             if (value & 0x01) != 0 && (value & 0x02) == 0 {
                 self.i2c_tx_phase[1] = 0;
             }
@@ -531,14 +562,38 @@ mod tests {
         mm.auto_unblock = false;
         mm.write(0, 0x4004_401c, 4, 0x06); // FIFO reset self-clears
         assert_eq!(mm.read(0, 0x4004_401c, 4) & 0x06, 0);
+        // TX drains immediately when CMD starts -> TC (bit 0) set.
         mm.write(0, 0x4004_4024, 4, 2); // DATCNT = 2
+        mm.write(0, 0x4004_4010, 4, 0x2a); // slave 0x15 write
+        mm.write(0, 0x4004_4010, 4, 0x01); // reg 0x01
         mm.write(0, 0x4004_4018, 4, 0x8f03); // CMD start
         assert!(mm.i2c0_irq_pending);
-        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x00); // bytes remaining
-        mm.write(0, 0x4004_4010, 4, 0xaa);
+        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x01); // TX TC set immediately
+        // RX queues DATCNT bytes -> FIFOSTAT stays 0 until drained, then RX_EMPTY|TC (0x05).
+        mm.i2c0_irq_pending = false;
+        mm.write(0, 0x4004_401c, 4, 0x06); // FIFO reset between TX and RX messages (matches i2c_acts)
+        mm.write(0, 0x4004_4024, 4, 2); // DATCNT = 2
+        mm.write(0, 0x4004_4010, 4, 0x2b); // slave 0x15 read
+        mm.write(0, 0x4004_4018, 4, 0x8f03); // CMD start
+        assert!(mm.i2c0_irq_pending);
         assert_eq!(mm.read(0, 0x4004_4020, 4), 0x00);
-        mm.write(0, 0x4004_4010, 4, 0x55);
-        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x01); // TC set
+        let _ = mm.read(0, 0x4004_4014, 4);
+        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x00);
+        let _ = mm.read(0, 0x4004_4014, 4);
+        assert_eq!(mm.read(0, 0x4004_4020, 4), 0x05); // RX_EMPTY | TC
+    }
+
+    #[test]
+    fn gpio_irq_pd_w1c_and_idata_active_low_tp_int() {
+        let mut mm = MmioState::new();
+        assert_eq!(mm.read(0, 0x4006_8234, 4) & (1 << 31), 1 << 31);
+        mm.touch_pressed = true;
+        assert_eq!(mm.read(0, 0x4006_8234, 4) & (1 << 31), 0);
+        mm.trigger_gpio_irq(1, 31);
+        assert!(mm.gpio_irq_pending);
+        assert_eq!(mm.read(0, 0x4006_8244, 4) & (1 << 31), 1 << 31);
+        mm.write(0, 0x4006_8244, 4, 1 << 31); // W1C
+        assert_eq!(mm.read(0, 0x4006_8244, 4) & (1 << 31), 0);
     }
 
     #[test]

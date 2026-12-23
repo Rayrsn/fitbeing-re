@@ -740,6 +740,60 @@ use super::*;
     }
 
     #[test]
+    fn real_firmware_gpiob_pin31_irq_reads_cst816t_over_i2c0_into_tp_queue() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let mut reached = false;
+        for _ in 0..200_000 {
+            if session.total_steps >= 165_000_000 {
+                break;
+            }
+            session.step_n(100_000).expect("step_n ok");
+            if session.logs.iter().any(|l| l.contains("view 76 layout finished")) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "expected to reach language_view (view 76)");
+        for _ in 0..20 {
+            let _ = session.step_n(200_000);
+        }
+        let tp_q = session
+            .hook_state
+            .borrow()
+            .profile
+            .tp_queue_addr
+            .expect("tp_queue_addr resolved");
+        // Pure hardware GPIOB pin 31 press IRQ -> gpio_acts_isr -> CST816T ISR -> real I2C_0 read -> tp_queue
+        session.trigger_touch_irq(233, 405, true);
+        for _ in 0..30 {
+            let _ = session.step_n(200_000);
+        }
+        let slot1 = session.uc.mem_read_as_vec(tp_q + 12, 6).expect("read tp slot 1");
+        assert_eq!(u16::from_le_bytes([slot1[0], slot1[1]]), 233);
+        assert_eq!(u16::from_le_bytes([slot1[2], slot1[3]]), 405);
+        assert_eq!(u16::from_le_bytes([slot1[4], slot1[5]]), 1);
+        // Pure hardware GPIOB pin 31 release IRQ
+        session.trigger_touch_irq(233, 405, false);
+        for _ in 0..30 {
+            let _ = session.step_n(200_000);
+        }
+        let slot0 = session.uc.mem_read_as_vec(tp_q, 6).expect("read tp slot 0");
+        assert_eq!(u16::from_le_bytes([slot0[0], slot0[1]]), 233);
+        assert_eq!(u16::from_le_bytes([slot0[2], slot0[3]]), 405);
+        assert_eq!(u16::from_le_bytes([slot0[4], slot0[5]]), 0);
+        let pd = session.mmio.borrow().regs.get(&0x4006_8244).copied().unwrap_or(0);
+        assert_eq!(pd & (1 << 31), 0, "expected gpio_acts_isr to W1C GPIOB pin 31 IRQ_PD");
+    }
+
+    #[test]
     fn real_firmware_consumes_crown_encoder_event() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),

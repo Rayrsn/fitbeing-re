@@ -110,18 +110,22 @@ impl KronoEmuApp {
         let splash_elapsed = self.boot_started_at.elapsed() >= Duration::from_millis(850);
         let interactive_ready = self.session.boot_ok
             && self.session.boot_stage == BootStage::DisplayReady
-            && splash_elapsed
-            && self.fb_texture.is_none();
+            && splash_elapsed;
 
         // Capture scroll wheel when hovering over the watch bezel or crown
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if interactive_ready && scroll_y.abs() > 0.1 {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                 if rect.expand(16.0).contains(pointer) {
-                    let act = self
-                        .watch_os
-                        .handle_crown_scroll(scroll_y, &mut self.face_mgr);
-                    self.apply_watch_action(act);
+                    if self.prefer_real_fb {
+                        let step = if scroll_y > 0.0 { -1 } else { 1 };
+                        self.session.inject_crown_and_pump(step, false);
+                    } else {
+                        let act = self
+                            .watch_os
+                            .handle_crown_scroll(scroll_y, &mut self.face_mgr);
+                        self.apply_watch_action(act);
+                    }
                 }
             }
         }
@@ -138,6 +142,9 @@ impl KronoEmuApp {
             if self.crown_press_start.is_none() {
                 self.crown_press_start = Some(Instant::now());
                 self.crown_long_fired = false;
+                if interactive_ready && self.prefer_real_fb {
+                    self.session.inject_crown_and_pump(0, true);
+                }
             } else if !self.crown_long_fired
                 && crown_resp.drag_delta().length() < 2.0
                 && self
@@ -146,12 +153,15 @@ impl KronoEmuApp {
                     .unwrap_or(false)
             {
                 self.crown_long_fired = true;
-                if interactive_ready {
+                if interactive_ready && !self.prefer_real_fb {
                     let act = self.watch_os.handle_crown_long_press();
                     self.apply_watch_action(act);
                 }
             }
         } else {
+            if self.crown_press_start.is_some() && interactive_ready && self.prefer_real_fb {
+                self.session.inject_crown_and_pump(0, false);
+            }
             self.crown_press_start = None;
             self.crown_long_fired = false;
         }
@@ -161,21 +171,20 @@ impl KronoEmuApp {
                 if self.prefer_real_fb {
                     let step = if dy > 0.0 { 1 } else { -1 };
                     self.session.inject_crown_and_pump(step, false);
+                } else {
+                    let act = self
+                        .watch_os
+                        .handle_crown_scroll(-dy * 2.5, &mut self.face_mgr);
+                    self.apply_watch_action(act);
                 }
-                let act = self
-                    .watch_os
-                    .handle_crown_scroll(-dy * 2.5, &mut self.face_mgr);
-                self.apply_watch_action(act);
             }
         }
         if crown_resp.clicked() && !self.crown_long_fired {
             if interactive_ready {
-                if self.prefer_real_fb {
-                    self.session.inject_crown_and_pump(0, true);
-                    self.session.inject_crown_and_pump(0, false);
+                if !self.prefer_real_fb {
+                    let act = self.watch_os.handle_crown_click();
+                    self.apply_watch_action(act);
                 }
-                let act = self.watch_os.handle_crown_click();
-                self.apply_watch_action(act);
             } else {
                 self.aod_dimmed = !self.aod_dimmed;
                 self.watch_os.aod_dimmed = self.aod_dimmed;
@@ -220,8 +229,10 @@ impl KronoEmuApp {
                     .unwrap_or(false)
             {
                 self.btn_long_fired = true;
-                let act = self.watch_os.handle_second_button_long_press();
-                self.apply_watch_action(act);
+                if interactive_ready && !self.prefer_real_fb {
+                    let act = self.watch_os.handle_second_button_long_press();
+                    self.apply_watch_action(act);
+                }
             }
         } else {
             self.btn_press_start = None;
@@ -229,8 +240,10 @@ impl KronoEmuApp {
         }
         if btn_resp.clicked() && !self.btn_long_fired {
             if interactive_ready {
-                let act = self.watch_os.handle_second_button_click();
-                self.apply_watch_action(act);
+                if !self.prefer_real_fb {
+                    let act = self.watch_os.handle_second_button_click();
+                    self.apply_watch_action(act);
+                }
             } else {
                 self.show_hud_overlay = !self.show_hud_overlay;
                 self.watch_os.hud_active = self.show_hud_overlay;
@@ -287,7 +300,8 @@ impl KronoEmuApp {
                         self.screen_press_start = Some((pos, Instant::now()));
                         self.screen_long_fired = false;
                     } else if let Some((start_pos, t0)) = self.screen_press_start {
-                        if !self.screen_long_fired
+                        if !self.prefer_real_fb
+                            && !self.screen_long_fired
                             && (pos - start_pos).length() < 16.0
                             && t0.elapsed() >= Duration::from_millis(600)
                         {
@@ -309,21 +323,9 @@ impl KronoEmuApp {
                         w_end.y.clamp(0.0, 465.0) as u16,
                         false,
                     );
-                }
-                if !self.screen_long_fired {
+                } else if !self.screen_long_fired {
                     let w_start = to_watch(start_pos);
                     let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());
-                    if self.prefer_real_fb {
-                        match ev {
-                            crate::watch_os::TouchEvent::SwipeLeft => {
-                                let _ = self.session.cycle_carousel_view(1);
-                            }
-                            crate::watch_os::TouchEvent::SwipeRight => {
-                                let _ = self.session.cycle_carousel_view(-1);
-                            }
-                            _ => {}
-                        }
-                    }
                     let act = self.watch_os.handle_touch_event(ev, &mut self.face_mgr);
                     self.apply_watch_action(act);
                 }

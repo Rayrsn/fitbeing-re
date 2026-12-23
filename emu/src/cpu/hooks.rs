@@ -325,6 +325,19 @@ pub(super) fn attach_code_hook(
                 }
             }
         }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().gpio_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                mmio.borrow_mut().gpio_irq_pending = false;
+                if (mmio.borrow().nvic_iser1 & (1 << (37 - 32))) != 0 {
+                    st.pending_exception = Some(53); // IRQ 37 (gpio_acts_isr)
+                    let _ = uc.emu_stop();
+                    return;
+                }
+            }
+        }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().btc_irq_pending {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);

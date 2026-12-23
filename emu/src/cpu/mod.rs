@@ -574,6 +574,22 @@ impl EmulatorSession {
         self.mmio.borrow_mut().battery_pct = pct.min(100);
     }
 
+    /// Updates the virtual `CST816T` touch state (`I2C_0` @ `0x15`) and raises real hardware
+    /// `GPIOB` pin 31 IRQ (`IRQ 37`, `exc 53`), letting unmodified `gpio_acts_isr` -> `0x1008_4c00`
+    /// -> async `I2C_0` read -> `0x1012_8899` -> `tp_queue` -> `lv_touch_rb` run natively.
+    pub fn trigger_touch_irq(&mut self, x: u16, y: u16, pressed: bool) {
+        let mut mm = self.mmio.borrow_mut();
+        mm.touch_x = x.min(465);
+        mm.touch_y = y.min(465);
+        mm.touch_pressed = pressed;
+        mm.trigger_gpio_irq(1, 31);
+    }
+
+    /// Raises real hardware `GPIOB` pin 29 IRQ (`crown_irq_gpio_callback`) via `IRQ 37` (`exc 53`).
+    pub fn trigger_crown_irq(&mut self) {
+        self.mmio.borrow_mut().trigger_gpio_irq(1, 29);
+    }
+
     /// Injects a touch event directly into the firmware's `tpkey` ring buffer (`CST816T` decoded format).
     /// Returns `true` if the firmware profile resolved `tp_queue_addr`.
     pub fn inject_touch(&mut self, x: u16, y: u16, pressed: bool) -> bool {
