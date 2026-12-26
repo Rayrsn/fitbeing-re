@@ -1,6 +1,6 @@
 # `krono-emu` Progress & Remaining Work Report
 
-> **Snapshot:** commit `b957e4f` · **Date:** 2026-12-26 · **Rust codebase:** `~21,530` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`79 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
+> **Snapshot:** commit `bbb77b0` · **Date:** 2026-12-26 · **Rust codebase:** `~21,680` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`81 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
 
 This document quantifies **how much of the full `krono-emu` + custom-OS playground is complete vs. what remains**, using **verified repository facts, live CLI output, and explicit weighting** rather than guesswork.
 
@@ -10,24 +10,24 @@ This document quantifies **how much of the full `krono-emu` + custom-OS playgrou
 
 | Metric | Value | Status |
 | :--- | ---: | :--- |
-| **Overall weighted completion** | **~85.7% done / ~14.3% remaining** | Unblocked core goals complete; deep vector/audio/BT blocks remain |
-| **Unblocked software remaining** | **~10.4%** | `VGLite` curves/AA/blits, live host audio playback, pure-Rust HW IRQ dispatch, BT baseband |
+| **Overall weighted completion** | **~86.6% done / ~13.4% remaining** | Unblocked core goals complete; deep vector/audio/BT blocks remain |
+| **Unblocked software remaining** | **~9.5%** | `VGLite` AA/transforms/gradients/blits, live host audio playback, pure-Rust HW IRQ dispatch, BT baseband |
 | **External / hardware-blocked remaining** | **~3.9%** | `thumbv7em-none-eabihf` + `arm-none-eabi-objcopy`, 3 missing 4 KiB boot sectors, Mask ROM silicon dump |
 
 ```text
 OVERALL PROJECT PROGRESS (Weighted across 8 domains)
-[██████████████████████████████████████████▉░░░░░░░]  85.7% Done  |  14.3% Remaining
+[███████████████████████████████████████████▎░░░░░░]  86.6% Done  |  13.4% Remaining
 
-Breakdown of the remaining 14.3%:
-  ├── Unblocked software engineering   [██████████▍░░░░░░░░░░░░░░] 10.4%
+Breakdown of the remaining 13.4%:
+  ├── Unblocked software engineering   [█████████▌░░░░░░░░░░░░░░░]  9.5%
   └── External / hardware-blocked      [███▉░░░░░░░░░░░░░░░░░░░░░]  3.9%
 ```
 
 ```mermaid
 pie showData
     title Overall Project Completion Breakdown (%)
-    "Completed (Verified)" : 85.7
-    "Remaining — Unblocked Software" : 10.4
+    "Completed (Verified)" : 86.6
+    "Remaining — Unblocked Software" : 9.5
     "Remaining — Hardware / Toolchain Blocked" : 3.9
 ```
 
@@ -43,11 +43,11 @@ pie showData
 | 2 | **ATS3085S Mask ROM & `p_spinor_api`** | 10% | 97% | 3% | 9.70% | 0.30% | **`27/27 (100%)`** of `v1.0.6`-referenced `movw 0x70xx` slots implemented + `p_spinor_api`. `-3%` caveat: exact `cf=21` channel ordering (`0x70b0`/`0x70e4`) is unobservable without silicon Mask ROM dump. |
 | 3 | **16 MiB SPI NOR Flash & Filesystem Tools** | 14% | 97% | 3% | 13.58% | 0.42% | `16/16` `ACPT` entries parsed, `13/16` partitions dumped (**`99.93%` of bytes**). Byte-exact `sdfs-pack`, `nvram-set` (`CRC-8/MAXIM` + hash), `ptfs-pack`, `pack-nor`, `pack-ota`, `flash-extract`/`replace`. `-3%`: missing `fw0_boot`, `fw1_boot`, `fw1_para` (`3 × 4 KiB`). |
 | 4 | **Pure-Rust AOT Recompiler (`emu/src/recomp/`)** | 16% | 94% | 6% | 15.04% | 0.96% | `15,918` funcs / `164,819` insns compiled; VFP `vpush`/`vpop`/`vldmia`/`vstmia`/`vmsr fpscr`, `msr msp/psp`, ABI size guard; mid-block CFG leaders; Mask ROM stub inlining; **real `v1.0.6` `z_arm_pendsv` (`0x1000_11dc`) executes 100% natively**. **`apps_scroll` `95.8%` native (`19.6 ms`)**, **`go_home` `96.4%` native (`767.0 ms`, `9.62×` faster)**. Remaining: pure-Rust hardware IRQ dispatch (beyond `PendSV`) and rare `IT`/VFP edge cases. |
-| 5 | **Display & GPU (`DE`/`PATH_FILL`/`SDMA2`/`VGLite`)** | 14% | 74% | 26% | 10.36% | 3.64% | Async `krono-gpu-de` thread with `DE`/`PATH_FILL`/`SDMA2`. `VGLite` (`0x4007_0000`) has register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN` RGB565 solid fill, and **FP32 path decoder (`MOVE`/`LINE`/`CLOSE`/`END`) + even-odd scanline polygon fill** (`b957e4f`). **Remaining:** Bezier curves (`QUAD`/`CUBIC`), anti-aliasing, affine transforms, gradients, and textured blits. |
+| 5 | **Display & GPU (`DE`/`PATH_FILL`/`SDMA2`/`VGLite`)** | 14% | 80% | 20% | 11.20% | 2.80% | Async `krono-gpu-de` thread with `DE`/`PATH_FILL`/`SDMA2`. `VGLite` (`0x4007_0000`) has register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN`, FP32 path decoder (`MOVE`/`LINE`/`QUAD`/`CUBIC`/`CLOSE`/`END`) + even-odd scanline polygon fill, and **ARGB8888 → RGB565 alpha-over blending** (`b957e4f`, `bbb77b0`). **Remaining:** anti-aliasing, affine transforms, gradients, and textured blits. |
 | 6 | **Peripherals, Sensors, BLE & Audio (`DAC_0`/`I2STX`)** | 12% | 65% | 35% | 7.80% | 4.20% | Working: `CST816T` touch + `GPIOB31` + `I2C_0`, `LIS2DH12`/`HX3918` (`I2C_1`), `UART_1` `$GPGGA` NMEA, `WDT`, `PWM` (backlight/motor), `PMUADC`, `RTC`, `SPI2`, `DMA0`, `BT` mailbox thread (`krono-bt-cpu`), Creek BLE TCP bridge (`ble-serve`). **Major gap:** `DAC_0` has enable/FIFO/ring sink + `drain_dac_pcm_wav_bytes` WAV export helper (`#[allow(dead_code)]`), **not yet wired to live host audio playback or CLI**, and full BT baseband/controller stack isn't emulated. |
 | 7 | **Debugging, Verification & Tooling** | 8% | 95% | 5% | 7.60% | 0.40% | Live `GDB RSP` TCP server (`boot --gdb`, verified `?`/`g`/`s`/`m`/`c`), `CFSR`/`HFSR`/`MMFAR`/`BFAR` fault decoder, hardware-only IRQ input fallback, `EmuWorker` telemetry, `19` CLI subcommands, `75/75` tests. Minor gap: 7 pre-existing dead-code warnings; GUI live-profiling polish. |
 | 8 | **Custom-OS Development Playground (`os/`)** | 8% | 50% | 50% | 4.00% | 4.00% | `#![no_std]` Rust OS starter (`os/`), `scripts/build_demo_os.py` verified via `SDMA2` drawing `466×466` RGBA PNG, persistent `--nor`, `recomp` CLI. **Blocked:** `thumbv7em-none-eabihf` target & `arm-none-eabi-objcopy` aren't installed locally; missing 3 × 4 KiB boot/recovery sectors prevent true cold-boot ROM recovery emulation. |
-| | **TOTAL** | **100%** | | | **85.72%** | **14.28%** | **~85.7% Complete · ~14.3% Remaining** |
+| | **TOTAL** | **100%** | | | **86.56%** | **13.44%** | **~86.6% Complete · ~13.4% Remaining** |
 
 ### Visual Progress Bars per Subsystem
 
@@ -57,7 +57,7 @@ pie showData
 3. 16 MiB SPI NOR & FS Tools     [███████████████████▍]  97%  (left:  3% · 99.93% bytes)
 4. Debugging & Tooling (GDB/CLI) [███████████████████░]  95%  (left:  5% · 75/75 tests)
 5. Pure-Rust AOT Recompiler      [██████████████████▊░]  94%  (left:  6% · 96.4% go_home)
-6. Display & GPU (DE + VGLite)   [██████████████▊░░░░░]  74%  (left: 26% · curves/AA/blit)
+6. Display & GPU (DE + VGLite)   [████████████████░░░░]  80%  (left: 20% · AA/xform/blit)
 7. Peripherals, BLE & Audio      [█████████████░░░░░░░]  65%  (left: 35% · host audio/BT)
 8. Custom-OS Playground (os/)    [██████████░░░░░░░░░░]  50%  (left: 50% · toolchain/boot)
 ```
@@ -67,7 +67,7 @@ xychart-beta
     title "Subsystem Completion vs Remaining (%)"
     x-axis ["Boot/UI", "MaskROM", "NOR/FS", "Debug/CLI", "AOT", "GPU/VGLite", "Periphs/Audio", "CustomOS"]
     y-axis "Completion (%)" 0 --> 100
-    bar [98, 97, 97, 95, 94, 74, 65, 50]
+    bar [98, 97, 97, 95, 94, 80, 65, 50]
 ```
 
 ---
@@ -169,9 +169,9 @@ flowchart LR
   - Root-caused the post-`0x1000_1220` divergence: `handle_exc_return_rust` was jumping straight back into `aot.run_raw` without yielding to pending hardware IRQs (`any_irq_pending()` / `bt_irq_pending`).
   - Lifted `VLDMIA`/`VSTMIA`, `VMSR FPSCR`, and `MSR MSP/PSP` natively, rebuilt `libkrono_aot_v106_full.so` (`15,918` funcs / `164,819` insns), and added the pending-IRQ yield check after `handle_exc_return_rust`.
   - **Result:** `apps_scroll` **`19.6 ms` (`95.8%` native)**, `go_home` **`767.0 ms` (`96.4%` native, `9.62×` faster than `7.38 s` baseline; Unicorn calls `19,099 → 10,376`)**, `EmuWorker` `sport_list_view` **`10.2 MIPS`**, `CrownButton(home)` **`1.29 s`**.
-- [ ] **`VGLite` (`0x4007_0000`) advanced vector graphics (~3.6% weight):**
-  - Done: register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN` RGB565 solid fill, and FP32 path decoder (`MOVE_TO`/`LINE_TO`/`CLOSE_PATH`/`END`) + even-odd scanline polygon fill (`b957e4f`).
-  - Remaining: curves (`QUAD_TO`/`CUBIC_TO`), anti-aliasing, affine transforms, alpha blending, gradients, and source-buffer blits.
+- [ ] **`VGLite` (`0x4007_0000`) advanced vector graphics (~2.8% weight):**
+  - Done: register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN`, FP32 path decoder (`MOVE`/`LINE`/`QUAD`/`CUBIC`/`CLOSE`/`END`) + even-odd scanline polygon fill, and ARGB8888 → RGB565 alpha-over blending (`b957e4f`, `bbb77b0`).
+  - Remaining: anti-aliasing, affine transforms, gradients, and source-buffer blits.
 - [ ] **`DAC_0`/`I2STX` live audio playback (~0.8% weight):**
   - Done: verified register state, 4,096-word bounded PCM ring sink, `drain_dac_pcm_wav_bytes` wired to **`krono-emu boot --audio-wav <path> --audio-rate <hz>`** (`bb81abd`) + end-to-end unit test `run_boot_exports_dac_audio_wav_file` (`57b9fe8`).
   - Remaining: optional live host audio playback stream / UI export button.
