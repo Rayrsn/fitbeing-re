@@ -51,27 +51,119 @@ const VG_STATE_DST_SIZE: u16 = 0x0a12; // packed: (height << 16) | width
 const VG_STATE_CLEAR_COLOR: u16 = 0x0a13;
 
 /// Parses and executes a VGLite command buffer directly over `SharedBus`, shadowing `STATE`
-/// registers and executing solid-color RGB565 fills on `DRAW` (`0x05`) commands.
+/// registers, following nested `CALL`/`RETURN` sub-buffers (max depth 4), and executing
+/// solid-color RGB565 fills on each `DRAW` (`0x05`) command using the live state at that point.
 pub(super) fn execute_vglite_submission(bus: &SharedBus, cmd_addr: u32, qwords: u32) -> Option<VgCmdSummary> {
-    let n = (qwords as usize).min(4096);
-    if cmd_addr == 0 || n == 0 {
+    let mut sum = VgCmdSummary::default();
+    if cmd_addr == 0 || qwords == 0 {
         return None;
     }
-    let raw = bus.mem_read_vec(cmd_addr as u64, n * 8)?;
-    let mut sum = parse_vglite_cmdbuf(&raw, n);
-    if sum.draws > 0 {
-        let dst = sum.state_regs.get(&VG_STATE_DST_ADDR).copied().unwrap_or(0);
-        let stride = sum.state_regs.get(&VG_STATE_DST_STRIDE).copied().unwrap_or(0);
-        let sz = sum.state_regs.get(&VG_STATE_DST_SIZE).copied().unwrap_or(0);
-        let color = sum.state_regs.get(&VG_STATE_CLEAR_COLOR).copied().unwrap_or(0);
-        let w = sz & 0xffff;
-        let h = sz >> 16;
-        // Only write into PSRAM/SRAM display buffers when destination/geometry are sane.
-        if (0x3800_0000..0x3880_0000).contains(&dst) && w > 0 && h > 0 && w <= 466 && h <= 466 {
-            sum.pixels_written = exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
-        }
-    }
+    exec_cmdbuf_recursive(bus, cmd_addr, qwords, 0, &mut sum)?;
     Some(sum)
+}
+
+fn exec_cmdbuf_recursive(
+    bus: &SharedBus,
+    cmd_addr: u32,
+    qwords: u32,
+    depth: usize,
+    sum: &mut VgCmdSummary,
+) -> Option<()> {
+    const MAX_DEPTH: usize = 4;
+    if depth > MAX_DEPTH || cmd_addr == 0 || qwords == 0 {
+        return None;
+    }
+    let max_qw = (qwords as usize).min(4096);
+    let buf = bus.mem_read_vec(cmd_addr as u64, max_qw * 8)?;
+    let mut i = 0usize;
+    while i < max_qw {
+        let off = i * 8;
+        let w0 = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
+        let op = ((w0 >> 27) & 0x1f) as u8;
+        sum.cmds += 1;
+        let cmd = match op {
+            0x00 => {
+                sum.ended = true;
+                VgCmd::End
+            }
+            0x01 => {
+                let count = ((w0 >> 16) & 0x03ff).max(1) as u16;
+                let addr = (w0 & 0xffff) as u16;
+                sum.states += count as usize;
+                if sum.state_regs.len() < 256 {
+                    sum.state_regs.insert(addr, w1);
+                    let mut reg = addr.wrapping_add(1);
+                    let mut rem = (count as usize).saturating_sub(1);
+                    let mut qi = i + 1;
+                    while rem > 0 && qi < max_qw {
+                        let po = qi * 8;
+                        let pw0 = u32::from_le_bytes(buf[po..po + 4].try_into().unwrap());
+                        sum.state_regs.insert(reg, pw0);
+                        reg = reg.wrapping_add(1);
+                        rem -= 1;
+                        if rem > 0 {
+                            let pw1 = u32::from_le_bytes(buf[po + 4..po + 8].try_into().unwrap());
+                            sum.state_regs.insert(reg, pw1);
+                            reg = reg.wrapping_add(1);
+                            rem -= 1;
+                        }
+                        qi += 1;
+                    }
+                }
+                i += (count as usize) / 2;
+                VgCmd::State { addr, count }
+            }
+            0x02 => {
+                sum.stalls += 1;
+                VgCmd::Stall {
+                    from: (w1 & 0x1f) as u8,
+                    to: ((w1 >> 8) & 0x1f) as u8,
+                }
+            }
+            0x03 => {
+                if sum.parsed.len() < 32 {
+                    sum.parsed.push(VgCmd::Return);
+                }
+                return Some(());
+            }
+            0x05 => {
+                sum.draws += 1;
+                let dst = sum.state_regs.get(&VG_STATE_DST_ADDR).copied().unwrap_or(0);
+                let stride = sum.state_regs.get(&VG_STATE_DST_STRIDE).copied().unwrap_or(0);
+                let sz = sum.state_regs.get(&VG_STATE_DST_SIZE).copied().unwrap_or(0);
+                let color = sum.state_regs.get(&VG_STATE_CLEAR_COLOR).copied().unwrap_or(0);
+                let w = sz & 0xffff;
+                let h = sz >> 16;
+                if (0x3800_0000..0x3880_0000).contains(&dst) && w > 0 && h > 0 && w <= 466 && h <= 466 {
+                    sum.pixels_written += exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
+                }
+                VgCmd::Draw { count: w0 & 0x07ff_ffff }
+            }
+            0x06 => {
+                let sub_qw = (w0 & 0xffff) as u32;
+                let _ = exec_cmdbuf_recursive(bus, w1, sub_qw, depth + 1, sum);
+                VgCmd::Call {
+                    target: w1,
+                    qwords: sub_qw as u16,
+                }
+            }
+            0x07 => VgCmd::Wait { raw_hi: w1 },
+            0x08 => {
+                sum.events += 1;
+                VgCmd::Event { event_id: (w1 & 0x1f) as u8 }
+            }
+            _ => VgCmd::Unknown { opcode: op, w0, w1 },
+        };
+        if sum.parsed.len() < 32 {
+            sum.parsed.push(cmd);
+        }
+        if sum.ended {
+            break;
+        }
+        i += 1;
+    }
+    Some(())
 }
 
 /// Parses up to `qwords` 64-bit Vivante VGLite command pairs from `buf`.
@@ -278,6 +370,52 @@ mod tests {
         assert!(bus.mem_read(fb as u64, &mut out));
         for chunk in out.chunks_exact(2) {
             assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), 0x07e0);
+        }
+    }
+
+    #[test]
+    fn execute_vglite_follows_nested_call_and_return_and_multi_draw() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let main_cmd = 0x3800_0400u32;
+        let sub_cmd = 0x3800_0800u32;
+        let fb_a = 0x3800_2000u32;
+        let fb_b = 0x3800_2100u32;
+        let push_qw = |v: &mut Vec<u8>, w0: u32, w1: u32| {
+            v.extend_from_slice(&w0.to_le_bytes());
+            v.extend_from_slice(&w1.to_le_bytes());
+        };
+
+        // Sub-buffer: DRAW current state, then RETURN.
+        let mut sub = Vec::new();
+        push_qw(&mut sub, (0x05 << 27) | 1, 0);
+        push_qw(&mut sub, 0x03 << 27, 0);
+        assert!(bus.mem_write(sub_cmd as u64, &sub));
+
+        // Main buffer: set blue rect at fb_a -> CALL sub -> re-color red at fb_b -> DRAW -> END.
+        let mut main = Vec::new();
+        push_qw(&mut main, (0x01 << 27) | (4 << 16) | 0x0a10, fb_a);
+        push_qw(&mut main, 4, (2 << 16) | 2);
+        push_qw(&mut main, 0xff00_00ff, 0); // blue -> RGB565 0x001f
+        push_qw(&mut main, (0x06 << 27) | 2, sub_cmd);
+        push_qw(&mut main, (0x01 << 27) | (1 << 16) | 0x0a10, fb_b);
+        push_qw(&mut main, (0x01 << 27) | (1 << 16) | 0x0a13, 0xffff_0000); // red -> 0xf800
+        push_qw(&mut main, (0x05 << 27) | 1, 0);
+        push_qw(&mut main, 0x00, 0);
+        assert!(bus.mem_write(main_cmd as u64, &main));
+
+        let sum = execute_vglite_submission(&bus, main_cmd, (main.len() / 8) as u32).expect("exec");
+        assert!(sum.ended);
+        assert_eq!(sum.draws, 2);
+        assert_eq!(sum.pixels_written, 8);
+        let mut out_a = [0u8; 8];
+        let mut out_b = [0u8; 8];
+        assert!(bus.mem_read(fb_a as u64, &mut out_a));
+        assert!(bus.mem_read(fb_b as u64, &mut out_b));
+        for c in out_a.chunks_exact(2) {
+            assert_eq!(u16::from_le_bytes([c[0], c[1]]), 0x001f);
+        }
+        for c in out_b.chunks_exact(2) {
+            assert_eq!(u16::from_le_bytes([c[0], c[1]]), 0xf800);
         }
     }
 }
