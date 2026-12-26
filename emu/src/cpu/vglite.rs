@@ -56,6 +56,16 @@ const VG_STATE_MAT_00: u16 = 0x0a16;
 const VG_STATE_MAT_12: u16 = 0x0a1b;
 // Nonzero enables 4x vertical-supersampled scanline anti-aliasing on vector path fills.
 const VG_STATE_AA_ENABLE: u16 = 0x0a1c;
+// Optional source-buffer blit descriptors (RGB565=0, ARGB8888=1).
+const VG_STATE_SRC_ADDR: u16 = 0x0a1d;
+const VG_STATE_SRC_STRIDE: u16 = 0x0a1e;
+const VG_STATE_SRC_FMT: u16 = 0x0a1f;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VgSrcFormat {
+    Rgb565,
+    Argb8888,
+}
 
 // Vivante VGLite path opcodes (`vg_lite_path_t`, FP32 coordinate variant).
 const VLC_OP_END: u8 = 0x00;
@@ -181,6 +191,17 @@ fn exec_cmdbuf_recursive(
                                 bus, dst, stride, w, h, color, &praw, mat, aa,
                             );
                         }
+                    } else if let (Some(&src_addr), Some(&src_stride)) = (
+                        sum.state_regs.get(&VG_STATE_SRC_ADDR),
+                        sum.state_regs.get(&VG_STATE_SRC_STRIDE),
+                    ) {
+                        let fmt = if sum.state_regs.get(&VG_STATE_SRC_FMT).copied().unwrap_or(0) == 1 {
+                            VgSrcFormat::Argb8888
+                        } else {
+                            VgSrcFormat::Rgb565
+                        };
+                        sum.pixels_written +=
+                            exec_blit_rgb565(bus, src_addr, src_stride, fmt, dst, stride, 0, 0, w, h);
                     } else {
                         sum.pixels_written += exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
                     }
@@ -618,6 +639,120 @@ pub(super) fn exec_path_fill_transformed_rgb565(
     written
 }
 
+/// Renders a two-stop linear ARGB8888 gradient along `(x0, y0) -> (x1, y1)` blended over an
+/// RGB565 destination buffer on `SharedBus`.
+pub(super) fn exec_linear_gradient_rgb565(
+    bus: &SharedBus,
+    dst_addr: u32,
+    dst_stride: u32,
+    w: u32,
+    h: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color0: u32,
+    color1: u32,
+) -> usize {
+    let width = (w as usize).min(466);
+    let height = (h as usize).min(466);
+    let stride = dst_stride as usize;
+    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 {
+        return 0;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = (dx * dx + dy * dy).max(1e-6);
+    let lerp_ch = |shift: u32, t: f32| -> u32 {
+        let c0 = ((color0 >> shift) & 0xff) as f32;
+        let c1 = ((color1 >> shift) & 0xff) as f32;
+        (c0 + (c1 - c0) * t).round().clamp(0.0, 255.0) as u32
+    };
+    let mut written = 0usize;
+    for y in 0..height {
+        let addr = dst_addr as u64 + (y * stride) as u64;
+        if let Some(mut row) = bus.mem_read_vec(addr, width * 2) {
+            let py = y as f32 + 0.5;
+            for x in 0..width {
+                let px = x as f32 + 0.5;
+                let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
+                let argb = (lerp_ch(24, t) << 24)
+                    | (lerp_ch(16, t) << 16)
+                    | (lerp_ch(8, t) << 8)
+                    | lerp_ch(0, t);
+                let o = x * 2;
+                let dst = u16::from_le_bytes([row[o], row[o + 1]]);
+                row[o..o + 2].copy_from_slice(&blend_argb_over_rgb565(dst, argb).to_le_bytes());
+                written += 1;
+            }
+            let _ = bus.mem_write(addr, &row);
+        }
+    }
+    written
+}
+
+/// Blits an `RGB565` (opaque copy) or `ARGB8888` (alpha-over blend) source rectangle from
+/// `SharedBus` into an `RGB565` destination buffer at `(dst_x, dst_y)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exec_blit_rgb565(
+    bus: &SharedBus,
+    src_addr: u32,
+    src_stride: u32,
+    src_fmt: VgSrcFormat,
+    dst_addr: u32,
+    dst_stride: u32,
+    dst_x: u32,
+    dst_y: u32,
+    w: u32,
+    h: u32,
+) -> usize {
+    let width = (w as usize).min(466);
+    let height = (h as usize).min(466);
+    let bpp = match src_fmt {
+        VgSrcFormat::Rgb565 => 2usize,
+        VgSrcFormat::Argb8888 => 4usize,
+    };
+    if src_addr == 0
+        || dst_addr == 0
+        || width == 0
+        || height == 0
+        || (src_stride as usize) < width * bpp
+        || (dst_stride as usize) < (dst_x as usize + width) * 2
+    {
+        return 0;
+    }
+    let mut written = 0usize;
+    for y in 0..height {
+        let s_addr = src_addr as u64 + (y * src_stride as usize) as u64;
+        let d_addr = dst_addr as u64 + ((dst_y as usize + y) * dst_stride as usize + dst_x as usize * 2) as u64;
+        let Some(src_row) = bus.mem_read_vec(s_addr, width * bpp) else {
+            continue;
+        };
+        match src_fmt {
+            VgSrcFormat::Rgb565 => {
+                if bus.mem_write(d_addr, &src_row) {
+                    written += width;
+                }
+            }
+            VgSrcFormat::Argb8888 => {
+                if let Some(mut dst_row) = bus.mem_read_vec(d_addr, width * 2) {
+                    for x in 0..width {
+                        let so = x * 4;
+                        let do_ = x * 2;
+                        let argb = u32::from_le_bytes(src_row[so..so + 4].try_into().unwrap());
+                        let dst = u16::from_le_bytes([dst_row[do_], dst_row[do_ + 1]]);
+                        dst_row[do_..do_ + 2]
+                            .copy_from_slice(&blend_argb_over_rgb565(dst, argb).to_le_bytes());
+                        written += 1;
+                    }
+                    let _ = bus.mem_write(d_addr, &dst_row);
+                }
+            }
+        }
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +1061,52 @@ mod tests {
         let body_r = (px(4, 2) >> 11) & 0x1f;
         assert!(edge_r > 0 && edge_r < body_r, "expected partial AA edge coverage: edge_r={edge_r} body_r={body_r}");
         assert_eq!(body_r, 31);
+    }
+
+    #[test]
+    fn linear_gradient_interpolates_red_to_blue() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_2000u32; // 8x2 RGB565 (stride 16)
+        let n = exec_linear_gradient_rgb565(
+            &bus, fb, 16, 8, 2, 0.5, 0.5, 7.5, 0.5, 0xffff_0000, 0xff00_00ff,
+        );
+        assert_eq!(n, 16);
+        let mut out = [0u8; 32];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let px = |x: usize| u16::from_le_bytes([out[x * 2], out[x * 2 + 1]]);
+        assert_eq!(px(0), 0xf800); // pure red at start
+        assert_eq!(px(7), 0x001f); // pure blue at end
+        let mid = px(4);
+        let (mr, mb) = ((mid >> 11) & 0x1f, mid & 0x1f);
+        assert!((10..=20).contains(&mr) && (12..=22).contains(&mb), "mid=0x{mid:04x}");
+    }
+
+    #[test]
+    fn blit_rgb565_and_argb8888_alpha_over() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let src = 0x3800_0800u32;
+        let dst = 0x3800_2000u32; // 4x2 RGB565 (stride 8)
+        // RGB565 opaque blit: write 4 green pixels to row 0.
+        let green = [0xe0u8, 0x07].repeat(4);
+        assert!(bus.mem_write(src as u64, &green));
+        assert_eq!(
+            exec_blit_rgb565(&bus, src, 8, VgSrcFormat::Rgb565, dst, 8, 0, 0, 4, 1),
+            4
+        );
+        // ARGB8888 alpha-over blit: ~50% red over green on row 0.
+        let half_red: Vec<u8> = [0x80ff_0000u32; 4]
+            .into_iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        assert!(bus.mem_write(src as u64, &half_red));
+        assert_eq!(
+            exec_blit_rgb565(&bus, src, 16, VgSrcFormat::Argb8888, dst, 8, 0, 0, 4, 1),
+            4
+        );
+        let mut out = [0u8; 2];
+        assert!(bus.mem_read(dst as u64, &mut out));
+        let p = u16::from_le_bytes(out);
+        let (r, g, b) = ((p >> 11) & 0x1f, (p >> 5) & 0x3f, p & 0x1f);
+        assert!((14..=17).contains(&r) && (29..=34).contains(&g) && b == 0, "p=0x{p:04x}");
     }
 }
