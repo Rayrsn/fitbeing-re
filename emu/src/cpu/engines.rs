@@ -199,6 +199,7 @@ impl Drop for GpuEngine {
 #[derive(Debug)]
 pub(super) enum BtCmd {
     ResetReleased,
+    #[cfg_attr(not(test), allow(dead_code))]
     HciCmd(Vec<u8>),
     Shutdown,
 }
@@ -225,7 +226,9 @@ pub(super) struct BtEngine {
     pub(super) ready: Arc<AtomicBool>,
     pub(super) irq_pending: Arc<AtomicBool>,
     pub(super) mailbox_acks: Arc<AtomicU64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) adv_enabled: Arc<AtomicBool>,
+    #[cfg_attr(not(test), allow(dead_code))]
     hci_rx: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
