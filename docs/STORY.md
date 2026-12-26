@@ -306,6 +306,7 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `b957e4f` | Added `VGLite` FP32 path decoder (`MOVE_TO`/`LINE_TO`/`CLOSE_PATH`/`END`) & even-odd scanline polygon rasterizer into `emu/src/cpu/vglite.rs` (`5/5` tests), updating overall progress to **`~85.7%` done / `~14.3%` left** |
 | 2026-12-26 | `bbb77b0` | Added `VGLite` FP32 `QUAD`/`CUBIC` Bezier curve flattening & ARGB8888 → RGB565 alpha-over blending (`7/7` tests), updating overall progress to **`~86.6%` done / `~13.4%` left** |
 | 2026-12-26 | `2438618` | Added `VGLite` 2D affine path transform (`0x0a16..0x0a1b`) & 4× vertical-supersampled scanline AA (`0x0a1c`, `9/9` tests), updating overall progress to **`~87.7%` done / `~12.3%` left** |
+| 2026-12-26 | `2d08449` | Added `VGLite` linear gradient fill & RGB565/ARGB8888 source-buffer blit (`0x0a1d..0x0a1f`, `11/11` tests), updating overall progress to **`~88.7%` done / `~11.3%` left** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
