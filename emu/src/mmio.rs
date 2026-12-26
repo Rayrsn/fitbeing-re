@@ -164,6 +164,8 @@ impl MmioState {
             (1, 0x18 | 0x19, 0x2d) => 0x40, // Z_H (+1g @ ±2g scale)
             // HX3918 / HX3690L PPG on I2C_1 (0x44)
             (1, 0x44, 0x00) => 0x27,
+            (1, 0x44, 0x02) => self.sensors.hr_bpm,
+            (1, 0x44, 0x03) => self.sensors.spo2_pct,
             _ => 0x00,
         }
     }
@@ -255,6 +257,9 @@ impl MmioState {
                 }
                 0x4006_8240..=0x4006_8248 => self.regs.get(&addr).copied().unwrap_or(0),
                 0x4005_c008 => 0x0000_0010,
+                // Virtual GNSS UART_1 RX data & status (serves queued $GPGGA NMEA bytes)
+                0x4003_c008 => self.sensors.pop_nmea_byte().unwrap_or(0) as u64,
+                0x4003_c00c => if self.sensors.nmea_rx.is_empty() { 0x10 } else { 0x00 },
                 0x4000_c014 | 0x4000_c018 | 0x4000_c01c => {
                     // Actions RTC (0x4000_c000): serve deterministic override (for tests) or live host local clock.
                     let now = self.rtc_override.unwrap_or_else(|| Local::now().naive_local());
@@ -410,6 +415,10 @@ impl MmioState {
         } else if addr == 0x4001_8004 {
             // Actions CACHE_OP_CTL: bit 0 (START/BUSY) self-clears immediately once the
             // cache invalidate/writeback finishes (avoids spinning in 0x100c_458a).
+            self.regs.insert(addr, value & !1);
+        } else if addr == 0x4000_c200 && (value & 1) != 0 {
+            // Watchdog kick register (tracks liveness for custom OS testing).
+            self.sensors.wdt_kicks = self.sensors.wdt_kicks.wrapping_add(1);
             self.regs.insert(addr, value & !1);
         } else if (0x4001_c104..=0x4001_ca04).contains(&addr)
             && ((addr - 0x4001_c104) % 0x100) == 0
@@ -766,6 +775,20 @@ mod tests {
         let computed = body.bytes().fold(0u8, |a, b| a ^ b);
         assert_eq!(u8::from_str_radix(cs_hex, 16).unwrap(), computed);
         assert!(body.contains(",N,") && body.contains(",W,"));
+
+        // Verify UART_1 MMIO drains queued NMEA bytes, HX3918 exposes HR/SpO2, and WDT counts kicks.
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        mm.sensors.hr_bpm = 84;
+        mm.sensors.spo2_pct = 99;
+        assert_eq!(mm.read_virtual_i2c_slave(1, 0x44, 0x02), 84);
+        assert_eq!(mm.read_virtual_i2c_slave(1, 0x44, 0x03), 99);
+        assert_eq!(mm.read(0, 0x4003_c00c, 4), 0x10); // RX empty
+        mm.sensors.push_nmea_gga(37.7749, -122.4194, 9);
+        assert_eq!(mm.read(0, 0x4003_c00c, 4), 0x00); // data ready
+        assert_eq!(mm.read(0, 0x4003_c008, 4), b'$' as u64);
+        mm.write(0, 0x4000_c200, 4, 1);
+        assert_eq!(mm.sensors.wdt_kicks, 1);
     }
 
     #[test]
