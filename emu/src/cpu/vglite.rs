@@ -691,6 +691,56 @@ pub(super) fn exec_linear_gradient_rgb565(
     written
 }
 
+/// Renders a two-stop radial ARGB8888 gradient centered at `(cx, cy)` with radius `radius`
+/// blended over an RGB565 destination buffer on `SharedBus`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exec_radial_gradient_rgb565(
+    bus: &SharedBus,
+    dst_addr: u32,
+    dst_stride: u32,
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color0: u32,
+    color1: u32,
+) -> usize {
+    let width = (w as usize).min(466);
+    let height = (h as usize).min(466);
+    let stride = dst_stride as usize;
+    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 {
+        return 0;
+    }
+    let inv_r = 1.0 / radius.max(1e-3);
+    let lerp_ch = |shift: u32, t: f32| -> u32 {
+        let c0 = ((color0 >> shift) & 0xff) as f32;
+        let c1 = ((color1 >> shift) & 0xff) as f32;
+        (c0 + (c1 - c0) * t).round().clamp(0.0, 255.0) as u32
+    };
+    let mut written = 0usize;
+    for y in 0..height {
+        let addr = dst_addr as u64 + (y * stride) as u64;
+        if let Some(mut row) = bus.mem_read_vec(addr, width * 2) {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in 0..width {
+                let dx = (x as f32 + 0.5) - cx;
+                let t = ((dx * dx + dy * dy).sqrt() * inv_r).clamp(0.0, 1.0);
+                let argb = (lerp_ch(24, t) << 24)
+                    | (lerp_ch(16, t) << 16)
+                    | (lerp_ch(8, t) << 8)
+                    | lerp_ch(0, t);
+                let o = x * 2;
+                let dst = u16::from_le_bytes([row[o], row[o + 1]]);
+                row[o..o + 2].copy_from_slice(&blend_argb_over_rgb565(dst, argb).to_le_bytes());
+                written += 1;
+            }
+            let _ = bus.mem_write(addr, &row);
+        }
+    }
+    written
+}
+
 /// Blits an `RGB565` (opaque copy) or `ARGB8888` (alpha-over blend) source rectangle from
 /// `SharedBus` into an `RGB565` destination buffer at `(dst_x, dst_y)`.
 #[allow(clippy::too_many_arguments)]
@@ -1108,5 +1158,27 @@ mod tests {
         let p = u16::from_le_bytes(out);
         let (r, g, b) = ((p >> 11) & 0x1f, (p >> 5) & 0x3f, p & 0x1f);
         assert!((14..=17).contains(&r) && (29..=34).contains(&g) && b == 0, "p=0x{p:04x}");
+    }
+
+    #[test]
+    fn radial_gradient_interpolates_center_to_edge() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_2000u32; // 9x9 RGB565 (stride 18)
+        let n = exec_radial_gradient_rgb565(
+            &bus, fb, 18, 9, 9, 4.5, 4.5, 4.0, 0xffff_0000, 0xff00_00ff,
+        );
+        assert_eq!(n, 81);
+        let mut out = [0u8; 162];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let px = |x: usize, y: usize| -> u16 {
+            let o = y * 18 + x * 2;
+            u16::from_le_bytes([out[o], out[o + 1]])
+        };
+        assert_eq!(px(4, 4), 0xf800); // center = pure red
+        assert_eq!(px(0, 0), 0x001f); // far corner = pure blue (clamped t=1.0)
+        assert_eq!(px(8, 8), 0x001f);
+        let mid = px(6, 4); // d=2.0 -> t=0.5
+        let (mr, mb) = ((mid >> 11) & 0x1f, mid & 0x1f);
+        assert!((14..=17).contains(&mr) && (14..=17).contains(&mb), "mid=0x{mid:04x}");
     }
 }
