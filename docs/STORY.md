@@ -315,6 +315,7 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `6641f59` | Wired `krono-bt-cpu` HCI command/event queues to virtual mailbox MMIO (`0x4000_3020/3024/3028`) and dropped all `dead_code` allows (`90/90` tests, `0` warnings). **`~91.4%` done / `~8.6%` left** |
 | 2026-12-26 | `7f8f631` | Added `DAC_0` live host audio playback pipe (`krono-emu boot --play-audio` via `pw-cat`/`paplay`/`aplay`, `7312a50`) and surfaced `bt_adv` state in desktop UI telemetry (`7f8f631`). **`~91.9%` done / `~8.1%` left** |
 | 2026-12-27 | `22be5a2` | Extended `krono-bt-cpu` to **11 Bluetooth LE HCI v5.2 commands** (`a37c667`: supported features, adv params/data, scan rsp data, scan enable) and added continuous **`Live Audio` streaming toggle** in `EmuWorker` & desktop UI (`22be5a2`). **`~92.6%` done / `~7.4%` left** |
+| 2026-12-27 | `77e86a3` | Extended `krono-bt-cpu` to **16 Bluetooth LE HCI v5.2 commands** (added `Disconnect`, `LE_Set_Random_Address`, `LE_Read_White_List_Size`, `LE_Read_Maximum_Data_Length`, `LE_Create_Connection_Cancel`) and surfaced `scan`/`adv`/`rsp` byte telemetry in desktop UI (`77e86a3`). **`~93.1%` done / `~6.9%` left** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 

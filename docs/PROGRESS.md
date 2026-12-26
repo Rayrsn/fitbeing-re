@@ -1,6 +1,6 @@
 # `krono-emu` Progress & Remaining Work Report
 
-> **Snapshot:** commit `22be5a2` · **Date:** 2026-12-27 · **Rust codebase:** `~22,840` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`90 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
+> **Snapshot:** commit `77e86a3` · **Date:** 2026-12-27 · **Rust codebase:** `~22,940` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`90 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
 
 This document quantifies **how much of the full `krono-emu` + custom-OS playground is complete vs. what remains**, using **verified repository facts, live CLI output, and explicit weighting** rather than guesswork.
 
@@ -10,24 +10,24 @@ This document quantifies **how much of the full `krono-emu` + custom-OS playgrou
 
 | Metric | Value | Status |
 | :--- | ---: | :--- |
-| **Overall weighted completion** | **~92.6% done / ~7.4% remaining** | 92.6% done! Only 2.4 GHz RF/A2DP/HFP & HW blocks left |
-| **Unblocked software remaining** | **~3.5%** | Full 2.4 GHz BT RF / Classic A2DP/HFP baseband |
+| **Overall weighted completion** | **~93.1% done / ~6.9% remaining** | Over 93%! Only 2.4 GHz RF/A2DP/HFP & HW blocks remain |
+| **Unblocked software remaining** | **~3.0%** | Full 2.4 GHz BT RF / Classic A2DP/HFP baseband |
 | **External / hardware-blocked remaining** | **~3.9%** | `thumbv7em-none-eabihf` + `arm-none-eabi-objcopy`, 3 missing 4 KiB boot sectors, Mask ROM silicon dump |
 
 ```text
 OVERALL PROJECT PROGRESS (Weighted across 8 domains)
-[██████████████████████████████████████████████▎░░░]  92.6% Done  |   7.4% Remaining
+[██████████████████████████████████████████████▌░░░]  93.1% Done  |   6.9% Remaining
 
-Breakdown of the remaining 7.4%:
-  ├── Unblocked software engineering   [███▌░░░░░░░░░░░░░░░░░░░░░]  3.5%
+Breakdown of the remaining 6.9%:
+  ├── Unblocked software engineering   [███░░░░░░░░░░░░░░░░░░░░░░]  3.0%
   └── External / hardware-blocked      [███▉░░░░░░░░░░░░░░░░░░░░░]  3.9%
 ```
 
 ```mermaid
 pie showData
     title Overall Project Completion Breakdown (%)
-    "Completed (Verified)" : 92.6
-    "Remaining — Unblocked Software" : 3.5
+    "Completed (Verified)" : 93.1
+    "Remaining — Unblocked Software" : 3.0
     "Remaining — Hardware / Toolchain Blocked" : 3.9
 ```
 
@@ -44,10 +44,10 @@ pie showData
 | 3 | **16 MiB SPI NOR Flash & Filesystem Tools** | 14% | 97% | 3% | 13.58% | 0.42% | `16/16` `ACPT` entries parsed, `13/16` partitions dumped (**`99.93%` of bytes**). Byte-exact `sdfs-pack`, `nvram-set` (`CRC-8/MAXIM` + hash), `ptfs-pack`, `pack-nor`, `pack-ota`, `flash-extract`/`replace`. `-3%`: missing `fw0_boot`, `fw1_boot`, `fw1_para` (`3 × 4 KiB`). |
 | 4 | **Pure-Rust AOT Recompiler (`emu/src/recomp/`)** | 16% | 99% | 1% | 15.84% | 0.16% | `15,920` funcs / `164,820` insns compiled; VFP `vpush`/`vpop`/`vldmia`/`vstmia`/`vmsr fpscr`, `msr msp/psp`, real `CpuState.ipsr` + `MRS IPSR/IAPSR/xPSR`, ABI cache hash; **real `v1.0.6` `z_arm_pendsv` + `DE`/`SDMA2`/`LCDC` ISRs + `0x1012_add6` veneer execute 100% natively** (`7b77d5d`, `03d2919`, `683813a`). **`apps_scroll` `96.5%` native (`17.1 ms`, 59 Unicorn calls)**, **`go_home` `98.2%` native (`492.2 ms`, `15.0×` faster, 694 calls)**, **`EmuWorker` `sport_list_view` `12.2 MIPS / 2.6 FB/s`, `CrownButton(home)` `1.04 s`**. Top remaining exit: `0x0000807c` (92 calls in 75M insns). |
 | 5 | **Display & GPU (`DE`/`PATH_FILL`/`SDMA2`/`VGLite`)** | 14% | 97% | 3% | 13.58% | 0.42% | Async `krono-gpu-de` thread with `DE`/`PATH_FILL`/`SDMA2`. `VGLite` (`0x4007_0000`) has register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN`, FP32 path decoder (`MOVE`/`LINE`/`QUAD`/`CUBIC`/`CLOSE`/`END`), 2D affine transform, 4× vertical-supersampled AA, ARGB8888 → RGB565 alpha-over blending, **linear + radial gradient fills wired into `DRAW` (`0x0a20..=0x0a26`)**, and RGB565/ARGB8888 source-buffer blits (`b957e4f`, `bbb77b0`, `2438618`, `2d08449`, `8fdc66c`, `734cef5`). **Minor gap:** exact silicon Vivante state-register address parity. |
-| 6 | **Peripherals, Sensors, BLE & Audio (`DAC_0`/`I2STX`)** | 12% | 86% | 14% | 10.32% | 1.68% | Working: `CST816T` touch + `GPIOB31` + `I2C_0`, `LIS2DH12`/`HX3918` (`I2C_1`), `UART_1` `$GPGGA` NMEA, `WDT`, `PWM` (backlight/motor), `PMUADC`, `RTC`, `SPI2`, `DMA0`, `krono-bt-cpu` mailbox + **11 Bluetooth HCI v5.2 commands** wired to virtual mailbox MMIO (`0x4000_3020/3024/3028`) + UI `adv` telemetry (`a37c667`), Creek BLE TCP bridge (`ble-serve`), `DAC_0` PCM ring sink + `--audio-wav` + `--play-audio` + UI `Export WAV` + **continuous live `Live Audio` streaming toggle** (`22be5a2`). **Major gap:** 2.4 GHz RF / Classic A2DP/HFP baseband. |
+| 6 | **Peripherals, Sensors, BLE & Audio (`DAC_0`/`I2STX`)** | 12% | 90% | 10% | 10.80% | 1.20% | Working: `CST816T` touch + `GPIOB31` + `I2C_0`, `LIS2DH12`/`HX3918` (`I2C_1`), `UART_1` `$GPGGA` NMEA, `WDT`, `PWM` (backlight/motor), `PMUADC`, `RTC`, `SPI2`, `DMA0`, `krono-bt-cpu` mailbox + **16 Bluetooth HCI v5.2 commands** wired to virtual mailbox MMIO (`0x4000_3020/3024/3028`) + UI `adv`/`scan`/`adv+rspB` telemetry (`77e86a3`), Creek BLE TCP bridge (`ble-serve`), `DAC_0` PCM ring sink + `--audio-wav` + `--play-audio` + UI `Export WAV` + continuous live `Live Audio` streaming toggle (`22be5a2`). **Remaining:** 2.4 GHz RF / Classic A2DP/HFP baseband. |
 | 7 | **Debugging, Verification & Tooling** | 8% | 95% | 5% | 7.60% | 0.40% | Live `GDB RSP` TCP server (`boot --gdb`, verified `?`/`g`/`s`/`m`/`c`), `CFSR`/`HFSR`/`MMFAR`/`BFAR` fault decoder, hardware-only IRQ input fallback, `EmuWorker` telemetry, `19` CLI subcommands, **`90/90` tests, `0` warnings**. |
 | 8 | **Custom-OS Development Playground (`os/`)** | 8% | 54% | 46% | 4.32% | 3.68% | `#![no_std]` Rust OS starter (`os/`), `scripts/build_demo_os.py` verified via `SDMA2` drawing `466×466` RGBA PNG, persistent `--nor`, `recomp` CLI, expanded `os/README.md` with `--nor`/`--gdb`/`--audio-wav`/`ble-serve` (`b7dbe3c`). **Blocked:** `thumbv7em-none-eabihf` target & `arm-none-eabi-objcopy` aren't installed locally; missing 3 × 4 KiB boot/recovery sectors. |
-| | **TOTAL** | **100%** | | | **92.58%** | **7.42%** | **~92.6% Complete · ~7.4% Remaining** |
+| | **TOTAL** | **100%** | | | **93.06%** | **6.94%** | **~93.1% Complete · ~6.9% Remaining** |
 
 ### Visual Progress Bars per Subsystem
 
@@ -58,7 +58,7 @@ pie showData
 4. Debugging & Tooling (GDB/CLI) [███████████████████░]  95%  (left:  5% · 75/75 tests)
 5. Pure-Rust AOT Recompiler      [███████████████████▊]  99%  (left:  1% · 98.2% go_home)
 6. Display & GPU (DE + VGLite)   [███████████████████▍]  97%  (left:  3% · silicon parity)
-7. Peripherals, BLE & Audio      [█████████████████▏░░]  86%  (left: 14% · RF/A2DP)
+7. Peripherals, BLE & Audio      [██████████████████░░]  90%  (left: 10% · RF/A2DP)
 8. Custom-OS Playground (os/)    [██████████▊░░░░░░░░░]  54%  (left: 46% · toolchain/boot)
 ```
 
@@ -67,7 +67,7 @@ xychart-beta
     title "Subsystem Completion vs Remaining (%)"
     x-axis ["Boot/UI", "MaskROM", "NOR/FS", "Debug/CLI", "AOT", "GPU/VGLite", "Periphs/Audio", "CustomOS"]
     y-axis "Completion (%)" 0 --> 100
-    bar [98, 97, 97, 95, 99, 97, 86, 54]
+    bar [98, 97, 97, 95, 99, 97, 90, 54]
 ```
 
 ---
