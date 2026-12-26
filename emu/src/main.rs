@@ -142,6 +142,13 @@ enum Commands {
         /// Output directory
         out_dir: PathBuf,
     },
+    /// Pack all regular files inside a directory into an Actions `sdfs.bin` partition image
+    SdfsPack {
+        /// Input directory containing files to pack (names truncated to 11 ASCII chars)
+        in_dir: PathBuf,
+        /// Output SDFS binary path
+        output: PathBuf,
+    },
     /// Launch the native desktop GUI showing the virtual watch booting
     Ui {
         /// Path to .ota firmware image
@@ -481,6 +488,26 @@ fn main() -> Result<()> {
                 }
             }
             println!("Extracted {extracted} files from {} -> {}", path.display(), out_dir.display());
+        }
+        Commands::SdfsPack { in_dir, output } => {
+            let mut items = Vec::new();
+            for ent in std::fs::read_dir(&in_dir)? {
+                let ent = ent?;
+                if ent.file_type()?.is_file() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    let bytes = std::fs::read(ent.path())?;
+                    items.push((name, bytes));
+                }
+            }
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            let packed = flash::pack_sdfs(&items);
+            std::fs::write(&output, &packed)?;
+            println!(
+                "Packed {} files ({} bytes) -> {}",
+                items.len(),
+                packed.len(),
+                output.display()
+            );
         }
         Commands::Ui {
             ota: path,

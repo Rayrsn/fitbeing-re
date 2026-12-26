@@ -230,6 +230,49 @@ pub fn parse_sdfs(data: &[u8]) -> Option<Vec<SdfsEntry>> {
     Some(out)
 }
 
+/// Actions `sdfs.bin` 32-bit little-endian word sum over complete 4-byte words.
+pub fn sdfs_word_sum(data: &[u8]) -> u32 {
+    data.chunks_exact(4).fold(0u32, |acc, c| {
+        acc.wrapping_add(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    })
+}
+
+/// Packs `(filename, bytes)` entries into a valid Actions `sdfs.bin` image with exact
+/// per-file, directory (`+0x18`), and data-region (`+0x1c`) 32-bit word checksums.
+pub fn pack_sdfs(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let count = files.len();
+    let dir_end = 0x20 + count * 0x20;
+    let data_start = (dir_end + 0x1f) & !0x1f;
+    let mut out = vec![0u8; data_start];
+    out[0..8].copy_from_slice(b"sdfs.bin");
+    out[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+
+    let mut cur_off = data_start;
+    for (i, (name, bytes)) in files.iter().enumerate() {
+        let ent = 0x20 + i * 0x20;
+        let nb = name.as_bytes();
+        let copy_n = nb.len().min(11);
+        out[ent..ent + copy_n].copy_from_slice(&nb[..copy_n]);
+        out[ent + 12..ent + 16].copy_from_slice(&(cur_off as u32).to_le_bytes());
+        out[ent + 16..ent + 20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let fck = sdfs_word_sum(bytes);
+        out[ent + 28..ent + 32].copy_from_slice(&fck.to_le_bytes());
+
+        let padded_end = (cur_off + bytes.len() + 0x1f) & !0x1f;
+        out.resize(padded_end, 0);
+        out[cur_off..cur_off + bytes.len()].copy_from_slice(bytes);
+        cur_off = padded_end;
+    }
+
+    let total_size = out.len();
+    let dir_ck = sdfs_word_sum(&out[0x20..dir_end]);
+    let data_ck = sdfs_word_sum(&out[dir_end..total_size]);
+    out[16..20].copy_from_slice(&(total_size as u32).to_le_bytes());
+    out[24..28].copy_from_slice(&dir_ck.to_le_bytes());
+    out[28..32].copy_from_slice(&data_ck.to_le_bytes());
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct AcptEntry {
     pub name: String,
@@ -433,6 +476,34 @@ mod tests {
             let ents = parse_sdfs(&b).expect("parse real sdfs_k");
             assert_eq!(ents.len(), 20);
             assert!(ents.iter().any(|e| e.name == "logo.res"));
+            for e in &ents {
+                let s = e.offset as usize;
+                let end = s + e.size as usize;
+                assert_eq!(sdfs_word_sum(&b[s..end]), e.checksum, "sdfs checksum mismatch for {}", e.name);
+            }
+        }
+    }
+
+    #[test]
+    fn pack_sdfs_round_trips_with_exact_checksums() {
+        let input = vec![
+            (String::from("hello.txt"), b"1234567890".to_vec()),
+            (String::from("cfg.bin"), vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+        ];
+        let packed = pack_sdfs(&input);
+        let parsed = parse_sdfs(&packed).expect("parse packed sdfs");
+        assert_eq!(parsed.len(), 2);
+        let dir_end = 0x20 + parsed.len() * 0x20;
+        let hdr_dir_ck = u32::from_le_bytes(packed[24..28].try_into().unwrap());
+        let hdr_data_ck = u32::from_le_bytes(packed[28..32].try_into().unwrap());
+        assert_eq!(hdr_dir_ck, sdfs_word_sum(&packed[0x20..dir_end]));
+        assert_eq!(hdr_data_ck, sdfs_word_sum(&packed[dir_end..]));
+        for (i, (name, bytes)) in input.iter().enumerate() {
+            assert_eq!(&parsed[i].name, name);
+            let s = parsed[i].offset as usize;
+            let end = s + parsed[i].size as usize;
+            assert_eq!(&packed[s..end], bytes.as_slice());
+            assert_eq!(parsed[i].checksum, sdfs_word_sum(bytes));
         }
     }
 }
