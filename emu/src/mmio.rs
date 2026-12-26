@@ -84,6 +84,8 @@ pub struct MmioState {
     pub dma0_spi_trigger: Option<(u32, u32, u32)>,
     pub spi2_reg: u8,
     pub vglite_submits: usize,
+    /// Last VGLite command buffer trigger `(psram_addr, qword_count)` from `0x4007_0500/0504`.
+    pub vglite_cmd_trigger: Option<(u32, u32)>,
     i2c_xfer_rem: [u32; 2],
     i2c_tx_phase: [u8; 2],
     i2c_slave_addr: [u8; 2],
@@ -500,10 +502,15 @@ impl MmioState {
             self.nvic_iser0 &= !(value as u32);
         } else if addr == 0xe000_e184 {
             self.nvic_iser1 &= !(value as u32);
+        } else if addr == 0x4007_0000 {
+            // VGLite VG_HW_CONTROL: bit 9 (0x200) is soft-reset, self-clears immediately.
+            self.regs.insert(addr, value & !0x200);
         } else if addr == 0x4007_0504 && value != 0 {
-            // VGLite VG_CMD_BUFFER_CTRL (0x4007_0500 = addr, 0x4007_0504 = cmd word count/start):
+            // VGLite VG_CMD_BUFFER_CTRL (0x4007_0500 = addr, 0x4007_0504 = 64-bit word count/start):
             // record submission and latch EVENT_COMPLETE (bit 0) on VG_INTR_ACK (0x4007_0010).
+            let cmd_addr = self.regs.get(&0x4007_0500).copied().unwrap_or(0) as u32;
             self.vglite_submits += 1;
+            self.vglite_cmd_trigger = Some((cmd_addr, value as u32));
             let cur = self.regs.get(&0x4007_0010).copied().unwrap_or(0);
             self.regs.insert(0x4007_0010, cur | 0x01);
         } else if addr == 0x4006_c400 && (value & 0x8000_0000) != 0 {
@@ -839,6 +846,10 @@ mod tests {
         mm.write(0, 0x4007_0500, 4, 0x3810_0000); // VG_CMD_BUFFER_ADDR
         mm.write(0, 0x4007_0504, 4, 16); // VG_CMD_BUFFER_CTRL
         assert_eq!(mm.vglite_submits, 1);
+        assert_eq!(mm.vglite_cmd_trigger, Some((0x3810_0000, 16)));
+        // Soft-reset bit 9 (0x200) on VG_HW_CONTROL self-clears immediately.
+        mm.write(0, 0x4007_0000, 4, 0x204);
+        assert_eq!(mm.read(0, 0x4007_0000, 4), 0x004);
         assert_eq!(mm.read(0, 0x4007_0010, 4), 1); // EVENT_COMPLETE
         assert_eq!(mm.read(0, 0x4007_0010, 4), 0); // read-to-clear
     }
