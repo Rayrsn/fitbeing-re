@@ -355,6 +355,7 @@ fn main() -> Result<()> {
                 data[0x1000..0x1000 + para.len().min(0x1000)].copy_from_slice(&para[..para.len().min(0x1000)]);
                 let mut loaded = Vec::new();
                 for (name, off, fname) in [
+                    ("fw0_boot", 0x0000_0000u32, "part_1_fw0_boot.bin"),
                     ("fw0_para", 0x0000_1000u32, "part_2_fw0_para.bin"),
                     ("fw0_rec", 0x0000_4000, "part_3_fw0_rec.bin"),
                     ("fw0_sys", 0x0002_4000, "part_4_fw0_sys.bin"),
@@ -418,6 +419,7 @@ fn main() -> Result<()> {
             let mut data = vec![0xffu8; flash::NOR_FLASH_SIZE];
             let mut loaded = Vec::new();
             for (name, off, fname) in [
+                ("fw0_boot", 0x0000_0000u32, "part_1_fw0_boot.bin"),
                 ("fw0_para", 0x0000_1000u32, "part_2_fw0_para.bin"),
                 ("fw0_rec", 0x0000_4000, "part_3_fw0_rec.bin"),
                 ("fw0_sys", 0x0002_4000, "part_4_fw0_sys.bin"),
