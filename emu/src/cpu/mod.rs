@@ -857,9 +857,11 @@ impl EmulatorSession {
         let mut exc_iters = 0usize;
         let mut ok = false;
         while total_budget > 0 && exc_iters < 40_000 {
+            // timeout=0 avoids Unicorn's per-call pthread_create/join watchdog thread;
+            // bounded instead by `total_budget` (instruction count) and `exc_iters`.
             let _ = self
                 .uc
-                .emu_start(cur_pc | 1, RETURN_SENTINEL, 8_000_000, total_budget);
+                .emu_start(cur_pc | 1, RETURN_SENTINEL, 0, total_budget);
             cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(RETURN_SENTINEL);
             if (cur_pc & !1) == (RETURN_SENTINEL & !1) {
                 ok = true;
