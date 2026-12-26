@@ -61,18 +61,28 @@ pub static __RESET_VECTOR: ResetVector = ResetVector {
 #[link_section = ".vector_table.exceptions"]
 #[no_mangle]
 pub static __EXCEPTIONS: [unsafe extern "C" fn(); 14] = [
-    Default_Handler, // NMI
+    Noop_Handler, // NMI
     Default_Handler, // HardFault
     Default_Handler, // MemManage
     Default_Handler, // BusFault
     Default_Handler, // UsageFault
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
-    Default_Handler, // SVCall
-    Default_Handler, // DebugMon
-    Default_Handler,
-    Default_Handler, // PendSV
+    Noop_Handler, Noop_Handler, Noop_Handler, Noop_Handler,
+    Noop_Handler, // SVCall
+    Noop_Handler, // DebugMon
+    Noop_Handler,
+    Noop_Handler, // PendSV
     SysTick_Handler, // SysTick
 ];
+
+#[link_section = ".vector_table.irqs"]
+#[no_mangle]
+pub static __IRQS: [unsafe extern "C" fn(); 64] = {
+    let mut table: [unsafe extern "C" fn(); 64] = [Noop_Handler; 64];
+    table[2] = SysTick_Handler; // IRQ 2: TIMER0
+    table[36] = Button_Handler; // IRQ 36: GPIOA (crown/side buttons)
+    table[37] = Touch_Handler;  // IRQ 37: GPIOB pin 31 (CST816T touch)
+    table
+};
 
 #[derive(Clone, Copy)]
 struct OsState {
@@ -235,9 +245,9 @@ unsafe fn handle_tap(state: &mut OsState, x: u16, y: u16) {
 
 #[no_mangle]
 pub unsafe extern "C" fn Reset_Handler() {
-    // Enable touch (IRQ 37) and button IRQs in NVIC.
-    NVIC_ISER0.write_volatile(0);
-    NVIC_ISER1.write_volatile(1 << (37 - 32));
+    // Enable TIMER0 (IRQ 2), button (IRQ 36), and touch (IRQ 37) IRQs in NVIC.
+    NVIC_ISER0.write_volatile(1 << 2);
+    NVIC_ISER1.write_volatile((1 << (36 - 32)) | (1 << (37 - 32)));
     set_backlight(80);
     set_motor(false);
     wdt_kick();
@@ -287,9 +297,10 @@ pub unsafe extern "C" fn Reset_Handler() {
         }
         prev_btn = crown || side;
 
-        // Refresh clock once per second
+        // Refresh clock once per second (do not force redraw on every SysTick wake).
+        let _ = IRQ_TICK.swap(false, Ordering::AcqRel);
         let now = read_rtc_time();
-        if now.sec != state.last_sec || IRQ_TICK.swap(false, Ordering::AcqRel) {
+        if now.sec != state.last_sec {
             state.last_sec = now.sec;
             if state.screen == SCREEN_WATCH {
                 state.dirty = true;
@@ -315,10 +326,25 @@ pub unsafe extern "C" fn SysTick_Handler() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn Default_Handler() {
-    // Handle touch/button wake safely if routed here without custom external table entries.
+pub unsafe extern "C" fn Touch_Handler() {
     gpio_clear_tp_irq();
     IRQ_TOUCH.store(true, Ordering::Release);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Button_Handler() {
+    hal::GPIOA_IRQ_PD.write_volatile((1 << 10) | (1 << 11));
+    IRQ_BTN.store(true, Ordering::Release);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Noop_Handler() {}
+
+#[no_mangle]
+pub unsafe extern "C" fn Default_Handler() {
+    loop {
+        core::arch::asm!("wfi");
+    }
 }
 
 #[panic_handler]
