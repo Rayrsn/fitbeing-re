@@ -47,6 +47,73 @@ pub struct AotEngine {
 unsafe impl Send for AotEngine {}
 
 impl AotEngine {
+    /// Builds (or loads cached) pure-Rust AOT module spanning multiple code regions (e.g. Flash
+    /// XIP + live SRAM `.ramfunc`).
+    pub fn build_multi_cached(
+        regions: &[(u32, u32, &[u8])],
+        entry_pcs: &[u32],
+        hook_pcs: &BTreeSet<u32>,
+        return_sentinel: u32,
+        cache_tag: &str,
+        fixed_name: Option<&str>,
+    ) -> Option<Self> {
+        let (insns, funcs) = super::emit::discover_cfg_multi(regions, entry_pcs);
+        if insns.is_empty() {
+            return None;
+        }
+        let dir = PathBuf::from("/tmp/opencode");
+        let _ = std::fs::create_dir_all(&dir);
+        let (rs_path, so_path) = if let Some(name) = fixed_name {
+            (dir.join(format!("{name}.rs")), dir.join(format!("{name}.so")))
+        } else {
+            let hash = crc32fast::hash(
+                format!(
+                    "{cache_tag}:{}:{}:{:x}",
+                    insns.len(),
+                    hook_pcs.len(),
+                    return_sentinel
+                )
+                .as_bytes(),
+            );
+            (
+                dir.join(format!("krono_aot_{cache_tag}_{hash:08x}.rs")),
+                dir.join(format!("libkrono_aot_{cache_tag}_{hash:08x}.so")),
+            )
+        };
+        if !so_path.exists() {
+            let src = emit_rust_module_with_hooks(&insns, hook_pcs, return_sentinel);
+            std::fs::write(&rs_path, &src).ok()?;
+            eprintln!(
+                "[AOT-BUILD] compiling {} funcs / {} insns / {} lines -> {}",
+                funcs.len(),
+                insns.len(),
+                src.lines().count(),
+                so_path.display()
+            );
+            let status = Command::new("rustc")
+                .args([
+                    "--edition=2021",
+                    "--crate-type=cdylib",
+                    "-C",
+                    "opt-level=1",
+                    "-C",
+                    "codegen-units=16",
+                    rs_path.to_str()?,
+                    "-o",
+                    so_path.to_str()?,
+                ])
+                .status()
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+        }
+        let mut engine = Self::load_so(&so_path)?;
+        engine.lifted_insns = insns.len();
+        engine.lifted_funcs = funcs.len();
+        Some(engine)
+    }
+
     /// Builds (or loads cached) pure-Rust AOT module for the given `entry_pcs` and `hook_pcs`.
     pub fn build_cached(
         xip: &[u8],

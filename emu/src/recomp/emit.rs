@@ -11,13 +11,9 @@ use super::thumb::{decode, AluOp, Insn, InsnKind, MemSize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
-/// Recursively decodes reachable instructions from `entry_pcs` within `[text_start, text_end)`.
-/// Stops at terminators, indirect branches (unless `extra_targets` supplies them), and unknown
-/// opcodes — never walks blindly into inline literal pools.
-pub fn discover_cfg(
-    flash: &[u8],
-    flash_base: u32,
-    text_end: u32,
+/// Multi-region CFG discovery (e.g., Flash XIP + live SRAM `.ramfunc`).
+pub fn discover_cfg_multi(
+    regions: &[(u32, u32, &[u8])],
     entry_pcs: &[u32],
 ) -> (BTreeMap<u32, Insn>, BTreeSet<u32>) {
     let mut insns: BTreeMap<u32, Insn> = BTreeMap::new();
@@ -26,24 +22,30 @@ pub fn discover_cfg(
     let mut visited: BTreeSet<u32> = BTreeSet::new();
     let mut entry_cmp: BTreeMap<u32, (u8, u32)> = BTreeMap::new();
 
+    let in_regions = |addr: u32| -> bool {
+        regions.iter().any(|&(base, end, _)| addr >= base && addr < end)
+    };
+    let read_slice = |addr: u32| -> Option<&[u8]> {
+        for &(base, end, data) in regions {
+            if addr >= base && addr < end {
+                let off = (addr - base) as usize;
+                if off < data.len() {
+                    return Some(&data[off..data.len().min(off + 4)]);
+                }
+            }
+        }
+        None
+    };
+
     for &ep in entry_pcs {
         let addr = ep & !1;
-        funcs.insert(addr);
-        if visited.insert(addr) {
-            queue.push_back(addr);
+        if in_regions(addr) {
+            funcs.insert(addr);
+            if visited.insert(addr) {
+                queue.push_back(addr);
+            }
         }
     }
-
-    let read_slice = |addr: u32| -> Option<&[u8]> {
-        if addr < flash_base || addr >= text_end {
-            return None;
-        }
-        let off = (addr - flash_base) as usize;
-        if off >= flash.len() {
-            return None;
-        }
-        Some(&flash[off..flash.len().min(off + 4)])
-    };
 
     while let Some(pc) = queue.pop_front() {
         let mut cur = pc;
@@ -62,7 +64,6 @@ pub fn discover_cfg(
             let next = cur.wrapping_add(insn.len as u32);
             insns.insert(cur, insn);
 
-            // Handle IT block instruction counting so conditional branches inside IT don't terminate!
             let in_it = it_rem > 0;
             if let InsnKind::It { mask, .. } = insn.kind {
                 it_rem = if (mask & 0x1) != 0 {
@@ -84,7 +85,7 @@ pub fn discover_cfg(
             let mut stop = false;
             match insn.kind {
                 InsnKind::B { target } => {
-                    if target >= flash_base && target < text_end && visited.insert(target) {
+                    if in_regions(target) && visited.insert(target) {
                         queue.push_back(target);
                     }
                     if !in_it {
@@ -95,12 +96,12 @@ pub fn discover_cfg(
                     if let Some(cmp_b) = prev_cmp_imm {
                         entry_cmp.entry(target).or_insert(cmp_b);
                     }
-                    if target >= flash_base && target < text_end && visited.insert(target) {
+                    if in_regions(target) && visited.insert(target) {
                         queue.push_back(target);
                     }
                 }
                 InsnKind::Bl { target } => {
-                    if target >= flash_base && target < text_end {
+                    if in_regions(target) {
                         funcs.insert(target);
                         if visited.insert(target) {
                             queue.push_back(target);
@@ -122,9 +123,14 @@ pub fn discover_cfg(
                         stop = true;
                     }
                 }
+                InsnKind::LoadImm { rt: 15, .. }
+                | InsnKind::LoadReg { rt: 15, .. }
+                | InsnKind::LdrLit { rt: 15, .. } => {
+                    if !in_it {
+                        stop = true;
+                    }
+                }
                 InsnKind::TableBranch { halfword, rn, rm } => {
-                    // Use the preceding `cmp rm, #N` bound when available so we never read past
-                    // the end of a `tbb`/`tbh` table into code bytes.
                     if rn == 15 {
                         let base = next;
                         let max_cases = match prev_cmp_imm {
@@ -148,7 +154,7 @@ pub fn discover_cfg(
                                 break;
                             };
                             let tgt = base.wrapping_add(entry * 2);
-                            if tgt >= base && tgt < base.wrapping_add(0x400) && tgt < text_end {
+                            if tgt >= base && tgt < base.wrapping_add(0x400) && in_regions(tgt) {
                                 if visited.insert(tgt) {
                                     queue.push_back(tgt);
                                 }
@@ -175,6 +181,18 @@ pub fn discover_cfg(
     }
 
     (insns, funcs)
+}
+
+/// Recursively decodes reachable instructions from `entry_pcs` within `[text_start, text_end)`.
+/// Stops at terminators, indirect branches (unless `extra_targets` supplies them), and unknown
+/// opcodes — never walks blindly into inline literal pools.
+pub fn discover_cfg(
+    flash: &[u8],
+    flash_base: u32,
+    text_end: u32,
+    entry_pcs: &[u32],
+) -> (BTreeMap<u32, Insn>, BTreeSet<u32>) {
+    discover_cfg_multi(&[(flash_base, text_end, flash)], entry_pcs)
 }
 
 /// Emits a self-contained Rust source file with a `#[no_mangle] pub extern "C" fn krono_recomp_run(cpu: &mut CpuState) -> u32`.
@@ -279,14 +297,9 @@ fn shift_c(val: u32, ty: u8, n: u32, cin: u32) -> (u32, u32) {
     }
 }
 
-#[inline(always)]
-fn resolve_ro(cpu: &CpuState, addr: u32, len: u32) -> Option<*const u8> {
-    if addr >= SRAM_BASE && addr.wrapping_sub(SRAM_BASE).saturating_add(len) <= SRAM_SIZE {
-        return Some(unsafe { cpu.sram.add((addr - SRAM_BASE) as usize) });
-    }
-    if addr >= PSRAM_BASE && addr.wrapping_sub(PSRAM_BASE).saturating_add(len) <= PSRAM_SIZE {
-        return Some(unsafe { cpu.psram.add((addr - PSRAM_BASE) as usize) });
-    }
+#[cold]
+#[inline(never)]
+fn resolve_ro_slow(cpu: &CpuState, addr: u32, len: u32) -> Option<*const u8> {
     if addr >= FLASH_BASE && (addr.wrapping_sub(FLASH_BASE) as usize).checked_add(len as usize).is_some_and(|e| e <= cpu.flash_len) {
         return Some(unsafe { cpu.flash.add((addr - FLASH_BASE) as usize) });
     }
@@ -297,12 +310,27 @@ fn resolve_ro(cpu: &CpuState, addr: u32, len: u32) -> Option<*const u8> {
 }
 
 #[inline(always)]
-fn resolve_rw(cpu: &CpuState, addr: u32, len: u32) -> Option<*mut u8> {
-    if addr >= SRAM_BASE && addr.wrapping_sub(SRAM_BASE).saturating_add(len) <= SRAM_SIZE {
-        return Some(unsafe { cpu.sram.add((addr - SRAM_BASE) as usize) });
+fn resolve_ro(cpu: &CpuState, addr: u32, len: u32) -> Option<*const u8> {
+    let ps = addr.wrapping_sub(PSRAM_BASE);
+    if ps.saturating_add(len) <= PSRAM_SIZE {
+        return Some(unsafe { cpu.psram.add(ps as usize) });
     }
-    if addr >= PSRAM_BASE && addr.wrapping_sub(PSRAM_BASE).saturating_add(len) <= PSRAM_SIZE {
-        return Some(unsafe { cpu.psram.add((addr - PSRAM_BASE) as usize) });
+    let sr = addr.wrapping_sub(SRAM_BASE);
+    if sr.saturating_add(len) <= SRAM_SIZE {
+        return Some(unsafe { cpu.sram.add(sr as usize) });
+    }
+    resolve_ro_slow(cpu, addr, len)
+}
+
+#[inline(always)]
+fn resolve_rw(cpu: &CpuState, addr: u32, len: u32) -> Option<*mut u8> {
+    let ps = addr.wrapping_sub(PSRAM_BASE);
+    if ps.saturating_add(len) <= PSRAM_SIZE {
+        return Some(unsafe { cpu.psram.add(ps as usize) });
+    }
+    let sr = addr.wrapping_sub(SRAM_BASE);
+    if sr.saturating_add(len) <= SRAM_SIZE {
+        return Some(unsafe { cpu.sram.add(sr as usize) });
     }
     None
 }
@@ -357,6 +385,11 @@ r#"    loop {
                 | InsnKind::It { .. }
                 | InsnKind::Wfi
                 | InsnKind::Svc { .. }
+                | InsnKind::Msr { .. }
+                | InsnKind::Cps { .. }
+                | InsnKind::LoadImm { rt: 15, .. }
+                | InsnKind::LoadReg { rt: 15, .. }
+                | InsnKind::LdrLit { rt: 15, .. }
         ) || matches!(insn.kind, InsnKind::Pop { regs } | InsnKind::Ldm { regs, .. } if (regs & (1 << 15)) != 0);
         match insn.kind {
             InsnKind::B { target }
@@ -456,6 +489,11 @@ r#"            _ => {
                         | InsnKind::TableBranch { .. }
                         | InsnKind::Wfi
                         | InsnKind::Svc { .. }
+                        | InsnKind::Msr { .. }
+                        | InsnKind::Cps { .. }
+                        | InsnKind::LoadImm { rt: 15, .. }
+                        | InsnKind::LoadReg { rt: 15, .. }
+                        | InsnKind::LdrLit { rt: 15, .. }
                 ) || matches!(insn.kind, InsnKind::Pop { regs } | InsnKind::Ldm { regs, .. } if (regs & (1 << 15)) != 0);
 
                 if !it_queue.is_empty() {
@@ -463,7 +501,15 @@ r#"            _ => {
                     continue;
                 }
                 if is_term {
-                    if in_it || matches!(insn.kind, InsnKind::BCond { .. } | InsnKind::Cbz { .. }) {
+                    if in_it
+                        || matches!(
+                            insn.kind,
+                            InsnKind::BCond { .. }
+                                | InsnKind::Cbz { .. }
+                                | InsnKind::Msr { .. }
+                                | InsnKind::Cps { .. }
+                        )
+                    {
                         let _ = writeln!(out, "                cpu.steps += {bb_steps}; pc = 0x{next:08x};");
                     }
                     break;
@@ -637,6 +683,9 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
             if wback && rt != rn {
                 let _ = writeln!(out, "{pfx}cpu.r[{rn}] = _off;");
             }
+            if rt == 15 {
+                out.push_str(&ret_pc("cpu.r[15]"));
+            }
         }
         InsnKind::StoreImm { size, rt, rn, imm, index, wback } => {
             let base = read_reg(rn);
@@ -650,6 +699,9 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
         InsnKind::LoadReg { size, rt, rn, rm, shift } => {
             let _ = writeln!(out, "{pfx}let _a = cpu.r[{rn}].wrapping_add(cpu.r[{rm}] << {shift});");
             emit_load(out, pfx, size, rt, "_a", &bail);
+            if rt == 15 {
+                out.push_str(&ret_pc("cpu.r[15]"));
+            }
         }
         InsnKind::StoreReg { size, rt, rn, rm, shift } => {
             let _ = writeln!(out, "{pfx}let _a = cpu.r[{rn}].wrapping_add(cpu.r[{rm}] << {shift});");
@@ -657,6 +709,9 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
         }
         InsnKind::LdrLit { rt, target, size } => {
             emit_load(out, pfx, size, rt, &format!("0x{target:08x}u32"), &bail);
+            if rt == 15 {
+                out.push_str(&ret_pc("cpu.r[15]"));
+            }
         }
         InsnKind::Ldrd { rt, rt2, rn, imm, index, wback } => {
             let base = read_reg(rn);

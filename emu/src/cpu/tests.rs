@@ -1384,9 +1384,13 @@ use super::*;
         // Use the already-compiled `libkrono_aot_v106_traced_v2_242aaf9b.so` if present for instant runs.
         // Set `KRONO_BUILD_AOT=1` on a fresh machine to compile the 2,575-function module.
         let t_build = std::time::Instant::now();
-        let cached_so = Path::new("/tmp/opencode/libkrono_aot_v106_traced_v2_242aaf9b.so");
+        let cached_so = Path::new("/tmp/opencode/libkrono_aot_v106_full.so");
+        let fallback_so = Path::new("/tmp/opencode/libkrono_aot_v106_traced_v2_242aaf9b.so");
         let aot = if cached_so.exists() {
             crate::recomp::runtime::AotEngine::load_so(cached_so)
+                .expect("load full v106 AOT engine")
+        } else if fallback_so.exists() {
+            crate::recomp::runtime::AotEngine::load_so(fallback_so)
                 .expect("load cached v2 AOT engine")
         } else if std::env::var_os("KRONO_BUILD_AOT").is_some() {
             crate::recomp::runtime::AotEngine::build_cached(
@@ -1430,6 +1434,160 @@ use super::*;
         let top_vid = s.topmost_view_id();
         eprintln!("[AOT-LIVE] go_home ON={dt_home:.1}ms top_vid={top_vid:?}");
         assert_eq!(top_vid, Some(59), "expected view 59 after AOT go_home");
+    }
+
+    #[test]
+    #[ignore]
+    fn trace_v106_aot_pcs() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start = s.idle_wfi_hits;
+            let mut last = start;
+            for _ in 0..(ms * 10 + 500) {
+                if s.idle_wfi_hits >= start + ms || s.stop_reason.is_some() {
+                    break;
+                }
+                let _ = s.step_n(200_000);
+                if s.idle_wfi_hits >= last + 16 {
+                    last = s.idle_wfi_hits;
+                    let _ = s.tick_ui_vsync();
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+        let mut all_pcs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let harvest = |s: &mut EmulatorSession, set: &mut std::collections::BTreeSet<u32>| {
+            for &pc in s.hook_state.borrow().pc_hits.keys() {
+                if (0x1000_0200..0x101c_0000).contains(&pc)
+                    || (0x2ff6_0000..0x2ff6_2000).contains(&pc)
+                {
+                    set.insert(pc as u32);
+                }
+            }
+            s.hook_state.borrow_mut().pc_hits.clear();
+        };
+        harvest(&mut s, &mut all_pcs);
+        run_ms(&mut s, 600);
+        harvest(&mut s, &mut all_pcs);
+        // Watchface tick
+        let _ = s.tick_watchface(1000);
+        harvest(&mut s, &mut all_pcs);
+        // Open apps_view + scroll
+        assert!(s.press_crown_button(true));
+        run_ms(&mut s, 600);
+        for _ in 0..3 {
+            let _ = s.inject_crown_and_pump(12, true);
+            run_ms(&mut s, 100);
+        }
+        harvest(&mut s, &mut all_pcs);
+        // Open sport_list_view + scroll
+        assert!(s.press_side_button());
+        run_ms(&mut s, 600);
+        for _ in 0..3 {
+            let _ = s.inject_crown_and_pump(12, true);
+            run_ms(&mut s, 100);
+        }
+        harvest(&mut s, &mut all_pcs);
+        // go_home -> view 59 carousel rebuild
+        assert!(s.press_crown_button(false));
+        run_ms(&mut s, 400);
+        harvest(&mut s, &mut all_pcs);
+        // Notification swipe open + close
+        let _ = s.inject_touch_and_pump(233, 410, true);
+        let _ = s.inject_touch_and_pump(233, 240, true);
+        let _ = s.inject_touch_and_pump(233, 120, false);
+        run_ms(&mut s, 300);
+        harvest(&mut s, &mut all_pcs);
+
+        // Dump live .ramfunc (0x2ff6_0000..0x2ff6_2000) and unique PCs.
+        let mut ramfunc = vec![0u8; 0x2000];
+        s._shared_bus.mem_read(0x2ff6_0000, &mut ramfunc);
+        std::fs::write("/tmp/opencode/ramfunc_v106.bin", &ramfunc).expect("write ramfunc");
+        let flash_cnt = all_pcs.iter().filter(|&&p| p < 0x2000_0000).count();
+        let ram_cnt = all_pcs.len() - flash_cnt;
+        let text: String = all_pcs.iter().map(|p| format!("0x{p:08x}\n")).collect();
+        std::fs::write("/tmp/opencode/v106_aot_pcs.txt", text).expect("write pcs");
+        eprintln!("[TRACE] saved {} unique PCs ({flash_cnt} flash, {ram_cnt} ramfunc)", all_pcs.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn build_v106_full_aot() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let pcs_path = Path::new("/tmp/opencode/v106_aot_pcs.txt");
+        let ram_path = Path::new("/tmp/opencode/ramfunc_v106.bin");
+        if !ota_path.exists() || !pcs_path.exists() || !ram_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load v1.0.6 ota");
+        let xip = ota.zephyr_xip_bytes();
+        let ram = std::fs::read(ram_path).expect("read ramfunc");
+        let p = super::profile::FirmwareProfile::detect(xip);
+        let mut entries: Vec<u32> = std::fs::read_to_string(pcs_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| u32::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        // Explicit hot indirect targets & IRQ trampolines seen in Phase 2 profiling.
+        entries.extend([
+            0x1005_9f4c, 0x1016_a6e0, 0x100a_91c4, 0x1014_10a6, 0x1013_fce8,
+            0x1019_a7a4, 0x2ff6_15d6, 0x2ff6_0906, 0x1008_1030, 0x1007_da10,
+            0x100f_4510, 0x100d_2100, 0x100e_0f48, 0x100f_3174, 0x1001_1d64,
+        ]);
+        let mut hooks = std::collections::BTreeSet::new();
+        for opt in [
+            p.sw_lz4_addr,
+            p.sw_memcpy_addr,
+            p.k_thread_priority_set_addr,
+            p.gui_thread_check_addr,
+            p.ble_is_connected_addr,
+            p.bind_is_bound_call,
+            p.surface_get_draw_buf_hook,
+            p.plate_dial_ctx_hook,
+            p.res_file_check_ret,
+        ] {
+            if let Some(a) = opt {
+                hooks.insert((a & !1) as u32);
+            }
+        }
+        // Remove old fixed file so we always build fresh with latest emitter.
+        let _ = std::fs::remove_file("/tmp/opencode/libkrono_aot_v106_full.so");
+        let t0 = std::time::Instant::now();
+        let aot = crate::recomp::runtime::AotEngine::build_multi_cached(
+            &[
+                (FLASH_BASE as u32, (FLASH_BASE + 0x001c_0000) as u32, xip),
+                (0x2ff6_0000, 0x2ff6_2000, &ram),
+            ],
+            &entries,
+            &hooks,
+            super::RETURN_SENTINEL as u32,
+            "v106_full",
+            Some("libkrono_aot_v106_full"),
+        )
+        .expect("build v106 full AOT");
+        eprintln!(
+            "[AOT-FULL] built {} funcs / {} insns in {:.1}s",
+            aot.lifted_funcs,
+            aot.lifted_insns,
+            t0.elapsed().as_secs_f64()
+        );
     }
 
     #[test]
