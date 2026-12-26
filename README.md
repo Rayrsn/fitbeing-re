@@ -8,6 +8,7 @@ Research notes and read-only tooling documenting the **FitBeing 2.8.15** (`com.w
 
 | Document | Contents |
 |----------|----------|
+| [docs/PROGRESS.md](docs/PROGRESS.md) | **Detailed progress & remaining work report** (~84.2% done / ~15.8% left) with subsystem bars, Mermaid charts, NOR map, and AOT speedup trajectory |
 | [docs/STORY.md](docs/STORY.md) | **Documentary research chronicle** from APK decompilation → BLE protocol → flash dumper → `krono-emu`, with real firmware screenshots |
 | [notes/findings.md](notes/findings.md) | Initial APK inventory, framework markers, and investigation checklist |
 | [notes/protocol_architecture.md](notes/protocol_architecture.md) | Dart 3.9.2 AOT snapshot details, 159 `creek_blue_manage` modules, 82 `.pb.dart` + 4 `.pbenum.dart` protobuf modules, 179 cloud network files |
