@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + thumbv7em-none-eabihf + llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: llvm-tools-preview
+
+      - name: Install LLVM objcopy & Unicorn build deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm cmake ninja-build pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      - name: Build krono-emu (release, zero warnings check)
+        run: RUSTFLAGS="-D warnings" cargo build --release --manifest-path emu/Cargo.toml
+
+      - name: Run krono-os end-to-end build, WFI soak & touch IRQ regression gate
+        run: ./scripts/run_os.sh --test
+
+      - name: Run krono-emu test suite
+        run: cargo test --release --manifest-path emu/Cargo.toml

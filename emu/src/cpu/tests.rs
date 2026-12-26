@@ -2334,6 +2334,11 @@ use super::*;
     fn custom_os_survives_wfi_idle_and_handles_touch_irq() {
         let ota_path = Path::new("/tmp/opencode/krono_os.ota");
         if !ota_path.is_file() {
+            assert!(
+                std::env::var_os("KRONO_REQUIRE_CUSTOM_OS").is_none(),
+                "KRONO_REQUIRE_CUSTOM_OS=1 but {} is missing — run ./scripts/run_os.sh --test",
+                ota_path.display()
+            );
             return;
         }
         let ota = OtaImage::from_file(ota_path).expect("load krono_os.ota");

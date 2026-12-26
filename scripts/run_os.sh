@@ -45,11 +45,14 @@ case "$MODE" in
   --recomp)
     "$EMU" recomp "$OTA" --name libkrono_aot_krono_os
     ;;
+  --test)
+    KRONO_REQUIRE_CUSTOM_OS=1 cargo test --release --manifest-path "$ROOT/emu/Cargo.toml" custom_os_survives_wfi_idle_and_handles_touch_irq -- --nocapture
+    ;;
   ui|--ui)
     "$EMU" ui "$OTA"
     ;;
   *)
-    echo "Unknown mode: $MODE (expected: ui | --dump [png] | --gdb [port] | --recomp)" >&2
+    echo "Unknown mode: $MODE (expected: ui | --dump [png] | --gdb [port] | --recomp | --test)" >&2
     exit 2
     ;;
 esac
