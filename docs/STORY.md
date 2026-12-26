@@ -309,6 +309,7 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `2d08449` | Added `VGLite` linear gradient fill & RGB565/ARGB8888 source-buffer blit (`0x0a1d..0x0a1f`, `11/11` tests), updating overall progress to **`~88.7%` done / `~11.3%` left** |
 | 2026-12-26 | `985ed63` | Added `VGLite` radial gradient fill (`8fdc66c`, `12/12` tests) and live `DAC_0` PCM count + `Export WAV` button in desktop UI (`985ed63`), updating overall progress to **`~89.3%` done / `~10.7%` left** |
 | 2026-12-26 | `734cef5` | Wired linear & radial gradients into `VGLite` `DRAW` via `STATE` keys `0x0a20..=0x0a26` (`13/13` tests). Experiment confirmed pure-Rust hardware IRQ dispatch (`DE`/`SDMA2`/`LCDC`) requires real `CpuState.ipsr` (`emit.rs:977` currently hardcodes `MRS IPSR = 0`) |
+| 2026-12-26 | `03d2919` | Added `CpuState.ipsr`, real `MRS IPSR/IAPSR/xPSR`, `RegisterARM::IPSR` sync, ABI cache hash (`7b77d5d`), and **pure-Rust `DE`/`SDMA2`/`LCDC` IRQ dispatch** (`03d2919`). **`apps_scroll` `16.4 ms` (`96.5%` native, only 59 Unicorn calls!), `go_home` `634.5 ms` (`97.3%` native — `11.63×` faster than `7.38 s`!), `EmuWorker` `CrownButton(home)` `1.17 s` (`76.9 MIPS`), `notif_closed` `0.00 s` (`11.0 FB/s`)!** Overall progress **`~89.9%` done / `~10.1%` left** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
