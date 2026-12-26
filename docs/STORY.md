@@ -209,7 +209,7 @@ Tracing `language_view`'s `lv_roller` setup at `0x1012_d8c2` revealed the answer
 [SNPRINTF] dst=0x2ff87ea8 fmt="%s\n" arg="English"
 [LV-ROLLER] opts_ptr=0x2ff87d18 opts=""
 ```
-The firmware built its 12-language string using **`0x100f0bfc`**, a one-instruction wrapper to Mask ROM slot **`0x0000_7054` (`strcat`)**, which was still unimplemented! Adding `strcat` in [emu/src/rom.rs](../emu/src/rom.rs) immediately loaded all 12 languages and brought the entire screen to life:
+The firmware built its 12-language string using **`0x100f0bfc`**, a one-instruction wrapper to Mask ROM slot **`0x0000_7054` (`strcat`)**, which was still unimplemented! Adding `strcat` in [emu/src/rom/mod.rs](../emu/src/rom/mod.rs) immediately loaded all 12 languages and brought the entire screen to life:
 
 ![Complete unmodified first-boot Language OOBE screen with English and Deutsch](images/06_view76_complete_strcat.png)
 

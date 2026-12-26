@@ -5,7 +5,7 @@ Minimal in-place patch to stock Zeblaze Btalk 3 GPS (`ATS3085S` / HW ID `4058`) 
 - **Patcher:** [scripts/build_flash_dumper_ota.py](../scripts/build_flash_dumper_ota.py)
 - **OTA Flasher:** [scripts/ble_ota_flash.py](../scripts/ble_ota_flash.py)
 - **Receiver:** [scripts/ble_dump_flash.py](../scripts/ble_dump_flash.py)
-- **Emulator tests:** [emu/src/cpu.rs](../emu/src/cpu.rs) (`flash_dump_worker_*`)
+- **Emulator tests:** [emu/src/cpu/tests.rs](../emu/src/cpu/tests.rs) (`flash_dump_worker_*`)
 - **Output (gitignored):** `input/firmware/v1.0.6/cps02_bymm01_v1.0.6_flashdump.ota`
 
 > **Status:** Verified on real Zeblaze Btalk 3 GPS hardware (`F4:4E:FD:A2:F2:6F`). All 13 dumpable partitions (**16,764,928 B / 15.99 MiB**) were dumped with 0 sequence gaps (`fw0_sys` matched the flashed XIP payload bit-for-bit across all 2,095,692 bytes), and stock `cps02_bymm01_v1.0.6_2025102410.ota` was restored afterward.
