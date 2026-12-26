@@ -296,7 +296,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `728c95d` | Decoded `tbb` @ `0x1013_e06a` and implemented Mask ROM `0x70a8` (`sw_blend_argb8565_over_rgb565`, `efb1fcb`); **68/68 tests passing** |
 | 2026-12-26 | `14d2b0d` | Decoded transform `tbb` @ `0x1013_ddf6` and implemented `0x70d4` & `0x70dc` (`a29ec3c`, **25/27** slots); **69/69 tests passing** |
 | 2026-12-26 | `ece6854` | Decoded `lv_img_cf_get_px_size` (`0x100f_57dc`) and completed **27/27 (100%)** referenced `v1.0.6` Mask ROM slots (`b6e3dd6`); **69/69 tests passing** |
-| 2026-12-26 | `dac-pcm-vglite-fill` | Added bounded `DAC_0` PCM sample ring buffer sink (`0x4005_c00c`/`0x4005_c010`, 4,096 words, `0ae3311`) and `VGLite` RGB565 solid-fill execution helper `exec_solid_fill_rgb565` over `SharedBus` |
+| 2026-12-26 | `8efb42a` | Added bounded `DAC_0` PCM ring sink (`0ae3311`) and `VGLite` `exec_solid_fill_rgb565` helper (`156c26a`); **70/70 tests passing** |
+| 2026-12-26 | `vglite-exec-pendsv` | Wired `exec_solid_fill_rgb565` into `execute_vglite_submission` on `DRAW` (`0b827d8`), and added pure-Rust Cortex-M4F `enter_exception_rust` / `handle_exc_return_rust` (`PendSV` + `xPSR[9]` align pad) on `CpuState` (zero ABI break with cached `.so`) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
