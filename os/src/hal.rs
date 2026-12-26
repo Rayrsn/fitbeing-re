@@ -207,7 +207,8 @@ pub unsafe fn uart1_read_byte() -> Option<u8> {
     if (read_volatile(UART1_STA) & 0x10) != 0 {
         None
     } else {
-        Some((read_volatile(UART1_RXDAT) & 0xff) as u8)
+        let b = (read_volatile(UART1_RXDAT) & 0xff) as u8;
+        if b == 0 { None } else { Some(b) }
     }
 }
 
