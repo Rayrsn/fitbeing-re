@@ -57,6 +57,8 @@ const VLC_OP_END: u8 = 0x00;
 const VLC_OP_CLOSE: u8 = 0x01;
 const VLC_OP_MOVE: u8 = 0x02;
 const VLC_OP_LINE: u8 = 0x04;
+const VLC_OP_QUAD: u8 = 0x06;
+const VLC_OP_CUBIC: u8 = 0x08;
 
 /// Parses and executes a VGLite command buffer directly over `SharedBus`, shadowing `STATE`
 /// registers, following nested `CALL`/`RETURN` sub-buffers (max depth 4), and executing
@@ -274,8 +276,31 @@ pub(super) fn inspect_vglite_submission(bus: &SharedBus, cmd_addr: u32, qwords: 
     Some(parse_vglite_cmdbuf(&raw, n))
 }
 
-/// Executes a minimal solid-color RGB565 rectangular fill described by shadowed VGLite
-/// `STATE` registers `(dst_addr, dst_stride, w, h, argb_color)` over `SharedBus`.
+/// Alpha-blends an ARGB8888 color over an RGB565 pixel.
+#[inline]
+fn blend_argb_over_rgb565(dst: u16, color_argb: u32) -> u16 {
+    let a = (color_argb >> 24) & 0xff;
+    if a == 0 {
+        return dst;
+    }
+    let sr = (color_argb >> 16) & 0xff;
+    let sg = (color_argb >> 8) & 0xff;
+    let sb = color_argb & 0xff;
+    if a == 0xff {
+        return (((sr >> 3) << 11) | ((sg >> 2) << 5) | (sb >> 3)) as u16;
+    }
+    let dr = (((dst >> 11) & 0x1f) as u32) * 255 / 31;
+    let dg = (((dst >> 5) & 0x3f) as u32) * 255 / 63;
+    let db = ((dst & 0x1f) as u32) * 255 / 31;
+    let inv = 255 - a;
+    let r = (sr * a + dr * inv + 127) / 255;
+    let g = (sg * a + dg * inv + 127) / 255;
+    let b = (sb * a + db * inv + 127) / 255;
+    (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)) as u16
+}
+
+/// Executes a minimal solid-color RGB565 rectangular fill (with optional alpha-over blending)
+/// described by shadowed VGLite `STATE` registers `(dst_addr, dst_stride, w, h, argb_color)`.
 pub(super) fn exec_solid_fill_rgb565(
     bus: &SharedBus,
     dst_addr: u32,
@@ -287,33 +312,49 @@ pub(super) fn exec_solid_fill_rgb565(
     let width = (w as usize).min(466);
     let height = (h as usize).min(466);
     let stride = dst_stride as usize;
-    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 {
+    let alpha = (color_argb >> 24) & 0xff;
+    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 || alpha == 0 {
         return 0;
     }
-    let r = ((color_argb >> 16) & 0xff) >> 3;
-    let g = ((color_argb >> 8) & 0xff) >> 2;
-    let b = (color_argb & 0xff) >> 3;
-    let px = ((r << 11) | (g << 5) | b) as u16;
-    let mut row = vec![0u8; width * 2];
-    for c in row.chunks_exact_mut(2) {
-        c.copy_from_slice(&px.to_le_bytes());
-    }
     let mut written = 0usize;
-    for y in 0..height {
-        let addr = dst_addr as u64 + (y * stride) as u64;
-        if bus.mem_write(addr, &row) {
-            written += width;
+    if alpha == 0xff {
+        let px = blend_argb_over_rgb565(0, color_argb);
+        let mut row = vec![0u8; width * 2];
+        for c in row.chunks_exact_mut(2) {
+            c.copy_from_slice(&px.to_le_bytes());
+        }
+        for y in 0..height {
+            let addr = dst_addr as u64 + (y * stride) as u64;
+            if bus.mem_write(addr, &row) {
+                written += width;
+            }
+        }
+    } else {
+        for y in 0..height {
+            let addr = dst_addr as u64 + (y * stride) as u64;
+            if let Some(mut row) = bus.mem_read_vec(addr, width * 2) {
+                for c in row.chunks_exact_mut(2) {
+                    let dst = u16::from_le_bytes([c[0], c[1]]);
+                    c.copy_from_slice(&blend_argb_over_rgb565(dst, color_argb).to_le_bytes());
+                }
+                if bus.mem_write(addr, &row) {
+                    written += width;
+                }
+            }
         }
     }
     written
 }
 
-/// Decodes FP32 Vivante `VGLite` path commands (`MOVE_TO`, `LINE_TO`, `CLOSE_PATH`, `END`)
-/// into closed subpaths of `(x, y)` vertices.
+/// Decodes FP32 Vivante `VGLite` path commands (`MOVE_TO`, `LINE_TO`, `QUAD_TO`, `CUBIC_TO`,
+/// `CLOSE_PATH`, `END`) into closed subpaths of `(x, y)` vertices, flattening Bezier curves.
 pub(super) fn decode_vglite_path_fp32(raw: &[u8]) -> Vec<Vec<(f32, f32)>> {
     let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut cur: Vec<(f32, f32)> = Vec::new();
     let mut off = 0usize;
+    let rd_f32 = |buf: &[u8], o: usize| -> f32 {
+        f32::from_le_bytes(buf[o..o + 4].try_into().unwrap())
+    };
     while off + 4 <= raw.len() {
         let op = (u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) & 0xff) as u8;
         off += 4;
@@ -335,19 +376,56 @@ pub(super) fn decode_vglite_path_fp32(raw: &[u8]) -> Vec<Vec<(f32, f32)>> {
                 } else {
                     cur.clear();
                 }
-                let x = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                let y = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                cur.push((rd_f32(raw, off), rd_f32(raw, off + 4)));
                 off += 8;
-                cur.push((x, y));
             }
             VLC_OP_LINE => {
                 if off + 8 > raw.len() {
                     break;
                 }
-                let x = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                let y = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                cur.push((rd_f32(raw, off), rd_f32(raw, off + 4)));
                 off += 8;
-                cur.push((x, y));
+            }
+            VLC_OP_QUAD => {
+                if off + 16 > raw.len() {
+                    break;
+                }
+                let (cx, cy) = (rd_f32(raw, off), rd_f32(raw, off + 4));
+                let (ex, ey) = (rd_f32(raw, off + 8), rd_f32(raw, off + 12));
+                off += 16;
+                let (x0, y0) = cur.last().copied().unwrap_or((ex, ey));
+                const SEGS: usize = 8;
+                for s in 1..=SEGS {
+                    let t = s as f32 / SEGS as f32;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * x0 + 2.0 * mt * t * cx + t * t * ex;
+                    let y = mt * mt * y0 + 2.0 * mt * t * cy + t * t * ey;
+                    cur.push((x, y));
+                }
+            }
+            VLC_OP_CUBIC => {
+                if off + 24 > raw.len() {
+                    break;
+                }
+                let (c1x, c1y) = (rd_f32(raw, off), rd_f32(raw, off + 4));
+                let (c2x, c2y) = (rd_f32(raw, off + 8), rd_f32(raw, off + 12));
+                let (ex, ey) = (rd_f32(raw, off + 16), rd_f32(raw, off + 20));
+                off += 24;
+                let (x0, y0) = cur.last().copied().unwrap_or((ex, ey));
+                const SEGS: usize = 12;
+                for s in 1..=SEGS {
+                    let t = s as f32 / SEGS as f32;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * mt * x0
+                        + 3.0 * mt * mt * t * c1x
+                        + 3.0 * mt * t * t * c2x
+                        + t * t * t * ex;
+                    let y = mt * mt * mt * y0
+                        + 3.0 * mt * mt * t * c1y
+                        + 3.0 * mt * t * t * c2y
+                        + t * t * t * ey;
+                    cur.push((x, y));
+                }
             }
             _ => break,
         }
@@ -358,8 +436,9 @@ pub(super) fn decode_vglite_path_fp32(raw: &[u8]) -> Vec<Vec<(f32, f32)>> {
     subpaths
 }
 
-/// Even-odd scanline polygon rasterizer for decoded FP32 `VGLite` paths into an RGB565
-/// destination buffer over `SharedBus`. Note: curves (`QUAD`/`CUBIC`) and AA are not yet implemented.
+/// Even-odd scanline polygon rasterizer (with optional alpha-over blending) for decoded FP32
+/// `VGLite` paths into an RGB565 destination buffer over `SharedBus`.
+/// Note: anti-aliasing, affine transforms, gradients, and textured blits are not yet implemented.
 pub(super) fn exec_path_fill_rgb565(
     bus: &SharedBus,
     dst_addr: u32,
@@ -372,17 +451,15 @@ pub(super) fn exec_path_fill_rgb565(
     let width = (w as usize).min(466);
     let height = (h as usize).min(466);
     let stride = dst_stride as usize;
-    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 {
+    let alpha = (color_argb >> 24) & 0xff;
+    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 || alpha == 0 {
         return 0;
     }
     let subpaths = decode_vglite_path_fp32(path_raw);
     if subpaths.is_empty() {
         return 0;
     }
-    let r = ((color_argb >> 16) & 0xff) >> 3;
-    let g = ((color_argb >> 8) & 0xff) >> 2;
-    let b = (color_argb & 0xff) >> 3;
-    let px_le = (((r << 11) | (g << 5) | b) as u16).to_le_bytes();
+    let solid_px_le = blend_argb_over_rgb565(0, color_argb).to_le_bytes();
     let mut xs: Vec<f32> = Vec::new();
     let mut written = 0usize;
     for y in 0..height {
@@ -410,13 +487,23 @@ pub(super) fn exec_path_fill_rgb565(
                 continue;
             }
             let span_len = x_end - x_start + 1;
-            let mut span = vec![0u8; span_len * 2];
-            for c in span.chunks_exact_mut(2) {
-                c.copy_from_slice(&px_le);
-            }
             let addr = dst_addr as u64 + (y * stride + x_start * 2) as u64;
-            if bus.mem_write(addr, &span) {
-                written += span_len;
+            if alpha == 0xff {
+                let mut span = vec![0u8; span_len * 2];
+                for c in span.chunks_exact_mut(2) {
+                    c.copy_from_slice(&solid_px_le);
+                }
+                if bus.mem_write(addr, &span) {
+                    written += span_len;
+                }
+            } else if let Some(mut span) = bus.mem_read_vec(addr, span_len * 2) {
+                for c in span.chunks_exact_mut(2) {
+                    let dst = u16::from_le_bytes([c[0], c[1]]);
+                    c.copy_from_slice(&blend_argb_over_rgb565(dst, color_argb).to_le_bytes());
+                }
+                if bus.mem_write(addr, &span) {
+                    written += span_len;
+                }
             }
         }
     }
@@ -602,5 +689,66 @@ mod tests {
         assert_eq!(px(2, 2), 0xf800); // inside body
         assert_eq!(px(7, 7), 0x0000); // outside triangle
         assert_eq!(px(6, 5), 0x0000); // outside triangle
+    }
+
+    #[test]
+    fn decode_and_rasterize_quad_and_cubic_bezier_path() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_2000u32; // 16x16 RGB565 (stride 32)
+        // Build a closed dome with QUAD bowing far right (control point x=18) and CUBIC returning.
+        let mut path = Vec::new();
+        let f = |v: &mut Vec<u8>, val: f32| v.extend_from_slice(&val.to_le_bytes());
+        path.extend_from_slice(&(VLC_OP_MOVE as u32).to_le_bytes());
+        f(&mut path, 0.0); f(&mut path, 0.0);
+        path.extend_from_slice(&(VLC_OP_QUAD as u32).to_le_bytes());
+        f(&mut path, 18.0); f(&mut path, 8.0); f(&mut path, 0.0); f(&mut path, 16.0);
+        path.extend_from_slice(&(VLC_OP_CLOSE as u32).to_le_bytes());
+        path.extend_from_slice(&(VLC_OP_MOVE as u32).to_le_bytes());
+        f(&mut path, 0.0); f(&mut path, 0.0);
+        path.extend_from_slice(&(VLC_OP_CUBIC as u32).to_le_bytes());
+        f(&mut path, 2.0); f(&mut path, 0.0); f(&mut path, 2.0); f(&mut path, 4.0);
+        f(&mut path, 0.0); f(&mut path, 4.0);
+        path.extend_from_slice(&(VLC_OP_CLOSE as u32).to_le_bytes());
+        path.extend_from_slice(&(VLC_OP_END as u32).to_le_bytes());
+
+        let polys = decode_vglite_path_fp32(&path);
+        assert_eq!(polys.len(), 2);
+        assert_eq!(polys[0].len(), 9);  // 1 move + 8 quad segments
+        assert_eq!(polys[1].len(), 13); // 1 move + 12 cubic segments
+
+        // Rasterize just the QUAD dome; (x=7, y=8) must be filled (well inside apex x=9).
+        let quad_end = 4 + 8 + 4 + 16 + 4;
+        let mut quad_only = path[..quad_end].to_vec();
+        quad_only.extend_from_slice(&(VLC_OP_END as u32).to_le_bytes());
+        let px_n = exec_path_fill_rgb565(&bus, fb, 32, 16, 16, 0xff00_ff00, &quad_only);
+        assert!(px_n > 80, "expected curved dome fill, got {px_n}");
+        let mut out = [0u8; 512];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let px = |x: usize, y: usize| -> u16 {
+            let o = y * 32 + x * 2;
+            u16::from_le_bytes([out[o], out[o + 1]])
+        };
+        assert_eq!(px(7, 8), 0x07e0);  // inside bowed QUAD apex
+        assert_eq!(px(15, 0), 0x0000); // outside corner
+    }
+
+    #[test]
+    fn path_fill_alpha_over_blends_semitransparent_red_over_blue() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_2000u32;
+        // Pre-fill 4x4 RGB565 background with pure blue (0x001f).
+        assert_eq!(exec_solid_fill_rgb565(&bus, fb, 8, 4, 4, 0xff00_00ff), 16);
+        // Overlay ~50% alpha red (0x80ff_0000).
+        let wrote = exec_solid_fill_rgb565(&bus, fb, 8, 4, 4, 0x80ff_0000);
+        assert_eq!(wrote, 16);
+        let mut out = [0u8; 2];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let p = u16::from_le_bytes(out);
+        let r = (p >> 11) & 0x1f;
+        let g = (p >> 5) & 0x3f;
+        let b = p & 0x1f;
+        assert!((14..=17).contains(&r), "expected ~half red, got r={r}");
+        assert_eq!(g, 0);
+        assert!((14..=17).contains(&b), "expected ~half blue, got b={b}");
     }
 }
