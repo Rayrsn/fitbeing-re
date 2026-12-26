@@ -193,6 +193,10 @@ impl KronoEmuApp {
                     });
                 }
                 let dac_n = self.worker.snap.dac_pcm_buffered;
+                let mut live_audio = self.worker.snap.live_audio;
+                if ui.checkbox(&mut live_audio, "Live Audio").changed() {
+                    self.worker.send(crate::ui::worker::EmuCmd::SetLiveAudio(live_audio));
+                }
                 if ui
                     .add_enabled(dac_n > 0, egui::Button::new(format!("Export WAV ({dac_n})")))
                     .clicked()

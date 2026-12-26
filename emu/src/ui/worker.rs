@@ -51,6 +51,7 @@ pub(super) struct UiSnapshot {
     pub acpt_entries: Vec<AcptEntry>,
     pub sensors: crate::mmio::SensorState,
     pub dac_pcm_buffered: usize,
+    pub live_audio: bool,
 }
 
 #[derive(Debug)]
@@ -84,6 +85,7 @@ pub(super) enum EmuCmd {
         path: PathBuf,
         sample_rate: u32,
     },
+    SetLiveAudio(bool),
     Shutdown,
 }
 
@@ -131,7 +133,7 @@ impl EmuWorker {
                 let session = match init {
                     Ok(s) => {
                         let init_acpt = s.acpt_entries();
-                        let first = build_snapshot(&s, None, false, skip_oobe, 0.0, 0.0, None, &init_acpt);
+                        let first = build_snapshot(&s, None, false, skip_oobe, 0.0, 0.0, None, &init_acpt, false);
                         let _ = init_tx.send(Ok(first));
                         s
                     }
@@ -192,6 +194,7 @@ fn build_snapshot(
     emu_mips: f32,
     cached_meta: Option<&(Vec<(u64, usize)>, Vec<(u64, usize)>, VirtualFlash)>,
     acpt_entries: &[AcptEntry],
+    live_audio: bool,
 ) -> UiSnapshot {
     let (_fb_addr, fb_seq) = session.fb_info();
     let logs = if session.logs.len() > MAX_LOG_LINES {
@@ -243,6 +246,7 @@ fn build_snapshot(
         acpt_entries: acpt_entries.to_vec(),
         sensors: session.sensor_snapshot(),
         dac_pcm_buffered: session.dac_pcm_buffered(),
+        live_audio,
     }
 }
 
@@ -278,12 +282,19 @@ fn worker_loop(
     let mut emu_mips = 0.0f32;
     let mut last_meta_at = Instant::now() - Duration::from_secs(1);
     let mut cached_meta: Option<(Vec<(u64, usize)>, Vec<(u64, usize)>, VirtualFlash)> = None;
+    let mut audio_sink: Option<std::process::Child> = None;
 
     loop {
         let mut force_snap = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                EmuCmd::Shutdown => return,
+                EmuCmd::Shutdown => {
+                    if let Some(mut child) = audio_sink.take() {
+                        drop(child.stdin.take());
+                        let _ = child.wait();
+                    }
+                    return;
+                }
                 EmuCmd::SetRunning(r) => {
                     session.running = r;
                     force_snap = true;
@@ -401,6 +412,23 @@ fn worker_loop(
                             "[AUDIO] Export failed ({}): {e}",
                             path.display()
                         )),
+                    }
+                    force_snap = true;
+                }
+                EmuCmd::SetLiveAudio(enable) => {
+                    if enable && audio_sink.is_none() {
+                        if let Some((bin, child)) = crate::mmio::MmioState::spawn_host_audio_sink(16_000) {
+                            session.logs.push(format!("[AUDIO] Live streaming enabled via {bin} (16000 Hz)"));
+                            audio_sink = Some(child);
+                        } else {
+                            session.logs.push(String::from("[AUDIO] No host audio player found (pw-cat/paplay/aplay)"));
+                        }
+                    } else if !enable {
+                        if let Some(mut child) = audio_sink.take() {
+                            drop(child.stdin.take());
+                            let _ = child.wait();
+                            session.logs.push(String::from("[AUDIO] Live streaming stopped"));
+                        }
                     }
                     force_snap = true;
                 }
@@ -527,6 +555,17 @@ fn worker_loop(
             false
         };
 
+        if session.dac_pcm_buffered() > 0 {
+            if let Some(ref mut child) = audio_sink {
+                if let Some(ref mut stdin) = child.stdin {
+                    if session.stream_dac_pcm_to_writer(stdin).is_err() {
+                        audio_sink = None;
+                        session.logs.push(String::from("[AUDIO] Live audio pipe closed"));
+                    }
+                }
+            }
+        }
+
         let (fb_addr, fb_seq) = session.fb_info();
         let surf_sig = session.view_surface_signature();
         let fb_changed =
@@ -572,6 +611,7 @@ fn worker_loop(
                 emu_mips,
                 cached_meta.as_ref(),
                 &acpt_entries,
+                audio_sink.is_some(),
             );
             if snap_tx.send(snap).is_err() {
                 return;

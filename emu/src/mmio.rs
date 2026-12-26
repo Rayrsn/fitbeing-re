@@ -225,9 +225,9 @@ impl MmioState {
         Ok(frames)
     }
 
-    /// Attempts to play queued `DAC_0` stereo PCM16LE audio live via `pw-cat`, `paplay`, or `aplay`.
-    /// Returns the name of the host player used and frames streamed.
-    pub fn play_dac_pcm_live(&mut self, sample_rate: u32) -> std::io::Result<(&'static str, usize)> {
+    /// Spawns a persistent host audio player (`pw-cat`/`paplay`/`aplay`) accepting raw
+    /// stereo 16-bit little-endian PCM on stdin for continuous live streaming.
+    pub fn spawn_host_audio_sink(sample_rate: u32) -> Option<(&'static str, std::process::Child)> {
         use std::process::{Command, Stdio};
         let candidates: [(&'static str, Vec<String>); 3] = [
             (
@@ -266,20 +266,29 @@ impl MmioState {
             ),
         ];
         for (bin, args) in &candidates {
-            if let Ok(mut child) = Command::new(bin)
+            if let Ok(child) = Command::new(bin)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
             {
-                let mut frames = 0usize;
-                if let Some(mut stdin) = child.stdin.take() {
-                    frames = self.stream_dac_pcm_to_writer(&mut stdin)?;
-                }
-                let _ = child.wait();
-                return Ok((bin, frames));
+                return Some((bin, child));
             }
+        }
+        None
+    }
+
+    /// Attempts to play queued `DAC_0` stereo PCM16LE audio live via `pw-cat`, `paplay`, or `aplay`.
+    /// Returns the name of the host player used and frames streamed.
+    pub fn play_dac_pcm_live(&mut self, sample_rate: u32) -> std::io::Result<(&'static str, usize)> {
+        if let Some((bin, mut child)) = Self::spawn_host_audio_sink(sample_rate) {
+            let mut frames = 0usize;
+            if let Some(mut stdin) = child.stdin.take() {
+                frames = self.stream_dac_pcm_to_writer(&mut stdin)?;
+            }
+            let _ = child.wait();
+            return Ok((bin, frames));
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,

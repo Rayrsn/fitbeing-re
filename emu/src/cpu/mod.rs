@@ -1136,6 +1136,10 @@ impl EmulatorSession {
         self.mmio.borrow_mut().drain_dac_pcm_wav_bytes(sample_rate)
     }
 
+    pub fn stream_dac_pcm_to_writer<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<usize> {
+        self.mmio.borrow_mut().stream_dac_pcm_to_writer(w)
+    }
+
     /// Updates the virtual `CST816T` touch state (`I2C_0` @ `0x15`) and raises real hardware
     /// `GPIOB` pin 31 IRQ (`IRQ 37`, `exc 53`), letting unmodified `gpio_acts_isr` -> `0x1008_4c00`
     /// -> async `I2C_0` read -> `0x1012_8899` -> `tp_queue` -> `lv_touch_rb` run natively.
