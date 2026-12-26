@@ -1369,6 +1369,17 @@ impl EmulatorSession {
                                         rc = crate::recomp::cpu::EXIT_RETURN;
                                         break;
                                     }
+                                    if self.aot_cpu.primask == 0
+                                        && self.aot_cpu.basepri == 0
+                                        && (self.mmio.borrow().any_irq_pending()
+                                            || self
+                                                .bt_engine
+                                                .borrow()
+                                                .irq_pending
+                                                .load(std::sync::atomic::Ordering::Acquire))
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                             }
