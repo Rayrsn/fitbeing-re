@@ -282,12 +282,14 @@ impl CpuState {
     /// byte-for-byte without bouncing to Unicorn.
     pub fn enter_exception_rust(&mut self, vtor: u32, exc_num: u32) -> Result<u32, ()> {
         let use_psp = (self.control & 2) != 0;
-        let frame_sp = if use_psp && self.psp != 0 {
-            self.psp
-        } else if !use_psp && self.msp != 0 {
-            self.msp
-        } else {
+        // `self.r[13]` is the live active SP (PSP when CONTROL[1]==1, MSP when 0);
+        // `self.psp`/`self.msp` only hold the *inactive* banked SP during AOT execution.
+        let frame_sp = if self.r[13] != 0 {
             self.r[13]
+        } else if use_psp {
+            self.psp
+        } else {
+            self.msp
         };
         let align_pad = (frame_sp & 4) != 0;
         let new_sp = frame_sp.saturating_sub(32) & !7;

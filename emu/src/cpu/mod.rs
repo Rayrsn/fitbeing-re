@@ -1461,6 +1461,34 @@ impl EmulatorSession {
                                     total_ran += 1;
                                     continue;
                                 }
+                            } else if p.sw_memcpy_addr.is_some() && hpc == 0x1005_9f46 {
+                                // Zephyr `arch_swap` tail right after `str r2, [SCB->ICSR]`:
+                                //   0x10059f46: movs r0, #0
+                                //   0x10059f48: msr  basepri, r0   (unmasks PendSV right here!)
+                                //   0x10059f4c: isb  sy
+                                let mut seq = [0u8; 6];
+                                if self._shared_bus.mem_read(hpc, &mut seq)
+                                    && seq == [0x00, 0x20, 0x80, 0xf3, 0x11, 0x88]
+                                {
+                                    self.aot_cpu.r[0] = 0;
+                                    self.aot_cpu.basepri = 0;
+                                    self.aot_cpu.r[15] = 0x1005_9f4c;
+                                    total_ran += 2;
+                                    if !in_handler_aot
+                                        && self.aot_cpu.primask == 0
+                                        && self.mmio.borrow().pendsv_pending
+                                        && (self.aot_cpu.control & 2) != 0
+                                    {
+                                        let vtor = self.mmio.borrow().vtor as u32;
+                                        self.mmio.borrow_mut().pendsv_pending = false;
+                                        if self.aot_cpu.enter_exception_rust(vtor, 14).is_ok() {
+                                            in_handler_aot = true;
+                                            exc_iters += 1;
+                                            continue;
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         break;
