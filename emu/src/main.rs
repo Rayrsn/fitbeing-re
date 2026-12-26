@@ -103,6 +103,27 @@ enum Commands {
         #[arg(long, default_value = "libkrono_aot_custom")]
         name: String,
     },
+    /// Extract a named ACPT partition (or index) from a 16 MiB SPI NOR image
+    FlashExtract {
+        /// Input 16 MiB NOR image
+        image: PathBuf,
+        /// ACPT partition name (e.g. `res_a`, `nvram_us`, `fw0_rec`) or numeric index
+        part: String,
+        /// Output binary path
+        output: PathBuf,
+    },
+    /// Replace a named ACPT partition in a 16 MiB SPI NOR image (size-checked)
+    FlashReplace {
+        /// 16 MiB NOR image to update in place (or `--output`)
+        image: PathBuf,
+        /// ACPT partition name (e.g. `res_a`, `nvram_us`, `fw0_sys`) or numeric index
+        part: String,
+        /// Replacement binary (padded with `0xff` if smaller than partition size)
+        input: PathBuf,
+        /// Optional separate output image path
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Launch the native desktop GUI showing the virtual watch booting
     Ui {
         /// Path to .ota firmware image
@@ -347,6 +368,62 @@ fn main() -> Result<()> {
                 aot.lifted_funcs,
                 aot.lifted_insns,
                 t0.elapsed().as_secs_f64()
+            );
+        }
+        Commands::FlashExtract { image, part, output } => {
+            let nor = flash::NorFlashImage::from_image_file(&image)
+                .ok_or_else(|| anyhow::anyhow!("failed to read NOR image {}", image.display()))?;
+            let entries = nor.parse_acpt_table();
+            let entry = if let Ok(idx) = part.parse::<usize>() {
+                entries.get(idx)
+            } else {
+                entries.iter().find(|e| e.name == part)
+            }
+            .ok_or_else(|| anyhow::anyhow!("ACPT partition '{part}' not found"))?;
+            let s = entry.offset as usize;
+            let e = (s + entry.size as usize).min(nor.data.len());
+            std::fs::write(&output, &nor.data[s..e])?;
+            println!(
+                "Extracted {} (0x{:08x}..0x{:08x}, {} B, CRC-32=0x{:08x}) -> {}",
+                entry.name,
+                entry.offset,
+                entry.offset + entry.size,
+                e - s,
+                crc32fast::hash(&nor.data[s..e]),
+                output.display()
+            );
+        }
+        Commands::FlashReplace { image, part, input, output } => {
+            let mut nor = flash::NorFlashImage::from_image_file(&image)
+                .ok_or_else(|| anyhow::anyhow!("failed to read NOR image {}", image.display()))?;
+            let entries = nor.parse_acpt_table();
+            let entry = if let Ok(idx) = part.parse::<usize>() {
+                entries.get(idx).cloned()
+            } else {
+                entries.iter().find(|e| e.name == part).cloned()
+            }
+            .ok_or_else(|| anyhow::anyhow!("ACPT partition '{part}' not found"))?;
+            let payload = std::fs::read(&input)?;
+            if payload.len() > entry.size as usize {
+                bail!(
+                    "replacement too large for {} ({} B > {} B)",
+                    entry.name,
+                    payload.len(),
+                    entry.size
+                );
+            }
+            nor.erase(entry.offset, entry.size as usize);
+            nor.write(entry.offset, &payload);
+            let dst = output.unwrap_or(image);
+            nor.save_to_file(&dst)?;
+            println!(
+                "Replaced {} (0x{:08x}, {} B payload / {} B slot, CRC-32=0x{:08x}) -> {}",
+                entry.name,
+                entry.offset,
+                payload.len(),
+                entry.size,
+                crc32fast::hash(&nor.data[entry.offset as usize..(entry.offset + entry.size) as usize]),
+                dst.display()
             );
         }
         Commands::Ui {
