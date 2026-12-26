@@ -290,7 +290,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `7804d0b` | Recovered exact `ATS3085S` `PWM` (`0x4006_0000`, stride `0x100`, 4 ch) & `Audio` (`0x4005_c000`) (`4829cd1`); **63/63 tests passing** |
 | 2026-12-26 | `5cc4363` | Verified `VGLite` `hal_peek`/`hal_poke` register map (`0x4007_0000` soft-reset self-clear, `vglite_cmd_trigger`, `3e76cc9`) |
 | 2026-12-26 | `a2ff013` | Added Vivante `VGLite` 64-bit command-buffer parser (`emu/src/cpu/vglite.rs`, `8d13bc1`); **64/64 tests passing** |
-| 2026-12-26 | `dac0-mmio` | Verified `DAC_0` (`0x4005_c000`, `device @ 0x101a_b320`, driver @ `0x1015_9d3c`: `+0x00` `DIGCTL`, `+0x04` `FIFOCTL`, `+0x08` `STAT`, `+0x130` `ANACTL`) and added `dac_enabled`/`dac_fifo_enabled` tracking in `emu/src/mmio.rs` (`mmio::tests` 13/13 passing) |
+| 2026-12-26 | `60a4ff1` | Verified `DAC_0` (`0x4005_c000`) registers (`c2b2a4f`); **65/65 tests passing** |
+| 2026-12-26 | `vglite-70a0` | Shadowed `VGLite` `STATE` register values & fixed even-count qword skip in `emu/src/cpu/vglite.rs` (`af6165a`), and implemented verified Mask ROM slot `0x0000_70a0` (`sw_blend_a8_over_rgb565`, caller @ `0x1019_8784`, **21/27** referenced `v1.0.6` ROM slots now implemented!) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
