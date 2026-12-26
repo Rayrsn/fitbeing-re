@@ -289,7 +289,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `e7f0c45` | Implemented verified Mask ROM Q30 trig `0x70c0` (`sw_cos30`) + `0x70c4` (`sw_sin30`) (`a269489`, **20/27** slots); **62/62 tests passing** |
 | 2026-12-26 | `7804d0b` | Recovered exact `ATS3085S` `PWM` (`0x4006_0000`, stride `0x100`, 4 ch) & `Audio` (`0x4005_c000`) (`4829cd1`); **63/63 tests passing** |
 | 2026-12-26 | `5cc4363` | Verified `VGLite` `hal_peek`/`hal_poke` register map (`0x4007_0000` soft-reset self-clear, `vglite_cmd_trigger`, `3e76cc9`) |
-| 2026-12-26 | `vglite-parser` | Added Vivante `VGLite` 64-bit command-buffer parser (`emu/src/cpu/vglite.rs`: `END`/`STATE`/`STALL`/`RETURN`/`DRAW`/`CALL`/`WAIT`/`EVENT`) wired directly to `mmio.vglite_cmd_trigger` over `SharedBus` (`8d13bc1`, logging submission summaries in `auto_events`); full suite re-verified |
+| 2026-12-26 | `a2ff013` | Added Vivante `VGLite` 64-bit command-buffer parser (`emu/src/cpu/vglite.rs`, `8d13bc1`); **64/64 tests passing** |
+| 2026-12-26 | `dac0-mmio` | Verified `DAC_0` (`0x4005_c000`, `device @ 0x101a_b320`, driver @ `0x1015_9d3c`: `+0x00` `DIGCTL`, `+0x04` `FIFOCTL`, `+0x08` `STAT`, `+0x130` `ANACTL`) and added `dac_enabled`/`dac_fifo_enabled` tracking in `emu/src/mmio.rs` (`mmio::tests` 13/13 passing) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
