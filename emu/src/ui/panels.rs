@@ -192,6 +192,16 @@ impl KronoEmuApp {
                         sats: 9,
                     });
                 }
+                let dac_n = self.worker.snap.dac_pcm_buffered;
+                if ui
+                    .add_enabled(dac_n > 0, egui::Button::new(format!("Export WAV ({dac_n})")))
+                    .clicked()
+                {
+                    self.worker.send(crate::ui::worker::EmuCmd::ExportDacWav {
+                        path: std::path::PathBuf::from("/tmp/opencode/krono_dac_audio.wav"),
+                        sample_rate: 16_000,
+                    });
+                }
             });
             if changed {
                 self.worker.send(crate::ui::worker::EmuCmd::SetSensors {

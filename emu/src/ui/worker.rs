@@ -49,6 +49,7 @@ pub(super) struct UiSnapshot {
     pub aot_active: bool,
     pub acpt_entries: Vec<AcptEntry>,
     pub sensors: crate::mmio::SensorState,
+    pub dac_pcm_buffered: usize,
 }
 
 #[derive(Debug)]
@@ -77,6 +78,10 @@ pub(super) enum EmuCmd {
         lat_deg: f64,
         lon_deg: f64,
         sats: u8,
+    },
+    ExportDacWav {
+        path: PathBuf,
+        sample_rate: u32,
     },
     Shutdown,
 }
@@ -235,6 +240,7 @@ fn build_snapshot(
         aot_active: session.aot_active(),
         acpt_entries: acpt_entries.to_vec(),
         sensors: session.sensor_snapshot(),
+        dac_pcm_buffered: session.dac_pcm_buffered(),
     }
 }
 
@@ -379,6 +385,21 @@ fn worker_loop(
                 }
                 EmuCmd::PushGps { lat_deg, lon_deg, sats } => {
                     session.push_gps_gga(lat_deg, lon_deg, sats);
+                    force_snap = true;
+                }
+                EmuCmd::ExportDacWav { path, sample_rate } => {
+                    let count = session.dac_pcm_buffered();
+                    let wav = session.drain_dac_wav_bytes(sample_rate);
+                    match std::fs::write(&path, wav) {
+                        Ok(()) => session.logs.push(format!(
+                            "[AUDIO] Exported {count} DAC_0 frames ({sample_rate} Hz) -> {}",
+                            path.display()
+                        )),
+                        Err(e) => session.logs.push(format!(
+                            "[AUDIO] Export failed ({}): {e}",
+                            path.display()
+                        )),
+                    }
                     force_snap = true;
                 }
             }
