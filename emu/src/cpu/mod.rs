@@ -1425,11 +1425,8 @@ impl EmulatorSession {
                                 self.aot_cpu.r[15] = self.aot_cpu.r[14] & !1;
                                 total_ran += 1;
                                 continue;
-                            } else if p.sw_memcpy_addr.is_some()
-                                && hpc == 0x100f_7dae
-                                && (self.aot_cpu.r[1] & !1) == (crate::rom::ROM_STUB_BASE as u32 + 0x40)
-                            {
-                                // Inline Mask ROM `0x7040` (`strlen`) trampoline without Unicorn bounce.
+                            } else if hpc == crate::rom::ROM_STUB_BASE + 0x40 {
+                                // Inline Mask ROM `0x7040` (`strlen`) stub for all callers without Unicorn bounce.
                                 let src = self.aot_cpu.r[0] as u64;
                                 let mut len = 0u32;
                                 let mut b = [0u8; 1];
@@ -1445,34 +1442,24 @@ impl EmulatorSession {
                                 self.aot_cpu.r[15] = self.aot_cpu.r[14] & !1;
                                 total_ran += 1;
                                 continue;
-                            } else if p.sw_memcpy_addr.is_some()
-                                && hpc == 0x1017_fea0
-                                && (self.aot_cpu.r[4] & !1) == (crate::rom::ROM_STUB_BASE as u32 + 0x70)
+                            } else if hpc == crate::rom::ROM_STUB_BASE + 0x34
+                                || hpc == crate::rom::ROM_STUB_BASE + 0x70
                             {
-                                // Inline Mask ROM `0x7070` (`memcpy`) NOR-XIP read wrapper (`0x1017_fe92`).
+                                // Inline Mask ROM `0x7034`/`0x7070` (`memcpy`) stub for all callers without Unicorn bounce.
                                 let dst = self.aot_cpu.r[0] as u64;
                                 let src = self.aot_cpu.r[1] as u64;
-                                let len = self.aot_cpu.r[3] as usize;
-                                let sp = self.aot_cpu.r[13] as u64;
-                                let mut frame = [0u8; 8];
-                                if len <= 4 * 1024 * 1024 && self._shared_bus.mem_read(sp, &mut frame) {
-                                    let copied = if len == 0 {
-                                        true
-                                    } else {
-                                        let mut buf = vec![0u8; len];
-                                        self._shared_bus.mem_read(src, &mut buf)
-                                            && self._shared_bus.mem_write(dst, &buf)
-                                    };
-                                    if copied {
-                                        self.aot_cpu.r[0] = 0;
-                                        self.aot_cpu.r[2] = len as u32;
-                                        self.aot_cpu.r[4] = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-                                        let ret = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-                                        self.aot_cpu.r[13] = (sp as u32).wrapping_add(8);
-                                        self.aot_cpu.r[15] = ret & !1;
-                                        total_ran += 4;
-                                        continue;
-                                    }
+                                let len = (self.aot_cpu.r[2] as usize).min(2 * 1024 * 1024);
+                                let copied = if len == 0 {
+                                    true
+                                } else {
+                                    let mut buf = vec![0u8; len];
+                                    self._shared_bus.mem_read(src, &mut buf)
+                                        && self._shared_bus.mem_write(dst, &buf)
+                                };
+                                if copied {
+                                    self.aot_cpu.r[15] = self.aot_cpu.r[14] & !1;
+                                    total_ran += 1;
+                                    continue;
                                 }
                             }
                         }
