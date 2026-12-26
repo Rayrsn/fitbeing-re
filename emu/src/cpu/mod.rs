@@ -684,6 +684,7 @@ impl EmulatorSession {
             mmio_read: Some(aot_mmio_read),
             mmio_write: Some(aot_mmio_write),
             s: [0; 32],
+            ipsr: 0,
         };
         Ok(Self {
             ota,

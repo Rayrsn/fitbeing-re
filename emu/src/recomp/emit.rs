@@ -250,6 +250,7 @@ pub struct CpuState {
     pub mmio_read: Option<extern "C" fn(*mut core::ffi::c_void, u32, u32, usize, *mut u32) -> u32>,
     pub mmio_write: Option<extern "C" fn(*mut core::ffi::c_void, u32, u32, usize, u32) -> u32>,
     pub s: [u32; 32],
+    pub ipsr: u32,
 }
 
 #[inline(always)]
@@ -973,8 +974,9 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
         InsnKind::Mrs { rd, spec } => {
             match spec {
                 0x00 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = (cpu.n << 31) | (cpu.z << 30) | (cpu.c << 29) | (cpu.v << 28);"); }
-                0x03 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = (cpu.n << 31) | (cpu.z << 30) | (cpu.c << 29) | (cpu.v << 28) | (1 << 24);"); }
-                0x05 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = 0;"); } // IPSR = 0 in thread mode (AotEngine never runs inside an IRQ handler)
+                0x01 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = (cpu.n << 31) | (cpu.z << 30) | (cpu.c << 29) | (cpu.v << 28) | (cpu.ipsr & 0x1ff);"); }
+                0x03 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = (cpu.n << 31) | (cpu.z << 30) | (cpu.c << 29) | (cpu.v << 28) | (1 << 24) | (cpu.ipsr & 0x1ff);"); }
+                0x05 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.ipsr & 0x1ff;"); }
                 0x08 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.msp;"); }
                 0x09 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.psp;"); }
                 0x10 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.primask;"); }

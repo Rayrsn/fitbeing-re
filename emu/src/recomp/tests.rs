@@ -244,6 +244,7 @@ fn recomp_aot_lifts_real_v106_functions_matches_unicorn_and_benchmarks() {
         mmio_read: None,
         mmio_write: None,
         s: [0; 32],
+        ipsr: 0,
     };
 
     // Differentially test lv_style_get_prop_flags, lv_style_prop_get_default, and 0x1005_8d9c across 0..=0x78 + 0xffff!
@@ -387,6 +388,7 @@ fn vpush_vpop_emit_and_round_trip_d8() {
         mmio_read: None,
         mmio_write: None,
         s: [0; 32],
+        ipsr: 0,
     };
     cpu.r[13] = sp_init;
     cpu.r[14] = sentinel | 1;
@@ -442,6 +444,7 @@ fn mid_block_entry_becomes_leader_in_emit() {
         mmio_read: None,
         mmio_write: None,
         s: [0; 32],
+        ipsr: 0,
     };
     cpu.r[14] = sentinel | 1;
     cpu.r[15] = mid;
@@ -493,6 +496,7 @@ fn vstmia_vldmia_msr_psp_and_vmsr_fpscr_emit_and_run() {
         mmio_read: None,
         mmio_write: None,
         s: [0; 32],
+        ipsr: 0,
     };
     cpu.r[0] = SRAM_BASE + 0x0200;
     cpu.r[12] = SRAM_BASE + 0x1400;
@@ -513,4 +517,56 @@ fn vstmia_vldmia_msr_psp_and_vmsr_fpscr_emit_and_run() {
         assert_eq!(u32::from_le_bytes(sram[off..off + 4].try_into().unwrap()), 0xabcd_0000 | k);
         assert_eq!(cpu.s[16 + k as usize], 0xabcd_0000 | k);
     }
+}
+
+#[test]
+fn mrs_ipsr_and_xpsr_reflect_cpu_ipsr() {
+    // mrs r0, ipsr (0xf3ef 0x8005); mrs r1, xpsr (0xf3ef 0x8103); bx lr
+    let code: [u8; 10] = [
+        0xef, 0xf3, 0x05, 0x80,
+        0xef, 0xf3, 0x03, 0x81,
+        0x70, 0x47,
+    ];
+    let base = FLASH_BASE;
+    let sentinel = 0x1fff_f000u32;
+    let hooks = std::collections::BTreeSet::new();
+    let engine = crate::recomp::runtime::AotEngine::build_multi_cached(
+        &[(base, base + code.len() as u32, &code)],
+        &[base],
+        &hooks,
+        sentinel,
+        "mrs_ipsr_test",
+        None,
+    )
+    .expect("compile mrs ipsr snippet");
+
+    let mut sram = vec![0u8; 0x1000];
+    let mut psram = vec![0u8; 0x1000];
+    let mut cpu = CpuState {
+        r: [0; 16],
+        n: 0, z: 1, c: 0, v: 0,
+        primask: 0, basepri: 0, control: 0,
+        msp: SRAM_BASE + 0x800, psp: SRAM_BASE + 0x800,
+        it_state: 0,
+        steps: 0, budget: 100, exit_reason: 0, fault_addr: 0,
+        sram: sram.as_mut_ptr(),
+        psram: psram.as_mut_ptr(),
+        flash: code.as_ptr(),
+        flash_len: code.len(),
+        nor: std::ptr::null(),
+        nor_len: 0,
+        host_ctx: std::ptr::null_mut(),
+        mmio_read: None,
+        mmio_write: None,
+        s: [0; 32],
+        ipsr: 65, // IRQ 49 (de_acts)
+    };
+    cpu.r[14] = sentinel | 1;
+    cpu.r[15] = base;
+
+    let (rc, ran) = engine.run_raw(&mut cpu, 100);
+    assert_eq!(rc, EXIT_RETURN);
+    assert_eq!(ran, 3);
+    assert_eq!(cpu.r[0], 65);
+    assert_eq!(cpu.r[1], (1 << 30) | (1 << 24) | 65);
 }

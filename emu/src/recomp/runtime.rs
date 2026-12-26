@@ -79,10 +79,11 @@ impl AotEngine {
         } else {
             let hash = crc32fast::hash(
                 format!(
-                    "{cache_tag}:{}:{}:{:x}",
+                    "{cache_tag}:{}:{}:{:x}:{}",
                     insns.len(),
                     hook_pcs.len(),
-                    return_sentinel
+                    return_sentinel,
+                    std::mem::size_of::<CpuState>(),
                 )
                 .as_bytes(),
             );
@@ -141,11 +142,12 @@ impl AotEngine {
         }
         let hash = crc32fast::hash(
             format!(
-                "{cache_tag}:{}:{}:{}:{:x}",
+                "{cache_tag}:{}:{}:{}:{:x}:{}",
                 xip.len(),
                 insns.len(),
                 hook_pcs.len(),
-                return_sentinel
+                return_sentinel,
+                std::mem::size_of::<CpuState>(),
             )
             .as_bytes(),
         );
@@ -251,6 +253,7 @@ impl AotEngine {
         cpu.control = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0) as u32;
         cpu.msp = uc.reg_read(RegisterARM::MSP).unwrap_or(0) as u32;
         cpu.psp = uc.reg_read(RegisterARM::PSP).unwrap_or(0) as u32;
+        cpu.ipsr = uc.reg_read(RegisterARM::IPSR).unwrap_or(0) as u32;
     }
 
     /// Syncs `cpu` back to Unicorn once when leaving the persistent native AOT loop.
@@ -271,6 +274,7 @@ impl AotEngine {
         let _ = uc.reg_write(RegisterARM::CPSR, new_cpsr as u64);
         let _ = uc.reg_write(RegisterARM::PRIMASK, cpu.primask as u64);
         let _ = uc.reg_write(RegisterARM::BASEPRI, cpu.basepri as u64);
+        let _ = uc.reg_write(RegisterARM::IPSR, cpu.ipsr as u64);
     }
 
     /// Executes lifted Rust directly with zero Unicorn FFI overhead.
@@ -308,6 +312,7 @@ impl AotEngine {
         cpu.control = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0) as u32;
         cpu.msp = uc.reg_read(RegisterARM::MSP).unwrap_or(0) as u32;
         cpu.psp = uc.reg_read(RegisterARM::PSP).unwrap_or(0) as u32;
+        cpu.ipsr = uc.reg_read(RegisterARM::IPSR).unwrap_or(0) as u32;
         cpu.steps = 0;
         cpu.budget = budget;
         cpu.exit_reason = 0;
@@ -329,6 +334,7 @@ impl AotEngine {
         let _ = uc.reg_write(RegisterARM::CPSR, new_cpsr as u64);
         let _ = uc.reg_write(RegisterARM::PRIMASK, cpu.primask as u64);
         let _ = uc.reg_write(RegisterARM::BASEPRI, cpu.basepri as u64);
+        let _ = uc.reg_write(RegisterARM::IPSR, cpu.ipsr as u64);
         (rc, cpu.steps)
     }
 }

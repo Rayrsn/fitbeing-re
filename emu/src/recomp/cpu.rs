@@ -52,6 +52,8 @@ pub struct CpuState {
     pub mmio_write: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32, usize, u32) -> u32>,
     /// VFP single-precision register bank (`S0..S31`; `D<k>` = `(S<2k+1> << 32) | S<2k>`).
     pub s: [u32; 32],
+    /// Active Cortex-M4F exception number (`IPSR`, 0 in Thread mode, 14 for PendSV, 16+IRQ).
+    pub ipsr: u32,
 }
 
 impl CpuState {
@@ -319,6 +321,7 @@ impl CpuState {
             new_sp
         };
         self.r[14] = if use_psp { 0xffff_fffd } else { 0xffff_fff9 };
+        self.ipsr = exc_num & 0x1ff;
         let handler = self.rd32(vtor.wrapping_add(exc_num * 4))?;
         self.r[15] = handler & !1;
         Ok(handler)
@@ -349,6 +352,7 @@ impl CpuState {
         self.r[14] = lr;
         self.r[15] = ret_pc & !1;
         self.set_apsr(xpsr);
+        self.ipsr = 0;
         if use_psp {
             self.psp = popped_sp;
             self.control |= 2;
@@ -391,6 +395,7 @@ mod tests {
             mmio_read: None,
             mmio_write: None,
             s: [0; 32],
+            ipsr: 0,
         };
         cpu.r[0] = 0xaaaa_1111;
         cpu.r[1] = 0xbbbb_2222;
@@ -405,6 +410,7 @@ mod tests {
         assert_eq!(handler, 0x1000_0401);
         assert_eq!(cpu.r[15], 0x1000_0400);
         assert_eq!(cpu.r[14], 0xffff_fffd);
+        assert_eq!(cpu.ipsr, 14);
         assert_eq!(cpu.control & 2, 0);
         assert_eq!(cpu.r[13], cpu.msp);
         assert_eq!(cpu.psp & 7, 0); // 8-byte aligned exception stack!
@@ -424,6 +430,7 @@ mod tests {
         assert_eq!(cpu.r[14], 0x1000_0201);
         assert_eq!(cpu.psp, SRAM_BASE + 0x1004); // 4-byte align pad restored!
         assert_eq!(cpu.control & 2, 2);
+        assert_eq!(cpu.ipsr, 0);
         assert_eq!((cpu.n, cpu.z, cpu.c, cpu.v), (1, 0, 1, 0));
     }
 }
