@@ -534,6 +534,10 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let _ = uc.reg_write(RegisterARM::R0, q30 as u32 as u64);
             None
         }
+        0x0000_70c8 => {
+            gfx::sw_rotate_point(uc, r0, r1, r2, r3);
+            None
+        }
         0x0000_70d0 => {
             gfx::sw_rotate_matrix_init(uc, r2, r3);
             None
@@ -736,5 +740,27 @@ mod tests {
         assert_eq!(p0, 0x0000); // alpha 0 -> unchanged
         assert!(p1 > 0 && p1 < 0xf800); // alpha 128 -> half red
         assert_eq!(p2, 0xf800); // alpha 255 -> full red
+    }
+
+    #[test]
+    fn rom_sw_rotate_point_rotates_90_degrees_around_pivot() {
+        let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS).unwrap();
+        install_virtual_rom(&mut uc).unwrap();
+        uc.mem_map(0x2ff0_0000, 0x1000, Prot::ALL).unwrap();
+        let ox = 0x2ff0_0100u32;
+        let oy = 0x2ff0_0104u32;
+        let sp = 0x2ff0_0200u32;
+        // Rotate (20, 10) by +90 deg around pivot (10, 10) with scale=256 (1.0), shift=8 -> (10, 20)
+        for (i, w) in [10i32, 10, 900, 256, 256, 8].iter().enumerate() {
+            uc.mem_write((sp + (i * 4) as u32) as u64, &w.to_le_bytes()).unwrap();
+        }
+        uc.reg_write(RegisterARM::SP, sp as u64).unwrap();
+        uc.reg_write(RegisterARM::R0, ox as u64).unwrap();
+        uc.reg_write(RegisterARM::R1, oy as u64).unwrap();
+        uc.reg_write(RegisterARM::R2, 20).unwrap();
+        uc.reg_write(RegisterARM::R3, 10).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xc8);
+        assert_eq!(read_u32_le(&uc, ox as u64) as i32, 10);
+        assert_eq!(read_u32_le(&uc, oy as u64) as i32, 20);
     }
 }

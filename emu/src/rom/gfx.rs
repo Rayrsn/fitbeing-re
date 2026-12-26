@@ -1,6 +1,36 @@
 use super::read_u32_le;
 use unicorn_engine::{RegisterARM, Unicorn};
 
+/// `0x0000_70c8`: `sw_rotate_point(out_x, out_y, x, y, pivot_x, pivot_y, angle_d10, scale_x, scale_y, shift)`
+///
+/// Verified from `v1.0.6` @ `0x1019_9340..0x1019_93f2` (uniform-scale fast path of the 2D
+/// Q30 fixed-point rotation transform).
+pub(super) fn sw_rotate_point(uc: &mut Unicorn<()>, r0: u32, r1: u32, r2: u32, r3: u32) {
+    let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+    let pivot_x = read_u32_le(uc, sp) as i32 as i64;
+    let pivot_y = read_u32_le(uc, sp + 4) as i32 as i64;
+    let angle_d10 = read_u32_le(uc, sp + 8) as i32;
+    let scale_x = read_u32_le(uc, sp + 12) as i32 as i64;
+    let scale_y = read_u32_le(uc, sp + 16) as i32 as i64;
+    let shift = read_u32_le(uc, sp + 20).min(16);
+
+    let dx = ((r2 as i32 as i64) - pivot_x) * scale_x;
+    let dy = ((r3 as i32 as i64) - pivot_y) * scale_y;
+    let rad = (angle_d10 as f64) * std::f64::consts::PI / 1800.0;
+    let cos_q30 = (rad.cos() * (1u64 << 30) as f64).round() as i64;
+    let sin_q30 = (rad.sin() * (1u64 << 30) as f64).round() as i64;
+    let total_shift = 30 + shift;
+    let out_x = (((dx * cos_q30 - dy * sin_q30) >> total_shift) + pivot_x) as i32;
+    let out_y = (((dx * sin_q30 + dy * cos_q30) >> total_shift) + pivot_y) as i32;
+    if r0 != 0 {
+        let _ = uc.mem_write(r0 as u64, &out_x.to_le_bytes());
+    }
+    if r1 != 0 {
+        let _ = uc.mem_write(r1 as u64, &out_y.to_le_bytes());
+    }
+    let _ = uc.reg_write(RegisterARM::R0, 0);
+}
+
 /// `0x0000_70cc`: `sw_transform_area_get_bound(out_x1, out_y1, out_x2, out_y2, x1, y1, x2, y2, pivot_x, pivot_y, angle_decideg, zoom_x, zoom_y, shift)`
 ///
 /// Computes the axis-aligned bounding box of a rectangle scaled by `(zoom_x, zoom_y) / (1 << shift)`
