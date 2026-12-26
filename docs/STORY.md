@@ -297,7 +297,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `14d2b0d` | Decoded transform `tbb` @ `0x1013_ddf6` and implemented `0x70d4` & `0x70dc` (`a29ec3c`, **25/27** slots); **69/69 tests passing** |
 | 2026-12-26 | `ece6854` | Decoded `lv_img_cf_get_px_size` (`0x100f_57dc`) and completed **27/27 (100%)** referenced `v1.0.6` Mask ROM slots (`b6e3dd6`); **69/69 tests passing** |
 | 2026-12-26 | `8efb42a` | Added bounded `DAC_0` PCM ring sink (`0ae3311`) and `VGLite` `exec_solid_fill_rgb565` helper (`156c26a`); **70/70 tests passing** |
-| 2026-12-26 | `vglite-exec-pendsv` | Wired `exec_solid_fill_rgb565` into `execute_vglite_submission` on `DRAW` (`0b827d8`), and added pure-Rust Cortex-M4F `enter_exception_rust` / `handle_exc_return_rust` (`PendSV` + `xPSR[9]` align pad) on `CpuState` (zero ABI break with cached `.so`) |
+| 2026-12-26 | `d90aab7` | Wired `exec_solid_fill_rgb565` into `VGLite` `DRAW` (`0b827d8`) and added pure-Rust `PendSV`/`EXC_RETURN` helpers (`3df17dc`); **72/72 tests passing** |
+| 2026-12-26 | `pendsv-wire` | Wired `enter_exception_rust`/`handle_exc_return_rust` into `call_thumb_fn` and fixed `sync_to_uc` banked-SP order (`CONTROL` before `MSP`/`PSP`/`SP`); kept `0xe000_ed04` deferred in `aot_mmio_write` after reproducing `basepri != 0` `z_pend_curr` spin (`0x1004_33a8`). Measured `apps_scroll` **`35.7 ms` (`89.6%` native)**, `go_home` **`2.00 s` (`79.7%` native)**, and `EmuWorker` **`CrownButton(home)` `2.47 s` (`26.9 MIPS`)** / `apps_view` **`6.2 MIPS, 2.0 FB/s`** / `sport_list_view` **`7.7 MIPS, 1.9 FB/s`** / `notif_closed` **`0.00 s`** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
