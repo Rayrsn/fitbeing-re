@@ -153,8 +153,8 @@ extern "C" fn aot_mmio_write(
     if !(MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&a) && !(SCS_BASE..SCS_BASE + SCS_SIZE).contains(&a) {
         return 0;
     }
-    // Defer SCB->ICSR (`PendSV` / `SysTick` exception trigger) back to Unicorn/take_pending_irq
-    // so Zephyr's context switch executes at the exact instruction boundary.
+    // Defer SCB->ICSR (`PendSV` / `SysTick` exception trigger) to the persistent AOT loop's
+    // `EXIT_MMIO` handler so PendSV fires right after `basepri` clears without 100K-step delay.
     if a == 0xe000_ed04 {
         return 0;
     }
@@ -1276,6 +1276,7 @@ impl EmulatorSession {
                     aot.sync_from_uc(&self.uc, &mut self.aot_cpu, cur_pc);
                     let mut rc;
                     let mut total_ran = 0usize;
+                    let mut in_handler_aot = false;
                     let p = self.hook_state.borrow().profile;
                     let in_thumb = self.hook_state.borrow().in_thumb_call;
                     let sim_pair = self.hook_state.borrow().simulated_pair;
@@ -1293,6 +1294,20 @@ impl EmulatorSession {
                             break;
                         }
                         if rc == crate::recomp::cpu::EXIT_BUDGET {
+                            if self.mmio.borrow().pendsv_pending
+                                && !in_handler_aot
+                                && self.aot_cpu.primask == 0
+                                && self.aot_cpu.basepri == 0
+                                && (self.aot_cpu.control & 2) != 0
+                            {
+                                let vtor = self.mmio.borrow().vtor as u32;
+                                self.mmio.borrow_mut().pendsv_pending = false;
+                                if self.aot_cpu.enter_exception_rust(vtor, 14).is_ok() {
+                                    in_handler_aot = true;
+                                    exc_iters += 1;
+                                    continue;
+                                }
+                            }
                             if self.mmio.borrow().any_irq_pending()
                                 || self
                                     .bt_engine
@@ -1313,16 +1328,30 @@ impl EmulatorSession {
                                 &self.bt_engine,
                             ) {
                                 total_ran += 1;
-                                if self.aot_cpu.primask == 0
+                                if !in_handler_aot
+                                    && self.aot_cpu.primask == 0
                                     && self.aot_cpu.basepri == 0
-                                    && (self.mmio.borrow().any_irq_pending()
+                                {
+                                    if self.mmio.borrow().pendsv_pending
+                                        && (self.aot_cpu.control & 2) != 0
+                                    {
+                                        let vtor = self.mmio.borrow().vtor as u32;
+                                        self.mmio.borrow_mut().pendsv_pending = false;
+                                        if self.aot_cpu.enter_exception_rust(vtor, 14).is_ok() {
+                                            in_handler_aot = true;
+                                            exc_iters += 1;
+                                            continue;
+                                        }
+                                    }
+                                    if self.mmio.borrow().any_irq_pending()
                                         || self
                                             .bt_engine
                                             .borrow()
                                             .irq_pending
-                                            .load(std::sync::atomic::Ordering::Acquire))
-                                {
-                                    break;
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
                                 }
                                 continue;
                             }
@@ -1330,6 +1359,17 @@ impl EmulatorSession {
                         }
                         if rc == crate::recomp::cpu::EXIT_UNLIFTED_PC {
                             let hpc = (self.aot_cpu.r[15] & !1) as u64;
+                            if (hpc & 0xffff_ffe0) == 0xffff_ffe0 {
+                                if let Ok(ret_pc) = self.aot_cpu.handle_exc_return_rust(hpc as u32) {
+                                    in_handler_aot = false;
+                                    exc_iters += 1;
+                                    if (ret_pc & !1) == (RETURN_SENTINEL as u32 & !1) {
+                                        rc = crate::recomp::cpu::EXIT_RETURN;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                             // Handle hottest exact-address hooks inline without syncing back to Unicorn.
                             if Some(hpc) == p.sw_memcpy_addr {
                                 let dst = self.aot_cpu.r[0] as u64;
@@ -1390,6 +1430,7 @@ impl EmulatorSession {
                     }
                     aot_us += _ta.elapsed().as_micros();
                     self.aot_cpu.host_ctx = std::ptr::null_mut();
+                    self.hook_state.borrow_mut().in_handler = in_handler_aot;
                     if total_ran > 0 {
                         aot.sync_to_uc(&mut self.uc, &self.aot_cpu);
                         aot_steps += total_ran;

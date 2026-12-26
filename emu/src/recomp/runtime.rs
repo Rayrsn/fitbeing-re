@@ -221,6 +221,10 @@ impl AotEngine {
 
     /// Syncs `cpu` back to Unicorn once when leaving the persistent native AOT loop.
     pub fn sync_to_uc(&self, uc: &mut Unicorn<()>, cpu: &CpuState) {
+        // Write CONTROL BEFORE MSP/PSP/SP so Unicorn selects the right banked stack pointer!
+        let _ = uc.reg_write(RegisterARM::CONTROL, cpu.control as u64);
+        let _ = uc.reg_write(RegisterARM::MSP, cpu.msp as u64);
+        let _ = uc.reg_write(RegisterARM::PSP, cpu.psp as u64);
         for (i, &reg) in REGS.iter().enumerate() {
             let _ = uc.reg_write(reg, cpu.r[i] as u64);
         }
