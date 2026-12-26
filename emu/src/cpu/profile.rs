@@ -44,6 +44,11 @@ pub(crate) struct FirmwareProfile {
     /// animations (`0x101a_4eb8`), drains `tp_queue` through the gesture manager into
     /// `lv_touch_rb` (`0x1012_9654`), and posts composite frame updates (`0x101a_3bb0`).
     pub ui_vsync_cb_addr: Option<u64>,
+    /// `binding_view` event callback (`0x1008_e9f8` on v1.0.6): `r0 = 1` triggers
+    /// `binding_go_success()` (`0x100a_9d38`), pushing `bind_result_view` (`0x4f` / 79).
+    pub bind_event_cb_addr: Option<u64>,
+    /// `ble_is_connected()` (`0x100f_4fbc` on v1.0.6), overridden to `1` after `simulate_pair()`.
+    pub ble_is_connected_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -363,6 +368,24 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let bind_event_cb_addr = find_unique(
+            xip,
+            &[
+                0x01, 0x28, 0x08, 0xbf, 0x1b, 0xf0, 0x9c, 0xb9, 0x03, 0x28, 0x18, 0xbf, 0x70,
+                0x47, 0x80, 0xb5, 0x67, 0xf0, 0xf2, 0xfc, 0x9a, 0x28, 0x04, 0xd1, 0x67, 0xf0,
+                0xee, 0xfc,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let ble_is_connected_addr = find_unique(
+            xip,
+            &[
+                0x02, 0x48, 0x80, 0x6b, 0x00, 0xb1, 0x00, 0x47, 0x00, 0x20, 0x70, 0x47,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -382,6 +405,8 @@ impl FirmwareProfile {
             plate_dial_ctx_hook,
             rtc_cache_holder_addr,
             ui_vsync_cb_addr,
+            bind_event_cb_addr,
+            ble_is_connected_addr,
         }
     }
 }

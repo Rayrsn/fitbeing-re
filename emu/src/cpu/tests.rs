@@ -759,6 +759,8 @@ use super::*;
         assert_eq!(p.plate_dial_ctx_hook, Some(0x1015_c9e4));
         assert_eq!(p.rtc_cache_holder_addr, Some(0x3800_7dc0));
         assert_eq!(p.ui_vsync_cb_addr, Some(0x1007_da10));
+        assert_eq!(p.bind_event_cb_addr, Some(0x1008_e9f8));
+        assert_eq!(p.ble_is_connected_addr, Some(0x100f_4fbc));
     }
 
     #[test]
@@ -1079,6 +1081,98 @@ use super::*;
         assert!(
             qr_white > 5_000 && qr_black > 5_000 && fitbeing_blue > 200,
             "expected swipe to advance OOBE Page 1 -> Page 2 (QR), got white={qr_white} black={qr_black} blue={fitbeing_blue}"
+        );
+    }
+
+    #[test]
+    fn real_firmware_simulate_pair_advances_oobe_to_bind_result() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut session = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start_wfi = s.idle_wfi_hits;
+            let mut last_pump = start_wfi;
+            let mut iters = 0usize;
+            while s.idle_wfi_hits < start_wfi + ms && iters < ms * 10 + 500 {
+                iters += 1;
+                let _ = s.step_n(200_000);
+                if s.stop_reason.is_some() {
+                    break;
+                }
+                if s.idle_wfi_hits >= last_pump + 16 {
+                    last_pump = s.idle_wfi_hits;
+                    let _ = s.tick_ui_vsync();
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+        let mut tapped = false;
+        for _ in 0..200_000 {
+            if session.total_steps >= 165_000_000 {
+                break;
+            }
+            session.step_n(100_000).expect("step_n ok");
+            if session.stop_reason.is_some() {
+                break;
+            }
+            if !tapped && session.logs.iter().any(|l| l.contains("view 76 layout finished")) {
+                assert!(session.inject_touch_and_pump(233, 400, false));
+                assert!(session.inject_touch_and_pump(233, 400, true));
+                assert!(session.inject_touch_and_pump(233, 400, false));
+                tapped = true;
+                run_ms(&mut session, 600);
+                break;
+            }
+        }
+        assert!(tapped, "expected to reach view 76 and tap Next");
+        // Swipe Page 1 -> Page 2 (appguide_view) -> Page 3 (qrcode_view).
+        for _ in 0..2 {
+            assert!(session.inject_touch_and_pump(380, 233, false));
+            assert!(session.inject_touch_and_pump(380, 233, true));
+            for x in (80u16..=350).rev().step_by(30) {
+                run_ms(&mut session, 16);
+                assert!(session.inject_touch_and_pump(x, 233, true));
+            }
+            run_ms(&mut session, 16);
+            assert!(session.inject_touch_and_pump(80, 233, false));
+            run_ms(&mut session, 650);
+        }
+
+        assert!(session.simulate_pair(), "simulate_pair should succeed");
+        run_ms(&mut session, 1_500);
+        let after = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read framebuffer after simulate_pair");
+        let is_green = |x: usize, y: usize| -> bool {
+            let i = (y * 466 + x) * 4;
+            after[i + 1] > after[i] + 40 && after[i + 1] > after[i + 2] + 40 && after[i + 1] > 120
+        };
+        let is_bright = |x: usize, y: usize| -> bool {
+            let i = (y * 466 + x) * 4;
+            after[i] as u32 + after[i + 1] as u32 + after[i + 2] as u32 > 650
+        };
+        let check_green = (120..280)
+            .flat_map(|y| (160..306).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_green(x, y))
+            .count();
+        let well_done_white = (300..355)
+            .flat_map(|y| (140..326).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_bright(x, y))
+            .count();
+        assert!(session.stop_reason.is_none(), "unexpected stop: {:?}", session.stop_reason);
+        assert!(
+            check_green > 800,
+            "expected green checkmark on bind_result_view, got {check_green}"
+        );
+        assert!(
+            well_done_white > 800,
+            "expected 'Well Done' text on bind_result_view, got {well_done_white}"
         );
     }
 

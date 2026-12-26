@@ -493,6 +493,10 @@ pub(super) fn composite_view_surfaces_rgba(
     let mut entry = [0u8; 0x24];
     for &(surf, data) in &mm.view_surfaces {
         if surf >= 0x40 && uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+            let entry_ptr = u32::from_le_bytes([entry[0x14], entry[0x15], entry[0x16], entry[0x17]]);
+            if !(0x1000_0000..0x1020_0000).contains(&entry_ptr) {
+                continue; // Skip freed/reused view headers whose metadata was overwritten.
+            }
             let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]) as i32;
             let y1 = i16::from_le_bytes([entry[0x1a], entry[0x1b]]) as i32;
             let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]) as i32;

@@ -294,11 +294,11 @@ impl KronoEmuApp {
                             self.session.inject_touch_and_pump(tx, ty, false);
                             self.session.inject_touch_and_pump(tx, ty, true);
                             self.last_touch_xy = Some((tx, ty));
-                            self.last_touch_at = Some(Instant::now());
+                            self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         } else if self.last_touch_xy != Some((tx, ty)) {
                             self.session.inject_touch_and_pump(tx, ty, true);
                             self.last_touch_xy = Some((tx, ty));
-                            self.last_touch_at = Some(Instant::now());
+                            self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         }
                     }
                     if self.screen_press_start.is_none() {
@@ -329,7 +329,7 @@ impl KronoEmuApp {
                         false,
                     );
                     self.last_touch_xy = None;
-                    self.last_touch_at = Some(Instant::now());
+                    self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                 } else if !self.screen_long_fired {
                     let w_start = to_watch(start_pos);
                     let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());

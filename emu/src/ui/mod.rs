@@ -38,7 +38,7 @@ struct KronoEmuApp {
     boot_started_at: Instant,
     display_ready_at: Option<Instant>,
     last_rtc_tick: Option<Instant>,
-    last_touch_at: Option<Instant>,
+    vsync_until: Option<Instant>,
     last_vsync_tick: Option<Instant>,
     last_touch_xy: Option<(u16, u16)>,
     watch_os: WatchOsState,
@@ -79,7 +79,7 @@ impl KronoEmuApp {
             boot_started_at: Instant::now(),
             display_ready_at: None,
             last_rtc_tick: None,
-            last_touch_at: None,
+            vsync_until: None,
             last_vsync_tick: None,
             last_touch_xy: None,
             watch_os: WatchOsState::new(),
@@ -127,7 +127,7 @@ impl KronoEmuApp {
                 self.boot_started_at = Instant::now();
                 self.display_ready_at = None;
                 self.last_rtc_tick = None;
-                self.last_touch_at = None;
+                self.vsync_until = None;
                 self.last_vsync_tick = None;
                 self.last_touch_xy = None;
                 self.watch_os.reset();
@@ -174,8 +174,8 @@ impl eframe::App for KronoEmuApp {
                 // Page 1 -> QR Page 2, watchface carousel) finish smoothly on both OOBE and main UI.
                 let vsync_active = self.prefer_real_fb
                     && self
-                        .last_touch_at
-                        .map(|t| t.elapsed() < Duration::from_millis(1500))
+                        .vsync_until
+                        .map(|deadline| Instant::now() < deadline)
                         .unwrap_or(false);
                 if vsync_active && self.session.is_idle_wfi() {
                     let due = self
@@ -309,6 +309,15 @@ impl eframe::App for KronoEmuApp {
                     ui.checkbox(&mut self.prefer_real_fb, "Real FW FB");
                     if ui.checkbox(&mut self.skip_oobe, "Skip OOBE").changed() {
                         self.session.set_skip_oobe(self.skip_oobe);
+                    }
+                    if self.prefer_real_fb
+                        && !self.skip_oobe
+                        && self.session.boot_stage == BootStage::DisplayReady
+                        && ui.add_sized([116.0, 26.0], egui::Button::new("Pair (FitBeing)")).clicked()
+                    {
+                        if self.session.simulate_pair() {
+                            self.vsync_until = Some(Instant::now() + Duration::from_secs(12));
+                        }
                     }
                 });
 

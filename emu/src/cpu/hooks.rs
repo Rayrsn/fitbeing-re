@@ -29,6 +29,12 @@ pub(super) fn attach_code_hook(
                 let _ = uc.mem_write(bind_addr, &[2u8]);
             }
         }
+        if profile.ble_is_connected_addr == Some(addr) && state.borrow().simulated_pair {
+            let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+            let _ = uc.reg_write(RegisterARM::R0, 1);
+            let _ = uc.reg_write(RegisterARM::PC, lr);
+            return;
+        }
         if profile.bt_ipc_sem_wait == Some(addr) {
             let _ = uc.reg_write(RegisterARM::PC, (addr + 4) | 1);
             let mut st = state.borrow_mut();

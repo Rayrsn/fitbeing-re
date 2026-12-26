@@ -100,6 +100,7 @@ pub(super) struct HookState {
     pub(super) bt_cpu_ready: bool,
     pub(super) bt_msg_injected: bool,
     pub(super) skip_oobe: bool,
+    pub(super) simulated_pair: bool,
     pub(super) profile: FirmwareProfile,
     pub(super) pending_exception: Option<u32>,
 }
@@ -808,6 +809,26 @@ impl EmulatorSession {
             return false;
         };
         self.call_thumb_fn(fn_addr, 0, 0, 0).0
+    }
+
+    /// Simulates a FitBeing companion-app pairing completion inside the unmodified firmware:
+    /// marks `ble_is_connected()` true (`0x100f_4fbc` hook) and `bindinfo` state (`0x3800_7bfd`)
+    /// as bound (`2`), then invokes `bind_event_cb(1)` (`0x1008_e9f8` -> `binding_go_success`
+    /// `0x100a_9d38`, pushing `bind_result_view` `0x4f` / 79).
+    pub fn simulate_pair(&mut self) -> bool {
+        let (cb_opt, state_opt) = {
+            let p = self.hook_state.borrow().profile;
+            (p.bind_event_cb_addr, p.bind_state_addr)
+        };
+        let Some(cb_addr) = cb_opt else {
+            return false;
+        };
+        self.hook_state.borrow_mut().simulated_pair = true;
+        if let Some(state_addr) = state_opt {
+            let _ = self.uc.mem_write(state_addr, &[2u8]);
+        }
+        self.mmio.borrow_mut().view_surfaces.clear();
+        self.call_thumb_fn(cb_addr, 1, 0, 0).0
     }
 
     /// Routes a touch sample through the firmware's native `tp_queue` -> `ui_vsync_cb`
