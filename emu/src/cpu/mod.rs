@@ -1,4 +1,6 @@
+mod bus;
 mod display;
+mod engines;
 mod exc;
 mod hooks;
 mod profile;
@@ -8,7 +10,9 @@ pub use runner::{print_report, run_boot_with_fb, run_function};
 #[cfg(test)]
 pub use runner::run_boot_with_options;
 
+use bus::SharedBus;
 use display::{composite_view_surfaces_rgba, decode_rgb565_to_rgba};
+use engines::{BtCmd, BtEngine, DeLayerSnapshot, GpuEngine, GpuJob};
 use exc::{enter_exception, handle_exc_return};
 use hooks::{attach_code_hook, attach_intr_hook};
 use profile::FirmwareProfile;
@@ -111,12 +115,15 @@ pub(super) struct HookState {
 }
 
 
-pub(super) fn setup_unicorn(
+pub(in crate::cpu) fn setup_unicorn(
     ota: &OtaImage,
 ) -> Result<(
     Unicorn<'static, ()>,
     Rc<RefCell<MmioState>>,
     Rc<RefCell<Option<NorFlashImage>>>,
+    Rc<RefCell<GpuEngine>>,
+    Rc<RefCell<BtEngine>>,
+    SharedBus,
 )> {
     let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS)
         .map_err(|e| anyhow!("failed to create Unicorn ARM Cortex-M4F: {e:?}"))?;
@@ -140,20 +147,42 @@ pub(super) fn setup_unicorn(
     uc.mem_write(ALIAS1_BASE, &xip[..a1_len])
         .map_err(|e| anyhow!("mem_write alias 0x0100_0000 failed: {e:?}"))?;
 
-    uc.mem_map(SRAM_BASE, SRAM_SIZE, Prot::ALL)
-        .map_err(|e| anyhow!("mem_map SRAM failed: {e:?}"))?;
+    let nor = Rc::new(RefCell::new(NorFlashImage::load_default(ota)));
+    let nor_snapshot = nor.borrow().as_ref().map(|img| img.data.clone());
+    let shared_bus = SharedBus::new(xip[..copy_len].to_vec(), nor_snapshot)?;
+
+    // Map host-backed zero-copy SRAM and PSRAM so krono-gpu-de executes DE/PATH_FILL/SDMA2
+    // asynchronously in parallel with the Cortex-M4F (matching real ATS3085S silicon).
+    unsafe {
+        uc.mem_map_ptr(
+            SRAM_BASE,
+            SRAM_SIZE,
+            Prot::ALL,
+            shared_bus.sram.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+        .map_err(|e| anyhow!("mem_map_ptr SRAM failed: {e:?}"))?;
+        uc.mem_map_ptr(
+            PSRAM_BASE,
+            PSRAM_SIZE,
+            Prot::ALL,
+            shared_bus.psram.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+        .map_err(|e| anyhow!("mem_map_ptr PSRAM failed: {e:?}"))?;
+    }
     uc.mem_map(PSRAM_UNCACHED_BASE, PSRAM_UNCACHED_SIZE, Prot::ALL)
         .map_err(|e| anyhow!("mem_map uncached PSRAM failed: {e:?}"))?;
-    uc.mem_map(PSRAM_BASE, PSRAM_SIZE, Prot::ALL)
-        .map_err(|e| anyhow!("mem_map PSRAM failed: {e:?}"))?;
     uc.mem_map(0x3100_0000, 64 * 1024, Prot::ALL)
         .map_err(|e| anyhow!("mem_map trace SRAM failed: {e:?}"))?;
 
+    let gpu_engine = Rc::new(RefCell::new(GpuEngine::spawn(shared_bus.clone())));
+    let bt_engine = Rc::new(RefCell::new(BtEngine::spawn()));
     let mmio = Rc::new(RefCell::new(MmioState::new()));
 
     // Actions MMIO 0x4000_0000..0x4010_0000
     let m_r = Rc::clone(&mmio);
     let m_w = Rc::clone(&mmio);
+    let g_w = Rc::clone(&gpu_engine);
+    let b_w = Rc::clone(&bt_engine);
     uc.mmio_map(
         MMIO_BASE,
         MMIO_SIZE,
@@ -163,7 +192,110 @@ pub(super) fn setup_unicorn(
         }),
         Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize, value: u64| {
             let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
-            m_w.borrow_mut().write(pc, MMIO_BASE + offset, size, value);
+            let addr = MMIO_BASE + offset;
+            let mut mm = m_w.borrow_mut();
+            let had_btc = mm.btc_irq_pending;
+            mm.write(pc, addr, size, value);
+            // Submit async hardware jobs immediately onto krono-gpu-de so they run in parallel
+            // with the M4F until it reaches the IRQ 49 / IRQ 39 completion fence.
+            if let Some((dst_addr, dst_stride, size, color)) = mm.de_fill_trigger.take() {
+                let seq = g_w.borrow_mut().alloc_seq();
+                g_w.borrow().submit(GpuJob::DeFill {
+                    seq,
+                    dst_addr,
+                    dst_stride,
+                    size,
+                    color,
+                });
+            }
+            if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) =
+                mm.de_wb_trigger.take()
+            {
+                let ctl1 = mm.regs.get(&0x4006_c024).copied().unwrap_or(0) as u32;
+                let abmp_ctl = mm.regs.get(&0x4006_c340).copied().unwrap_or(0) as u32;
+                let sc_sz = mm.regs.get(&0x4006_c600).copied().unwrap_or(0) as u32;
+                let sc_step = mm.regs.get(&0x4006_c604).copied().unwrap_or(0) as u32;
+                let sc_ph = mm.regs.get(&0x4006_c608).copied().unwrap_or(0) as u32;
+                let mut layers = [DeLayerSnapshot::default(); 3];
+                for (idx, base) in [0x4006_c100u64, 0x4006_c200, 0x4006_c700]
+                    .into_iter()
+                    .enumerate()
+                {
+                    layers[idx] = DeLayerSnapshot {
+                        pos: mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32,
+                        size: mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32,
+                        addr: mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32,
+                        stride: mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as u32,
+                        len: mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as u32,
+                        def_color: mm.regs.get(&(base + 0x1c)).copied().unwrap_or(0) as u32,
+                    };
+                }
+                let seq = g_w.borrow_mut().alloc_seq();
+                g_w.borrow().submit(GpuJob::DeComposite {
+                    seq,
+                    wb_addr,
+                    wb_stride,
+                    fill_pos,
+                    fill_size,
+                    fill_color,
+                    ctl,
+                    ctl1,
+                    abmp_ctl,
+                    sc_sz,
+                    sc_step,
+                    sc_ph,
+                    layers,
+                });
+            }
+            if let Some((ctl, dst, src, len)) = mm.sdma2_trigger.take() {
+                let line_len = mm.regs.get(&0x4007_8c20).copied().unwrap_or(0) as u32;
+                let line_cnt = mm.regs.get(&0x4007_8c24).copied().unwrap_or(0) as u32;
+                let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as u32;
+                let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as u32;
+                let fill_c0 = mm.regs.get(&0x4007_8d00).copied().unwrap_or(0) as u32;
+                let dst_cpu = display::dma_to_cpu_addr(dst);
+                let src_cpu = display::dma_to_cpu_addr(src);
+                let row_bytes = 466 * 2;
+                let fb_bytes = (466 * 466 * 2) as u64;
+                if (0x3800_0000..0x3880_0000).contains(&dst_cpu)
+                    && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+                    && src != 0
+                    && len > 0
+                {
+                    let is_linear = (ctl & 0x0100_0000) == 0;
+                    let is_full_row = (len as usize) % row_bytes == 0;
+                    let inside_cur = mm
+                        .psram_fb_addr
+                        .map(|b| dst_cpu >= b && dst_cpu < b + fb_bytes)
+                        .unwrap_or(false);
+                    if is_linear && is_full_row {
+                        if !inside_cur {
+                            mm.psram_fb_addr = Some(dst_cpu);
+                        }
+                        mm.psram_fb_seq += 1;
+                    } else if !is_linear && inside_cur {
+                        mm.psram_fb_seq += 1;
+                    }
+                }
+                let seq = g_w.borrow_mut().alloc_seq();
+                g_w.borrow().submit(GpuJob::Sdma2 {
+                    seq,
+                    ctl,
+                    dst,
+                    src,
+                    len,
+                    line_len,
+                    line_cnt,
+                    src_str,
+                    dst_str,
+                    fill_c0,
+                });
+            }
+            if !had_btc && mm.btc_irq_pending {
+                // Defer IRQ assertion to krono-bt-cpu thread (real async dual-core handshake).
+                mm.btc_irq_pending = false;
+                b_w.borrow().send(BtCmd::ResetReleased);
+            }
         }),
     )
     .map_err(|e| anyhow!("mmio_map Actions MMIO failed: {e:?}"))?;
@@ -185,7 +317,6 @@ pub(super) fn setup_unicorn(
     )
     .map_err(|e| anyhow!("mmio_map SCS failed: {e:?}"))?;
 
-    let nor = Rc::new(RefCell::new(NorFlashImage::load_default(ota)));
     if let Some(ref img) = *nor.borrow() {
         // Map full 16 MiB SPI NOR XIP window at 0x1200_0000..0x1300_0000 (slot=7 mapping).
         uc.mem_map(NOR_XIP_BASE, NOR_XIP_SIZE, Prot::READ | Prot::WRITE)
@@ -207,7 +338,7 @@ pub(super) fn setup_unicorn(
         let _ = uc.mem_write(0x2ff6_0008, &NOR_FW0_SYS_OFFSET.to_le_bytes());
     }
 
-    Ok((uc, mmio, nor))
+    Ok((uc, mmio, nor, gpu_engine, bt_engine, shared_bus))
 }
 
 
@@ -228,6 +359,10 @@ pub struct EmulatorSession {
     uc: Unicorn<'static, ()>,
     mmio: Rc<RefCell<MmioState>>,
     hook_state: Rc<RefCell<HookState>>,
+    gpu_engine: Rc<RefCell<GpuEngine>>,
+    bt_engine: Rc<RefCell<BtEngine>>,
+    /// Host-backed SRAM/PSRAM kept alive strictly longer than `uc` (dropped after `uc`).
+    _shared_bus: SharedBus,
     last_logged_mmio: usize,
 }
 
@@ -257,7 +392,7 @@ impl EmulatorSession {
             }
         };
 
-        let (mut uc, mmio, nor) = setup_unicorn(&ota)?;
+        let (mut uc, mmio, nor, gpu_engine, bt_engine, shared_bus) = setup_unicorn(&ota)?;
         if let Some(ref img) = *nor.borrow() {
             logs.push(format!(
                 "[FLASH] Mounted real 16 MiB SPI NOR dump ({} partitions)",
@@ -279,7 +414,14 @@ impl EmulatorSession {
             profile,
             ..Default::default()
         }));
-        attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), Rc::clone(&nor))?;
+        attach_code_hook(
+            &mut uc,
+            Rc::clone(&hook_state),
+            Rc::clone(&mmio),
+            Rc::clone(&nor),
+            Rc::clone(&gpu_engine),
+            Rc::clone(&bt_engine),
+        )?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
         logs.push(format!(
@@ -310,6 +452,9 @@ impl EmulatorSession {
             uc,
             mmio,
             hook_state,
+            gpu_engine,
+            bt_engine,
+            _shared_bus: shared_bus,
             last_logged_mmio: 0,
         })
     }
@@ -1182,6 +1327,18 @@ impl EmulatorSession {
         self.hook_state.borrow().total_steps
     }
 
+    /// Live parallel hardware engine telemetry: `(gpu_jobs_completed, bt_mailbox_acks, bt_ready)`.
+    pub fn engine_stats(&self) -> (u64, u64, bool) {
+        use std::sync::atomic::Ordering;
+        let gpu = self.gpu_engine.borrow().jobs_completed.load(Ordering::Relaxed);
+        let bt = self.bt_engine.borrow();
+        (
+            gpu,
+            bt.mailbox_acks.load(Ordering::Relaxed),
+            bt.ready.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn fb_info(&self) -> (Option<u64>, usize) {
         let mm = self.mmio.borrow();
         if let Some(psram_fb) = mm.psram_fb_addr {
@@ -1213,6 +1370,8 @@ impl EmulatorSession {
     }
 
     pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {
+        // Hardware completion fence: wait for any in-flight krono-gpu-de blits/copies.
+        self.gpu_engine.borrow().wait_idle();
         // Prefer real view_cache surface compositing so offscreen preloads (e.g. view 51/55 at
         // x=+/-466) never overwrite the active view (e.g. view 59 watchface at x=0) in the UI,
         // and horizontal/vertical slides composite smoothly just like the real AMOLED panel.

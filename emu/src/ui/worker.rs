@@ -43,6 +43,9 @@ pub(super) struct UiSnapshot {
     pub emu_fps: f32,
     pub emu_mips: f32,
     pub topmost_view_id: Option<u16>,
+    pub gpu_jobs: u64,
+    pub bt_acks: u64,
+    pub bt_ready: bool,
 }
 
 #[derive(Debug)]
@@ -166,6 +169,7 @@ fn build_snapshot(
     } else {
         (session.top_reads(12), session.top_writes(12), session.flash.clone())
     };
+    let (gpu_jobs, bt_acks, bt_ready) = session.engine_stats();
     UiSnapshot {
         boot_ok: session.boot_ok,
         running: session.running,
@@ -196,6 +200,9 @@ fn build_snapshot(
         emu_fps,
         emu_mips,
         topmost_view_id: session.topmost_view_id(),
+        gpu_jobs,
+        bt_acks,
+        bt_ready,
     }
 }
 
@@ -701,10 +708,12 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         eprintln!(
-            "[WORKER-BENCH] notif_closed: top_vid={:?} elapsed={:.2}s mips={:.1} fb/s={:.1}",
-            w.snap.topmost_view_id, t_close.elapsed().as_secs_f32(), w.snap.emu_mips, w.snap.emu_fps
+            "[WORKER-BENCH] notif_closed: top_vid={:?} elapsed={:.2}s mips={:.1} fb/s={:.1} gpu_jobs={} bt_ready={} bt_acks={}",
+            w.snap.topmost_view_id, t_close.elapsed().as_secs_f32(), w.snap.emu_mips, w.snap.emu_fps,
+            w.snap.gpu_jobs, w.snap.bt_ready, w.snap.bt_acks
         );
         assert_eq!(w.snap.topmost_view_id, Some(59), "expected swipe-up to close notifications back to view 59");
+        assert!(w.snap.gpu_jobs > 100, "expected krono-gpu-de to execute async jobs, got {}", w.snap.gpu_jobs);
         assert!(w.snap.stop_reason.is_none());
     }
 }

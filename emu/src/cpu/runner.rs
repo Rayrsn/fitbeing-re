@@ -1,4 +1,5 @@
 use super::display::decode_rgb565_to_rgba;
+use super::engines::{BtEngine, GpuEngine};
 use super::exc::{enter_exception, handle_exc_return};
 use super::hooks::{attach_code_hook, attach_intr_hook};
 use super::{setup_unicorn, FirmwareProfile, HookState, RunReport, RETURN_SENTINEL};
@@ -14,6 +15,8 @@ fn execute_oneshot(
     mut uc: Unicorn<'static, ()>,
     mmio: Rc<RefCell<MmioState>>,
     nor: Rc<RefCell<Option<NorFlashImage>>>,
+    gpu: Rc<RefCell<GpuEngine>>,
+    bt: Rc<RefCell<BtEngine>>,
     start_pc: u64,
     end_pc: u64,
     hard_fault_pc: Option<u64>,
@@ -30,7 +33,14 @@ fn execute_oneshot(
         profile,
         ..Default::default()
     }));
-    attach_code_hook(&mut uc, Rc::clone(&hook_state), Rc::clone(&mmio), nor)?;
+    attach_code_hook(
+        &mut uc,
+        Rc::clone(&hook_state),
+        Rc::clone(&mmio),
+        nor,
+        Rc::clone(&gpu),
+        bt,
+    )?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
     let mut cur_pc = start_pc;
@@ -183,6 +193,7 @@ fn execute_oneshot(
     };
     let lr_addr = (lr as u64 & !1).saturating_sub(8);
     let lr_bytes = uc.mem_read_as_vec(lr_addr, 16).unwrap_or_default();
+    gpu.borrow().wait_idle();
     let mut mm = mmio.borrow_mut();
     let auto_unblocks = std::mem::take(&mut mm.auto_events);
     let fb_addr = mm.psram_fb_addr.or(mm.fb_addr);
@@ -247,7 +258,7 @@ pub fn run_boot_with_options(
     skip_oobe: bool,
     rtc_override: Option<chrono::NaiveDateTime>,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
-    let (mut uc, mmio, nor) = setup_unicorn(ota)?;
+    let (mut uc, mmio, nor, gpu, bt, _bus) = setup_unicorn(ota)?;
     mmio.borrow_mut().rtc_override = rtc_override;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
@@ -259,11 +270,11 @@ pub fn run_boot_with_options(
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    execute_oneshot(uc, mmio, nor, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)
+    execute_oneshot(uc, mmio, nor, gpu, bt, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
-    let (mut uc, mmio, nor) = setup_unicorn(ota)?;
+    let (mut uc, mmio, nor, gpu, bt, _bus) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, 0x2ff7_8000)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
     uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1)
@@ -277,7 +288,7 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    Ok(execute_oneshot(uc, mmio, nor, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile)?.0)
+    Ok(execute_oneshot(uc, mmio, nor, gpu, bt, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile)?.0)
 }
 
 pub fn print_report(report: &RunReport) {

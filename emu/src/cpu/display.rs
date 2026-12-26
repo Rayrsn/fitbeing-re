@@ -1,5 +1,31 @@
+use super::bus::SharedBus;
+use super::engines::DeLayerSnapshot;
 use crate::mmio::MmioState;
 use unicorn_engine::Unicorn;
+
+pub(super) trait MemBus {
+    fn read_bytes(&self, addr: u64, dst: &mut [u8]) -> bool;
+    fn read_vec(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        let mut v = vec![0u8; len];
+        self.read_bytes(addr, &mut v).then_some(v)
+    }
+    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> bool;
+}
+
+impl MemBus for &SharedBus {
+    #[inline]
+    fn read_bytes(&self, addr: u64, dst: &mut [u8]) -> bool {
+        self.mem_read(addr, dst)
+    }
+    #[inline]
+    fn read_vec(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        self.mem_read_vec(addr, len)
+    }
+    #[inline]
+    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> bool {
+        self.mem_write(addr, src)
+    }
+}
 
 pub(super) fn dma_to_cpu_addr(addr: u32) -> u64 {
     // Inverse of firmware's 0x100ddbf0 SDMA bus alias translation (+0x0400_0000).
@@ -13,7 +39,45 @@ pub(super) fn dma_to_cpu_addr(addr: u32) -> u64 {
     a as u64
 }
 
-pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst: u32, src: u32, len: u32) {
+pub(super) fn execute_sdma2_bus(
+    bus: &SharedBus,
+    ctl: u32,
+    dst: u32,
+    src: u32,
+    len: u32,
+    line_len: u32,
+    line_cnt: u32,
+    src_str: u32,
+    dst_str: u32,
+    fill_c0: u32,
+) {
+    let mut b = bus;
+    execute_sdma2_impl(
+        &mut b,
+        ctl,
+        dst,
+        src,
+        len,
+        line_len as usize,
+        line_cnt as usize,
+        src_str as usize,
+        dst_str as usize,
+        fill_c0,
+    );
+}
+
+fn execute_sdma2_impl<B: MemBus>(
+    uc: &mut B,
+    ctl: u32,
+    dst: u32,
+    src: u32,
+    len: u32,
+    line_len: usize,
+    line_cnt: usize,
+    src_str: usize,
+    dst_str: usize,
+    c0: u32,
+) {
     let dst_cpu = dma_to_cpu_addr(dst);
     let src_cpu = dma_to_cpu_addr(src);
     let n = (len as usize).min(2 * 1024 * 1024);
@@ -21,34 +85,19 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
         return;
     }
     if (ctl & 0x0100_0000) == 0 && src != 0 {
-        // Linear memory-to-memory copy (src may be SDMA-aliased PSRAM/NOR).
-        if let Ok(buf) = uc.mem_read_as_vec(src_cpu, n) {
-            let _ = uc.mem_write(dst_cpu, &buf);
+        if let Some(buf) = uc.read_vec(src_cpu, n) {
+            let _ = uc.write_bytes(dst_cpu, &buf);
         }
     } else if (ctl & 0x0100_0000) != 0 && src != 0 {
-        // ATS3085S SDMA ch2 2D strided rectangle copy:
-        //   0x4007_8c20 = LINE_LENGTH, 0x4007_8c24 = LINE_COUNT,
-        //   0x4007_8c28 = SRC_STRIDE,  0x4007_8c2c = DST_STRIDE.
-        let line_len = mm.regs.get(&0x4007_8c20).copied().unwrap_or(0) as usize;
-        let line_cnt = mm.regs.get(&0x4007_8c24).copied().unwrap_or(0) as usize;
-        let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as usize;
-        let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as usize;
         if line_len > 0 && line_cnt > 0 && line_len * line_cnt <= 2 * 1024 * 1024 {
             let src_span = (line_cnt - 1).saturating_mul(src_str).saturating_add(line_len);
             let dst_span = (line_cnt - 1).saturating_mul(dst_str).saturating_add(line_len);
             let overlap = dst_cpu < src_cpu + src_span as u64 && src_cpu < dst_cpu + dst_span as u64;
             if !overlap && src_span <= 4 * 1024 * 1024 && dst_span <= 4 * 1024 * 1024 {
-                if let (Ok(src_buf), Ok(mut dst_buf)) = (
-                    uc.mem_read_as_vec(src_cpu, src_span),
+                if let Some(src_buf) = uc.read_vec(src_cpu, src_span) {
                     if src_str == dst_str && line_len == dst_str {
-                        Ok(Vec::new())
-                    } else {
-                        uc.mem_read_as_vec(dst_cpu, dst_span)
-                    },
-                ) {
-                    if dst_buf.is_empty() {
-                        let _ = uc.mem_write(dst_cpu, &src_buf[..dst_span.min(src_buf.len())]);
-                    } else {
+                        let _ = uc.write_bytes(dst_cpu, &src_buf[..dst_span.min(src_buf.len())]);
+                    } else if let Some(mut dst_buf) = uc.read_vec(dst_cpu, dst_span) {
                         for y in 0..line_cnt {
                             let s = y * src_str;
                             let d = y * dst_str;
@@ -56,7 +105,7 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
                                 dst_buf[d..d + line_len].copy_from_slice(&src_buf[s..s + line_len]);
                             }
                         }
-                        let _ = uc.mem_write(dst_cpu, &dst_buf);
+                        let _ = uc.write_bytes(dst_cpu, &dst_buf);
                     }
                     return;
                 }
@@ -65,27 +114,36 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
             let mut row = vec![0u8; line_len];
             for idx in 0..line_cnt {
                 let y = if rev { line_cnt - 1 - idx } else { idx };
-                if uc.mem_read(src_cpu + (y * src_str) as u64, &mut row).is_ok() {
-                    let _ = uc.mem_write(dst_cpu + (y * dst_str) as u64, &row);
+                if uc.read_bytes(src_cpu + (y * src_str) as u64, &mut row) {
+                    let _ = uc.write_bytes(dst_cpu + (y * dst_str) as u64, &row);
                 }
             }
-        } else if let Ok(buf) = uc.mem_read_as_vec(src_cpu, n) {
-            let _ = uc.mem_write(dst_cpu, &buf);
+        } else if let Some(buf) = uc.read_vec(src_cpu, n) {
+            let _ = uc.write_bytes(dst_cpu, &buf);
         }
     } else if (ctl & 0x0100_0000) != 0 {
-        // Solid fill using color word at 0x4007_8d00 (packed RGB565 pair or 32-bit pattern).
-        let c0 = mm.regs.get(&0x4007_8d00).copied().unwrap_or(0) as u32;
         let mut fill = vec![0u8; n];
         let pat = c0.to_le_bytes();
         for (i, b) in fill.iter_mut().enumerate() {
             *b = pat[i & 3];
         }
-        let _ = uc.mem_write(dst_cpu, &fill);
+        let _ = uc.write_bytes(dst_cpu, &fill);
     }
 }
 
-pub(super) fn execute_de_fill(
-    uc: &mut Unicorn<()>,
+pub(super) fn execute_de_fill_bus(
+    bus: &SharedBus,
+    dst_addr: u64,
+    dst_stride: u32,
+    size: u32,
+    color: u32,
+) {
+    let mut b = bus;
+    execute_de_fill_impl(&mut b, dst_addr, dst_stride, size, color);
+}
+
+fn execute_de_fill_impl<B: MemBus>(
+    uc: &mut B,
     dst_addr: u64,
     dst_stride: u32,
     size: u32,
@@ -104,19 +162,46 @@ pub(super) fn execute_de_fill(
     }
     let dst = dma_to_cpu_addr(dst_addr as u32);
     for y in 0..h {
-        let _ = uc.mem_write(dst + (y * stride) as u64, &row);
+        let _ = uc.write_bytes(dst + (y * stride) as u64, &row);
     }
 }
 
-pub(super) fn composite_de_frame(
-    uc: &mut Unicorn<()>,
-    mm: &MmioState,
+pub(super) fn composite_de_frame_bus(
+    bus: &SharedBus,
     wb_addr: u64,
     wb_stride: u32,
     fill_pos: u32,
     fill_size: u32,
     fill_color: u32,
     ctl: u32,
+    ctl1: u32,
+    abmp_ctl: u32,
+    sc_sz: u32,
+    sc_step: u32,
+    sc_ph: u32,
+    layers: &[DeLayerSnapshot; 3],
+) {
+    let mut b = bus;
+    composite_de_frame_impl(
+        &mut b, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl,
+        ctl1, abmp_ctl, sc_sz, sc_step, sc_ph, layers,
+    );
+}
+
+fn composite_de_frame_impl<B: MemBus>(
+    uc: &mut B,
+    wb_addr: u64,
+    wb_stride: u32,
+    fill_pos: u32,
+    fill_size: u32,
+    fill_color: u32,
+    ctl: u32,
+    ctl1: u32,
+    abmp_ctl: u32,
+    sc_sz: u32,
+    sc_step: u32,
+    sc_ph: u32,
+    layers: &[DeLayerSnapshot; 3],
 ) {
     let stride = if wb_stride == 0 { 466 * 2 } else { wb_stride as usize };
     let fw = (fill_size & 0xffff) as usize + 1;
@@ -135,32 +220,27 @@ pub(super) fn composite_de_frame(
         }
         for y in 0..fh {
             let addr = wb_addr + ((fy + y) * stride + fx * 4) as u64;
-            let _ = uc.mem_write(addr, &row);
+            let _ = uc.write_bytes(addr, &row);
         }
     }
     // DE_CTL bits 25/26/27 (0x02/0x04/0x08 << 24) = l0/l1/l2 enable.
     // Also handle single-layer direct blit mode (ctl & 0x0e00_0000 == 0, ctl & 0x20 == 0)
     // where l2 holds a direct source image (e.g. 40x40 RGB565 icon in language_view).
-    let ctl1 = mm.regs.get(&0x4006_c024).copied().unwrap_or(0) as u32;
-    let abmp_ctl = mm.regs.get(&0x4006_c340).copied().unwrap_or(0) as u32;
     let direct_l2 = (ctl & 0x0e00_0000) == 0 && (ctl & (1 << 5)) == 0;
-    for (layer_idx, en_bit, base) in [
-        (0u32, 1u32 << 25, 0x4006_c100u64),
-        (1u32, 1u32 << 26, 0x4006_c200u64),
-        (2u32, 1u32 << 27, 0x4006_c700u64),
-    ] {
+    for (layer_idx, en_bit) in [(0u32, 1u32 << 25), (1u32, 1u32 << 26), (2u32, 1u32 << 27)] {
+        let lsnap = layers[layer_idx as usize];
         if (ctl & en_bit) == 0 && !(direct_l2 && layer_idx == 2) {
             continue;
         }
-        let l_raw = mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32;
-        let l_size = mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32;
+        let l_raw = lsnap.addr;
+        let l_size = lsnap.size;
         if l_raw == 0 || l_size == 0 {
             continue;
         }
         let l_addr = dma_to_cpu_addr(l_raw);
-        let l_pos = mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32;
-        let l_stride = mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as usize;
-        let l_def = mm.regs.get(&(base + 0x1c)).copied().unwrap_or(0) as u32;
+        let l_pos = lsnap.pos;
+        let l_stride = lsnap.stride as usize;
+        let l_def = lsnap.def_color;
         let lx = (l_pos & 0xffff) as usize;
         let ly = ((l_pos >> 16) & 0xffff) as usize;
         let lw = (l_size & 0xffff) as usize + 1;
@@ -207,7 +287,7 @@ pub(super) fn composite_de_frame(
         } else {
             0x00
         };
-        let l_len = mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as usize;
+        let l_len = lsnap.len as usize;
         let abmp_sub = (abmp_ctl >> (layer_idx * 8)) & 0xff;
 
         match (fmt_code, abmp_sub) {
@@ -219,28 +299,28 @@ pub(super) fn composite_de_frame(
                 let out_p = ((sr_def << 11) | (sg_def << 5) | sb_def) as u16;
                 if row_padded {
                     for y in 0..lh {
-                        if let Ok(bits) = uc.mem_read_as_vec(l_addr + (y * l_stride) as u64, row_bytes) {
+                        if let Some(bits) = uc.read_vec(l_addr + (y * l_stride) as u64, row_bytes) {
                             let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                             let mut dst_row = uc
-                                .mem_read_as_vec(dst_addr, copy_bytes)
-                                .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                                .read_vec(dst_addr, copy_bytes)
+                                .unwrap_or_else(|| vec![0u8; copy_bytes]);
                             for x in 0..lw.min(copy_bytes / 2) {
                                 let set = ((bits[x >> 3] >> (7 - (x & 7))) & 1) != 0;
                                 if set {
                                     dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                                 }
                             }
-                            let _ = uc.mem_write(dst_addr, &dst_row);
+                            let _ = uc.write_bytes(dst_addr, &dst_row);
                         }
                     }
                 } else {
                     let bit_len = (lw * lh + 7) / 8;
-                    if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
+                    if let Some(bits) = uc.read_vec(l_addr, bit_len) {
                         for y in 0..lh {
                             let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                             let mut dst_row = uc
-                                .mem_read_as_vec(dst_addr, copy_bytes)
-                                .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                                .read_vec(dst_addr, copy_bytes)
+                                .unwrap_or_else(|| vec![0u8; copy_bytes]);
                             for x in 0..lw.min(copy_bytes / 2) {
                                 let bi = y * lw + x;
                                 let set = ((bits[bi >> 3] >> (7 - (bi & 7))) & 1) != 0;
@@ -248,7 +328,7 @@ pub(super) fn composite_de_frame(
                                     dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                                 }
                             }
-                            let _ = uc.mem_write(dst_addr, &dst_row);
+                            let _ = uc.write_bytes(dst_addr, &dst_row);
                         }
                     }
                 }
@@ -260,7 +340,7 @@ pub(super) fn composite_de_frame(
                 let fg_p = ((sr_def << 11) | (sg_def << 5) | sb_def) as u16;
                 let bg_p: u16 = 0xffff;
                 for y in 0..lh {
-                    if let Ok(bits) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, row_bytes) {
+                    if let Some(bits) = uc.read_vec(l_addr + (y * row_str) as u64, row_bytes) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = vec![0u8; copy_bytes];
                         for x in 0..lw.min(copy_bytes / 2) {
@@ -268,19 +348,19 @@ pub(super) fn composite_de_frame(
                             let out_p = if set { fg_p } else { bg_p };
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
             (0x07, 0x87) => {
                 // A2 (continuous bitstream, e.g. sans24/sans28): packed 2-bit MSB-first alpha mask tinted with l_def_color.
                 let bit_len = (lw * lh * 2 + 7) / 8;
-                if let Ok(bits) = uc.mem_read_as_vec(l_addr, bit_len) {
+                if let Some(bits) = uc.read_vec(l_addr, bit_len) {
                     for y in 0..lh {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            .read_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|| vec![0u8; copy_bytes]);
                         for x in 0..lw.min(copy_bytes / 2) {
                             let pi = y * lw + x;
                             let shift = (3 - (pi & 3)) * 2;
@@ -292,7 +372,7 @@ pub(super) fn composite_de_frame(
                             let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -301,11 +381,11 @@ pub(super) fn composite_de_frame(
                 let row_str = if l_stride == 0 { (lw + 3) / 4 } else { l_stride };
                 let row_bytes = (lw + 3) / 4;
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, row_bytes) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, row_bytes) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            .read_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|| vec![0u8; copy_bytes]);
                         for x in 0..lw.min(copy_bytes / 2) {
                             let shift = (3 - (x & 3)) * 2;
                             let a = (((src_row[x >> 2] >> shift) & 0x03) as u32) * 85;
@@ -316,7 +396,7 @@ pub(super) fn composite_de_frame(
                             let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -325,11 +405,11 @@ pub(super) fn composite_de_frame(
                 let row_str = if l_stride == 0 { (lw + 1) / 2 } else { l_stride };
                 let row_bytes = (lw + 1) / 2;
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, row_bytes) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, row_bytes) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            .read_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|| vec![0u8; copy_bytes]);
                         for x in 0..lw.min(copy_bytes / 2) {
                             let nib = if (x & 1) == 0 { src_row[x >> 1] >> 4 } else { src_row[x >> 1] & 0x0f };
                             let a = (nib as u32) * 17;
@@ -340,7 +420,7 @@ pub(super) fn composite_de_frame(
                             let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -348,11 +428,11 @@ pub(super) fn composite_de_frame(
                 // A8: 8-bit alpha mask tinted with l_def_color.
                 let row_str = if l_stride == 0 { lw } else { l_stride };
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, lw) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            .read_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|| vec![0u8; copy_bytes]);
                         for x in 0..lw.min(copy_bytes / 2) {
                             let a = src_row[x] as u32;
                             if a == 0 {
@@ -362,7 +442,7 @@ pub(super) fn composite_de_frame(
                             let out_p = blend_565(d, sr_def, sg_def, sb_def, a);
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -372,9 +452,6 @@ pub(super) fn composite_de_frame(
                 // using Q12 registers 0x4006_c600 (src size), 0x4006_c604 (y/x step), 0x4006_c608 (phase).
                 let scale_en = layer_idx == 2 && (ctl1 & 1) != 0;
                 if scale_en {
-                    let sc_sz = mm.regs.get(&0x4006_c600).copied().unwrap_or(0) as u32;
-                    let sc_step = mm.regs.get(&0x4006_c604).copied().unwrap_or(0) as u32;
-                    let sc_ph = mm.regs.get(&0x4006_c608).copied().unwrap_or(0) as u32;
                     let src_w = (sc_sz & 0xffff) as usize + 1;
                     let src_h = ((sc_sz >> 16) & 0xffff) as usize + 1;
                     let x_step = (sc_step & 0xffff) as u32;
@@ -383,7 +460,7 @@ pub(super) fn composite_de_frame(
                     let y_ph0 = ((sc_ph >> 16) & 0xffff) as u32;
                     let row_str = if l_stride == 0 { src_w * 3 } else { l_stride };
                     if src_w > 0 && src_h > 0 && x_step > 0 && y_step > 0 && row_str * src_h <= 2 * 1024 * 1024 {
-                        if let Ok(src_buf) = uc.mem_read_as_vec(l_addr, row_str * src_h) {
+                        if let Some(src_buf) = uc.read_vec(l_addr, row_str * src_h) {
                             let sample_px = |sx: usize, sy: usize| -> (u32, u32, u32, u32) {
                                 let off = sy * row_str + sx * 3;
                                 if off + 3 > src_buf.len() {
@@ -404,8 +481,8 @@ pub(super) fn composite_de_frame(
                                 let fy = sy_q & 0xfff;
                                 let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                                 let mut dst_row = uc
-                                    .mem_read_as_vec(dst_addr, copy_bytes)
-                                    .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                                    .read_vec(dst_addr, copy_bytes)
+                                    .unwrap_or_else(|| vec![0u8; copy_bytes]);
                                 for x in 0..lw.min(copy_bytes / 2) {
                                     let sx_q = x_ph0 + (x as u32) * x_step;
                                     let sx0 = ((sx_q >> 12) as usize).min(src_w - 1);
@@ -449,7 +526,7 @@ pub(super) fn composite_de_frame(
                                     let out_p = blend_565(d, sr, sg, sb, a);
                                     dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                                 }
-                                let _ = uc.mem_write(dst_addr, &dst_row);
+                                let _ = uc.write_bytes(dst_addr, &dst_row);
                             }
                             continue;
                         }
@@ -457,11 +534,11 @@ pub(super) fn composite_de_frame(
                 }
                 let row_str = if l_stride == 0 { lw * 3 } else { l_stride };
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 3) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, lw * 3) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            .read_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|| vec![0u8; copy_bytes]);
                         for x in 0..lw.min(copy_bytes / 2) {
                             let p = u16::from_le_bytes([src_row[x * 3], src_row[x * 3 + 1]]);
                             let a = src_row[x * 3 + 2] as u32;
@@ -478,7 +555,7 @@ pub(super) fn composite_de_frame(
                             );
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -486,11 +563,11 @@ pub(super) fn composite_de_frame(
                 // ARGB8888 / BGRA8888: 4 bytes per pixel.
                 let row_str = if l_stride == 0 { lw * 4 } else { l_stride };
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 4) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, lw * 4) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = uc
-                            .mem_read_as_vec(dst_addr, copy_bytes)
-                            .unwrap_or_else(|_| vec![0u8; copy_bytes]);
+                            .read_vec(dst_addr, copy_bytes)
+                            .unwrap_or_else(|| vec![0u8; copy_bytes]);
                         for x in 0..lw.min(copy_bytes / 2) {
                             let b = (src_row[x * 4] as u32) >> 3;
                             let g = (src_row[x * 4 + 1] as u32) >> 2;
@@ -500,7 +577,7 @@ pub(super) fn composite_de_frame(
                             let out_p = blend_565(d, r, g, b, a);
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -508,7 +585,7 @@ pub(super) fn composite_de_frame(
                 // RGB888 (opaque 24-bit BGR).
                 let row_str = if l_stride == 0 { lw * 3 } else { l_stride };
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 3) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, lw * 3) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
                         let mut dst_row = vec![0u8; copy_bytes];
                         for x in 0..lw.min(copy_bytes / 2) {
@@ -518,7 +595,7 @@ pub(super) fn composite_de_frame(
                             let out_p = (r << 11) | (g << 5) | b;
                             dst_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
                         }
-                        let _ = uc.mem_write(dst_addr, &dst_row);
+                        let _ = uc.write_bytes(dst_addr, &dst_row);
                     }
                 }
             }
@@ -526,9 +603,9 @@ pub(super) fn composite_de_frame(
                 // RGB565 (16 bpp direct copy).
                 let row_str = if l_stride == 0 { lw * 2 } else { l_stride };
                 for y in 0..lh {
-                    if let Ok(src_row) = uc.mem_read_as_vec(l_addr + (y * row_str) as u64, lw * 2) {
+                    if let Some(src_row) = uc.read_vec(l_addr + (y * row_str) as u64, lw * 2) {
                         let dst_addr = wb_addr + ((ly + y) * stride + lx * 2) as u64;
-                        let _ = uc.mem_write(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
+                        let _ = uc.write_bytes(dst_addr, &src_row[..copy_bytes.min(src_row.len())]);
                     }
                 }
             }

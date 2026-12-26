@@ -1,4 +1,5 @@
-use super::display::{composite_de_frame, dma_to_cpu_addr, execute_de_fill, execute_sdma2};
+use super::display::dma_to_cpu_addr;
+use super::engines::{BtEngine, GpuEngine};
 use super::exc::in_it_block;
 use super::{HookState, CPU_SPIN_THRESHOLD, MMIO_POLL_THRESHOLD};
 use crate::flash::NorFlashImage;
@@ -17,6 +18,8 @@ pub(super) fn attach_code_hook(
     state: Rc<RefCell<HookState>>,
     mmio: Rc<RefCell<MmioState>>,
     nor: Rc<RefCell<Option<NorFlashImage>>>,
+    gpu: Rc<RefCell<GpuEngine>>,
+    bt: Rc<RefCell<BtEngine>>,
 ) -> Result<()> {
     let profile = state.borrow().profile;
     let hard_fault_pc = state.borrow().hard_fault_pc;
@@ -294,11 +297,12 @@ pub(super) fn attach_code_hook(
             && total_steps >= 1_850_000
             && total_steps.saturating_sub(st.last_boot_tick_step) >= 50_000;
         let in_handler = st.in_handler;
-        if in_handler || (!mmio.borrow().any_irq_pending() && !need_boot_tick) {
+        let bt_pending = bt.borrow().irq_pending.load(std::sync::atomic::Ordering::Acquire);
+        if in_handler || (!mmio.borrow().any_irq_pending() && !bt_pending && !need_boot_tick) {
             return;
         }
         drop(st);
-        if let Some(exc_num) = take_pending_irq(uc, &state, &mmio) {
+        if let Some(exc_num) = take_pending_irq(uc, &state, &mmio, &gpu, &bt) {
             state.borrow_mut().pending_exception = Some(exc_num);
             let _ = uc.emu_stop();
             return;
@@ -329,8 +333,14 @@ pub(super) fn take_pending_irq(
     uc: &mut Unicorn<()>,
     state: &Rc<RefCell<HookState>>,
     mmio: &Rc<RefCell<MmioState>>,
+    gpu: &Rc<RefCell<GpuEngine>>,
+    bt: &Rc<RefCell<BtEngine>>,
 ) -> Option<u32> {
-    if state.borrow().in_handler || !mmio.borrow().any_irq_pending() || in_it_block(uc) {
+    let bt_pending = bt.borrow().irq_pending.load(std::sync::atomic::Ordering::Acquire);
+    if state.borrow().in_handler
+        || (!mmio.borrow().any_irq_pending() && !bt_pending)
+        || in_it_block(uc)
+    {
         return None;
     }
     let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
@@ -344,67 +354,17 @@ pub(super) fn take_pending_irq(
         return Some(14);
     }
     if mmio.borrow().de_irq_pending {
-        let (fill_trig, wb_trig) = {
-            let mut mm = mmio.borrow_mut();
-            mm.de_irq_pending = false;
-            (mm.de_fill_trigger.take(), mm.de_wb_trigger.take())
-        };
-        if let Some((dst_addr, dst_stride, size, color)) = fill_trig {
-            execute_de_fill(uc, dst_addr, dst_stride, size, color);
-        }
-        if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = wb_trig {
-            let mm = mmio.borrow();
-            composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
-        }
+        // Hardware completion fence: wait for krono-gpu-de to finish all submitted DE/PATH_FILL
+        // jobs so SRAM/PSRAM writes are visible before the M4F enters IRQ 49 (de_acts).
+        gpu.borrow().wait_idle();
+        mmio.borrow_mut().de_irq_pending = false;
         return Some(65); // IRQ 49 (de_acts)
     }
     if mmio.borrow().sdma2_irq_pending {
-        let (fill_trig, de_trig) = {
-            let mut mm = mmio.borrow_mut();
-            (mm.de_fill_trigger.take(), mm.de_wb_trigger.take())
-        };
-        if let Some((dst_addr, dst_stride, size, color)) = fill_trig {
-            execute_de_fill(uc, dst_addr, dst_stride, size, color);
-        }
-        if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = de_trig {
-            let mm = mmio.borrow();
-            composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
-        }
-        let trig = {
-            let mut mm = mmio.borrow_mut();
-            mm.sdma2_irq_pending = false;
-            mm.sdma2_trigger.take()
-        };
-        if let Some((ctl, dst, src, len)) = trig {
-            let (dst_cpu, src_cpu) = {
-                let mm = mmio.borrow();
-                execute_sdma2(uc, &mm, ctl, dst, src, len);
-                (dma_to_cpu_addr(dst), dma_to_cpu_addr(src))
-            };
-            let row_bytes = 466 * 2;
-            let fb_bytes = (466 * 466 * 2) as u64;
-            if (0x3800_0000..0x3880_0000).contains(&dst_cpu)
-                && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
-                && src != 0
-                && len > 0
-            {
-                let mut mm = mmio.borrow_mut();
-                let is_linear = (ctl & 0x0100_0000) == 0;
-                let is_full_row = (len as usize) % row_bytes == 0;
-                let inside_cur = mm
-                    .psram_fb_addr
-                    .map(|b| dst_cpu >= b && dst_cpu < b + fb_bytes)
-                    .unwrap_or(false);
-                if is_linear && is_full_row {
-                    if !inside_cur {
-                        mm.psram_fb_addr = Some(dst_cpu);
-                    }
-                    mm.psram_fb_seq += 1;
-                } else if !is_linear && inside_cur {
-                    mm.psram_fb_seq += 1;
-                }
-            }
-        }
+        // Hardware completion fence: wait for krono-gpu-de to finish queued DE + SDMA2 jobs
+        // before the M4F enters IRQ 39 (dma2d_lite_acts / SDMA ch2).
+        gpu.borrow().wait_idle();
+        mmio.borrow_mut().sdma2_irq_pending = false;
         return Some(55); // IRQ 39 (dma2d_lite_acts / SDMA ch2)
     }
     if mmio.borrow().lcdc_irq_pending {
@@ -467,7 +427,12 @@ pub(super) fn take_pending_irq(
             return Some(53);
         }
     }
-    if mmio.borrow().btc_irq_pending {
+    if mmio.borrow().btc_irq_pending
+        || bt
+            .borrow()
+            .irq_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
         mmio.borrow_mut().btc_irq_pending = false;
         let iser1 = mmio.borrow().nvic_iser1;
         if (iser1 & (1 << (56 - 32))) != 0 {

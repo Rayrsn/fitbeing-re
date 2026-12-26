@@ -330,11 +330,22 @@ impl eframe::App for KronoEmuApp {
                         self.worker.snap.vectors.initial_sp
                     ));
                     ui.weak(format!(
-                        "Steps: {}  |  Idle WFI: {}  |  {:.1} MIPS  |  {:.1} FB/s",
+                        "Steps: {}  |  WFI: {}  |  {:.1} MIPS  |  {:.1} FB/s",
                         self.worker.snap.total_steps,
                         self.worker.snap.idle_wfi_hits,
                         self.worker.snap.emu_mips,
                         self.worker.snap.emu_fps
+                    ));
+                    ui.weak(format!(
+                        "Engines: M4F + GPU/DE ({} jobs) + BT ({}, {} acks){}",
+                        self.worker.snap.gpu_jobs,
+                        if self.worker.snap.bt_ready { "ready" } else { "idle" },
+                        self.worker.snap.bt_acks,
+                        self.worker
+                            .snap
+                            .topmost_view_id
+                            .map(|v| format!(" · view {v}"))
+                            .unwrap_or_default()
                     ));
                     if self.fb_texture.is_none() {
                         ui.weak("Face rendered from watchface sprites (OTA lacks /NOR:A).");

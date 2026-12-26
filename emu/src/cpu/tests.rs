@@ -350,7 +350,7 @@ use super::*;
         setup: impl FnOnce(&mut Unicorn<'static, ()>),
         cap: Rc<RefCell<WorkerCapture>>,
     ) -> u32 {
-        let (mut uc, _mmio, _nor) = setup_unicorn(ota).expect("setup_unicorn");
+        let (mut uc, _mmio, _nor, _gpu, _bt, _bus) = setup_unicorn(ota).expect("setup_unicorn");
         uc.mem_write(UPLOAD_STUB, &[0x70, 0x47]).expect("write upload bx lr");
         uc.mem_write(READ_STUB, &[0x70, 0x47]).expect("write read bx lr");
 
