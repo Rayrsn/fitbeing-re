@@ -117,6 +117,52 @@ pub(super) struct HookState {
 }
 
 
+struct AotHostCtx {
+    mmio: *const Rc<RefCell<MmioState>>,
+    gpu: *const Rc<RefCell<GpuEngine>>,
+    bt: *const Rc<RefCell<BtEngine>>,
+}
+
+extern "C" fn aot_mmio_read(
+    ctx: *mut std::ffi::c_void,
+    pc: u32,
+    addr: u32,
+    size: usize,
+    out: *mut u32,
+) -> u32 {
+    let a = addr as u64;
+    if !(MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&a) && !(SCS_BASE..SCS_BASE + SCS_SIZE).contains(&a) {
+        return 0;
+    }
+    let host = unsafe { &*(ctx as *const AotHostCtx) };
+    let val = unsafe { &**host.mmio }.borrow_mut().read(pc as u64, a, size);
+    unsafe { *out = val as u32 };
+    1
+}
+
+extern "C" fn aot_mmio_write(
+    ctx: *mut std::ffi::c_void,
+    pc: u32,
+    addr: u32,
+    size: usize,
+    val: u32,
+) -> u32 {
+    let a = addr as u64;
+    if !(MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&a) && !(SCS_BASE..SCS_BASE + SCS_SIZE).contains(&a) {
+        return 0;
+    }
+    let host = unsafe { &*(ctx as *const AotHostCtx) };
+    unsafe {
+        dispatch_mmio_write(&*host.mmio, &*host.gpu, &*host.bt, pc as u64, a, size, val as u64);
+        let irq = (&*host.mmio).borrow().any_irq_pending()
+            || (&*host.bt)
+                .borrow()
+                .irq_pending
+                .load(std::sync::atomic::Ordering::Acquire);
+        if irq { 2 } else { 1 }
+    }
+}
+
 /// Shared hardware MMIO write dispatcher used by both Unicorn's `mmio_map` and the native
 /// Rust AOT `EXIT_MMIO` fast path so `DE`/`PATH_FILL`/`SDMA2`/`BT` jobs run identically.
 fn dispatch_mmio_write(
@@ -570,6 +616,9 @@ impl EmulatorSession {
             flash_len: shared_bus.flash_ro.len(),
             nor: nor_ptr,
             nor_len,
+            host_ctx: std::ptr::null_mut(),
+            mmio_read: Some(aot_mmio_read),
+            mmio_write: Some(aot_mmio_write),
         };
         Ok(Self {
             ota,
@@ -1113,6 +1162,12 @@ impl EmulatorSession {
                         .load(std::sync::atomic::Ordering::Acquire)
                 {
                     let _ta = std::time::Instant::now();
+                    let mut host_ctx = AotHostCtx {
+                        mmio: &self.mmio,
+                        gpu: &self.gpu_engine,
+                        bt: &self.bt_engine,
+                    };
+                    self.aot_cpu.host_ctx = &mut host_ctx as *mut AotHostCtx as *mut std::ffi::c_void;
                     aot.sync_from_uc(&self.uc, &mut self.aot_cpu, cur_pc);
                     let mut rc = 0u32;
                     let mut total_ran = 0usize;
@@ -1229,6 +1284,7 @@ impl EmulatorSession {
                         break;
                     }
                     aot_us += _ta.elapsed().as_micros();
+                    self.aot_cpu.host_ctx = std::ptr::null_mut();
                     if total_ran > 0 {
                         aot.sync_to_uc(&mut self.uc, &self.aot_cpu);
                         aot_steps += total_ran;

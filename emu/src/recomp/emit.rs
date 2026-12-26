@@ -236,6 +236,9 @@ pub struct CpuState {
     pub sram: *mut u8, pub psram: *mut u8,
     pub flash: *const u8, pub flash_len: usize,
     pub nor: *const u8, pub nor_len: usize,
+    pub host_ctx: *mut core::ffi::c_void,
+    pub mmio_read: Option<extern "C" fn(*mut core::ffi::c_void, u32, u32, usize, *mut u32) -> u32>,
+    pub mmio_write: Option<extern "C" fn(*mut core::ffi::c_void, u32, u32, usize, u32) -> u32>,
 }
 
 #[inline(always)]
@@ -335,12 +338,50 @@ fn resolve_rw(cpu: &CpuState, addr: u32, len: u32) -> Option<*mut u8> {
     None
 }
 
-#[inline(always)] fn rd8(cpu: &mut CpuState, a: u32) -> Option<u32> { let p = resolve_ro(cpu, a, 1); if let Some(p) = p { Some(unsafe { *p as u32 }) } else { cpu.exit_reason = EXIT_MMIO; cpu.fault_addr = a; None } }
-#[inline(always)] fn rd16(cpu: &mut CpuState, a: u32) -> Option<u32> { let p = resolve_ro(cpu, a, 2); if let Some(p) = p { Some(unsafe { (p as *const u16).read_unaligned().to_le() as u32 }) } else { cpu.exit_reason = EXIT_MMIO; cpu.fault_addr = a; None } }
-#[inline(always)] fn rd32(cpu: &mut CpuState, a: u32) -> Option<u32> { let p = resolve_ro(cpu, a, 4); if let Some(p) = p { Some(unsafe { (p as *const u32).read_unaligned().to_le() }) } else { cpu.exit_reason = EXIT_MMIO; cpu.fault_addr = a; None } }
-#[inline(always)] fn wr8(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 1) { unsafe { *p = v as u8; } true } else { cpu.exit_reason = EXIT_MMIO; cpu.fault_addr = a; false } }
-#[inline(always)] fn wr16(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 2) { unsafe { (p as *mut u16).write_unaligned((v as u16).to_le()); } true } else { cpu.exit_reason = EXIT_MMIO; cpu.fault_addr = a; false } }
-#[inline(always)] fn wr32(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 4) { unsafe { (p as *mut u32).write_unaligned(v.to_le()); } true } else { cpu.exit_reason = EXIT_MMIO; cpu.fault_addr = a; false } }
+#[cold]
+#[inline(never)]
+fn rd_slow(cpu: &mut CpuState, a: u32, len: usize) -> Option<u32> {
+    if let Some(p) = resolve_ro_slow(cpu, a, len as u32) {
+        return Some(match len {
+            1 => unsafe { *p as u32 },
+            2 => unsafe { (p as *const u16).read_unaligned().to_le() as u32 },
+            _ => unsafe { (p as *const u32).read_unaligned().to_le() },
+        });
+    }
+    if let Some(cb) = cpu.mmio_read {
+        let mut out = 0u32;
+        if cb(cpu.host_ctx, cpu.r[15], a, len, &mut out) != 0 {
+            return Some(out);
+        }
+    }
+    cpu.exit_reason = EXIT_MMIO;
+    cpu.fault_addr = a;
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn wr_slow(cpu: &mut CpuState, a: u32, len: usize, v: u32) -> bool {
+    if let Some(cb) = cpu.mmio_write {
+        let rc = cb(cpu.host_ctx, cpu.r[15], a, len, v);
+        if rc != 0 {
+            if rc == 2 && cpu.primask == 0 && cpu.basepri == 0 {
+                cpu.budget = cpu.steps;
+            }
+            return true;
+        }
+    }
+    cpu.exit_reason = EXIT_MMIO;
+    cpu.fault_addr = a;
+    false
+}
+
+#[inline(always)] fn rd8(cpu: &mut CpuState, a: u32) -> Option<u32> { let ps = a.wrapping_sub(PSRAM_BASE); if ps < PSRAM_SIZE { return Some(unsafe { *cpu.psram.add(ps as usize) as u32 }); } let sr = a.wrapping_sub(SRAM_BASE); if sr < SRAM_SIZE { return Some(unsafe { *cpu.sram.add(sr as usize) as u32 }); } rd_slow(cpu, a, 1) }
+#[inline(always)] fn rd16(cpu: &mut CpuState, a: u32) -> Option<u32> { let ps = a.wrapping_sub(PSRAM_BASE); if ps.saturating_add(2) <= PSRAM_SIZE { return Some(unsafe { (cpu.psram.add(ps as usize) as *const u16).read_unaligned().to_le() as u32 }); } let sr = a.wrapping_sub(SRAM_BASE); if sr.saturating_add(2) <= SRAM_SIZE { return Some(unsafe { (cpu.sram.add(sr as usize) as *const u16).read_unaligned().to_le() as u32 }); } rd_slow(cpu, a, 2) }
+#[inline(always)] fn rd32(cpu: &mut CpuState, a: u32) -> Option<u32> { let ps = a.wrapping_sub(PSRAM_BASE); if ps.saturating_add(4) <= PSRAM_SIZE { return Some(unsafe { (cpu.psram.add(ps as usize) as *const u32).read_unaligned().to_le() }); } let sr = a.wrapping_sub(SRAM_BASE); if sr.saturating_add(4) <= SRAM_SIZE { return Some(unsafe { (cpu.sram.add(sr as usize) as *const u32).read_unaligned().to_le() }); } rd_slow(cpu, a, 4) }
+#[inline(always)] fn wr8(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 1) { unsafe { *p = v as u8; } true } else { wr_slow(cpu, a, 1, v) } }
+#[inline(always)] fn wr16(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 2) { unsafe { (p as *mut u16).write_unaligned((v as u16).to_le()); } true } else { wr_slow(cpu, a, 2, v) } }
+#[inline(always)] fn wr32(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 4) { unsafe { (p as *mut u32).write_unaligned(v.to_le()); } true } else { wr_slow(cpu, a, 4, v) } }
 
 #[no_mangle]
 pub extern "C" fn krono_recomp_run(cpu: &mut CpuState) -> u32 {

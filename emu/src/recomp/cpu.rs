@@ -45,6 +45,11 @@ pub struct CpuState {
     pub flash_len: usize,
     pub nor: *const u8,
     pub nor_len: usize,
+    pub host_ctx: *mut std::ffi::c_void,
+    /// Returns 1 if `[addr..addr+size]` was handled as MMIO/SCS and written to `*out`, 0 otherwise.
+    pub mmio_read: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32, usize, *mut u32) -> u32>,
+    /// Returns 1 if `[addr..addr+size]` was handled as MMIO/SCS, 0 otherwise.
+    pub mmio_write: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32, usize, u32) -> u32>,
 }
 
 impl CpuState {

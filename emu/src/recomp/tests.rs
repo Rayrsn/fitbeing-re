@@ -240,6 +240,9 @@ fn recomp_aot_lifts_real_v106_functions_matches_unicorn_and_benchmarks() {
         flash_len: xip.len(),
         nor: std::ptr::null(),
         nor_len: 0,
+        host_ctx: std::ptr::null_mut(),
+        mmio_read: None,
+        mmio_write: None,
     };
 
     // Differentially test lv_style_get_prop_flags, lv_style_prop_get_default, and 0x1005_8d9c across 0..=0x78 + 0xffff!
