@@ -1,8 +1,10 @@
 use super::{
     COL_ACCENT, COL_ACCENT_DIM, COL_CYAN, COL_MUTED, COL_PANEL, COL_SLATE, COL_TEXT,
 };
-use crate::font::{draw_str_centered, fmt_2d, fmt_u32};
-use crate::gfx::{draw_arc_deg_aa, draw_ring_aa, fill_circle_aa, fill_round_rect_aa};
+use crate::gfx::{
+    draw_arc_deg_aa, draw_ring_aa, draw_str_aa_centered, fill_circle_aa, fill_round_rect_aa,
+    fmt_2d, fmt_u32, FONT_BODY_19, FONT_CAPTION_14, FONT_DISPLAY_84,
+};
 use crate::hal::{read_rtc_date, read_rtc_time};
 use crate::state::OsState;
 
@@ -32,16 +34,14 @@ pub unsafe fn draw(fb: *mut u16, state: &OsState) {
         fill_circle_aa(fb, mx, my, r, col);
     }
 
-    draw_str_centered(fb, 233, 92, b"KRONO OS 0.4.0", 2, COL_ACCENT);
+    draw_str_aa_centered(fb, &FONT_CAPTION_14, 233, 96, b"KRONO OS 0.5", COL_ACCENT, 2);
 
     let mut hh = [0u8; 2];
     let mut mm = [0u8; 2];
-    let mut ss = [0u8; 2];
     fmt_2d(t.hour, &mut hh);
     fmt_2d(t.min, &mut mm);
-    fmt_2d(t.sec, &mut ss);
-    let time_buf = [hh[0], hh[1], b':', mm[0], mm[1], b':', ss[0], ss[1]];
-    draw_str_centered(fb, 233, 160, &time_buf, 6, COL_TEXT);
+    let time_buf = [hh[0], hh[1], b':', mm[0], mm[1]];
+    draw_str_aa_centered(fb, &FONT_DISPLAY_84, 233, 174, &time_buf, COL_TEXT, -1);
 
     let d = read_rtc_date();
     let mut y4 = [0u8; 10];
@@ -56,27 +56,27 @@ pub unsafe fn draw(fb: *mut u16, state: &OsState) {
     }
     date_buf[5..7].copy_from_slice(&mo);
     date_buf[8..10].copy_from_slice(&dy);
-    draw_str_centered(fb, 233, 224, &date_buf, 3, COL_MUTED);
+    draw_str_aa_centered(fb, &FONT_BODY_19, 233, 238, &date_buf, COL_MUTED, 0);
 
-    fill_round_rect_aa(fb, 82, 272, 302, 42, 21, COL_PANEL);
-    fill_circle_aa(fb, 102, 293, 4, if state.bt_on { COL_CYAN } else { COL_SLATE });
+    fill_round_rect_aa(fb, 92, 274, 282, 42, 21, COL_PANEL);
+    fill_circle_aa(fb, 114, 295, 4, if state.bt_on { COL_CYAN } else { COL_SLATE });
     let mut nb = [0u8; 10];
     let mut bb = [0u8; 10];
     let mut bp = [0u8; 10];
     let ts = fmt_u32(state.last_taps, &mut nb);
     let bs = fmt_u32(state.last_btns, &mut bb);
     let ps = fmt_u32(state.battery_pct as u32, &mut bp);
-    let mut line = [b' '; 24];
+    let mut line = [b' '; 28];
     let mut pos = 0;
-    for &c in b"T:" { line[pos] = c; pos += 1; }
-    for &c in ts { if pos < 24 { line[pos] = c; pos += 1; } }
-    for &c in b" B:" { if pos < 24 { line[pos] = c; pos += 1; } }
-    for &c in bs { if pos < 24 { line[pos] = c; pos += 1; } }
-    for &c in b" BAT:" { if pos < 24 { line[pos] = c; pos += 1; } }
-    for &c in ps { if pos < 24 { line[pos] = c; pos += 1; } }
-    if pos < 24 { line[pos] = b'%'; pos += 1; }
-    draw_str_centered(fb, 240, 286, &line[..pos], 2, COL_TEXT);
+    for &c in b"T " { line[pos] = c; pos += 1; }
+    for &c in ts { if pos < 28 { line[pos] = c; pos += 1; } }
+    for &c in b"   B " { if pos < 28 { line[pos] = c; pos += 1; } }
+    for &c in bs { if pos < 28 { line[pos] = c; pos += 1; } }
+    for &c in b"   BAT " { if pos < 28 { line[pos] = c; pos += 1; } }
+    for &c in ps { if pos < 28 { line[pos] = c; pos += 1; } }
+    if pos < 28 { line[pos] = b'%'; pos += 1; }
+    draw_str_aa_centered(fb, &FONT_CAPTION_14, 240, 295, &line[..pos], COL_TEXT, 0);
 
     fill_round_rect_aa(fb, 133, 338, 200, 48, 24, COL_ACCENT_DIM);
-    draw_str_centered(fb, 233, 355, b"SETTINGS", 2, COL_ACCENT);
+    draw_str_aa_centered(fb, &FONT_BODY_19, 233, 362, b"Settings", COL_ACCENT, 0);
 }

@@ -4,7 +4,6 @@
 #![no_std]
 #![no_main]
 
-mod font;
 mod gfx;
 mod gps;
 mod hal;
