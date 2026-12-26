@@ -288,7 +288,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `e2034f6` | Added `pack_ptfs` + `ptfs-pack` CLI (`5548512`) and Mask ROM `0x703c` (`strrchr`) + `0x7050` (`strtok_r`) (`9cc3375`); **61/61 tests passing** |
 | 2026-12-26 | `e7f0c45` | Implemented verified Mask ROM Q30 trig `0x70c0` (`sw_cos30`) + `0x70c4` (`sw_sin30`) (`a269489`, **20/27** slots); **62/62 tests passing** |
 | 2026-12-26 | `7804d0b` | Recovered exact `ATS3085S` `PWM` (`0x4006_0000`, stride `0x100`, 4 ch) & `Audio` (`0x4005_c000`) (`4829cd1`); **63/63 tests passing** |
-| 2026-12-26 | `vglite-mmio` | Located `vg_lite_hal_peek` (`0x100b_644c`) & `vg_lite_hal_poke` (`0x100b_a9fc`) covering the 6 `VGLite` regs (`0x0000` CTL soft-reset self-clear, `0x0004` IDLE, `0x0010` INTR_ACK, `0x0014` INTR_EN, `0x0100` CLK_CTL, `0x0104` MOD_EN, `0x0500/0504` CMD_ADDR/CTRL); added soft-reset self-clear and `vglite_cmd_trigger` tuple in `emu/src/mmio.rs` (`mmio::tests` 12/12 passing) |
+| 2026-12-26 | `5cc4363` | Verified `VGLite` `hal_peek`/`hal_poke` register map (`0x4007_0000` soft-reset self-clear, `vglite_cmd_trigger`, `3e76cc9`) |
+| 2026-12-26 | `vglite-parser` | Added Vivante `VGLite` 64-bit command-buffer parser (`emu/src/cpu/vglite.rs`: `END`/`STATE`/`STALL`/`RETURN`/`DRAW`/`CALL`/`WAIT`/`EVENT`) wired directly to `mmio.vglite_cmd_trigger` over `SharedBus` (`8d13bc1`, logging submission summaries in `auto_events`); full suite re-verified |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
