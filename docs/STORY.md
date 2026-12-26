@@ -383,7 +383,7 @@ Verified with new regression test `real_firmware_swipe_advances_oobe_page1_to_qr
 # Run the full test suite (includes welcome logo, view 76, view 59, and flash-dumper tests)
 cargo test --release --manifest-path emu/Cargo.toml
 
-# Launch the interactive desktop emulator GUI (real FW pixels + Skip OOBE enabled by default)
+# Launch the interactive desktop emulator GUI (real FW pixels; boots into OOBE by default)
 ./emu/target/release/krono-emu ui input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota
 
 # Headless capture: real watchface (dial_ui / view 59)

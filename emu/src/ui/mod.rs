@@ -56,7 +56,7 @@ impl KronoEmuApp {
     fn new(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<Self> {
         let ota = OtaImage::from_file(&ota_path)?;
         let mut session = EmulatorSession::new(ota)?;
-        session.set_skip_oobe(true);
+        session.set_skip_oobe(false);
         session.running = session.boot_ok;
         let face_mgr = WatchFaceManager::discover(&ota_path, explicit_face.as_deref());
         Ok(Self {
@@ -70,7 +70,7 @@ impl KronoEmuApp {
             last_fb_frame: 0,
             last_surf_sig: 0,
             prefer_real_fb: true,
-            skip_oobe: true,
+            skip_oobe: false,
             face_mgr,
             face_texture: None,
             last_face_key: (usize::MAX, false, 99, 99),
