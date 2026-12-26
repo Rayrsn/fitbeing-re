@@ -115,6 +115,9 @@ pub enum InsnKind {
     Cps { disable: bool, primask: bool, faultmask: bool },
     /// `svc imm8`.
     Svc { imm: u8 },
+    /// `vpush {s/d...}` / `vpop {s/d...}` (double=`true` for `d0..d15`, `words` = 32-bit slot count).
+    Vpush { first_reg: u8, words: u8, double: bool },
+    Vpop { first_reg: u8, words: u8, double: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,5 +842,41 @@ fn decode_t32(pc: u32, hw1: u32, hw2: u32) -> Option<InsnKind> {
         return None;
     }
 
+    // VFP VPUSH / VPOP (1110_1101_0d10_1101 / 1110_1100_1d11_1101, cp = 101x)
+    if (hw1 & 0xffbf) == 0xed2d && (hw2 & 0x0e00) == 0x0a00 {
+        let d = ((hw1 >> 6) & 1) as u8;
+        let vd = ((hw2 >> 12) & 0xf) as u8;
+        let double = (hw2 & 0x0100) != 0;
+        let first_reg = if double { (d << 4) | vd } else { (vd << 1) | d };
+        let words = (hw2 & 0xff) as u8;
+        return Some(InsnKind::Vpush { first_reg, words, double });
+    }
+    if (hw1 & 0xffbf) == 0xecbd && (hw2 & 0x0e00) == 0x0a00 {
+        let d = ((hw1 >> 6) & 1) as u8;
+        let vd = ((hw2 >> 12) & 0xf) as u8;
+        let double = (hw2 & 0x0100) != 0;
+        let first_reg = if double { (d << 4) | vd } else { (vd << 1) | d };
+        let words = (hw2 & 0xff) as u8;
+        return Some(InsnKind::Vpop { first_reg, words, double });
+    }
+
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_vpush_and_vpop_d8() {
+        let vpush_bytes = [0x2d, 0xed, 0x02, 0x8b]; // real v1.0.6 @ 0x1016_9dca
+        let insn = decode(0x1016_9dca, &vpush_bytes).expect("decode vpush {d8}");
+        assert_eq!(insn.len, 4);
+        assert_eq!(insn.kind, InsnKind::Vpush { first_reg: 8, words: 2, double: true });
+
+        let vpop_bytes = [0xbd, 0xec, 0x02, 0x8b];
+        let insn2 = decode(0x1016_9e00, &vpop_bytes).expect("decode vpop {d8}");
+        assert_eq!(insn2.len, 4);
+        assert_eq!(insn2.kind, InsnKind::Vpop { first_reg: 8, words: 2, double: true });
+    }
 }

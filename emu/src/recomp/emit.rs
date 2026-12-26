@@ -970,6 +970,9 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
                 let _ = writeln!(out, "{pfx}cpu.primask = {v};");
             }
         }
+        InsnKind::Vpush { .. } | InsnKind::Vpop { .. } => {
+            let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;");
+        }
     }
 }
 
