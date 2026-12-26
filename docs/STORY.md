@@ -291,7 +291,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `5cc4363` | Verified `VGLite` `hal_peek`/`hal_poke` register map (`0x4007_0000` soft-reset self-clear, `vglite_cmd_trigger`, `3e76cc9`) |
 | 2026-12-26 | `a2ff013` | Added Vivante `VGLite` 64-bit command-buffer parser (`emu/src/cpu/vglite.rs`, `8d13bc1`); **64/64 tests passing** |
 | 2026-12-26 | `60a4ff1` | Verified `DAC_0` (`0x4005_c000`) registers (`c2b2a4f`); **65/65 tests passing** |
-| 2026-12-26 | `vglite-70a0` | Shadowed `VGLite` `STATE` register values & fixed even-count qword skip in `emu/src/cpu/vglite.rs` (`af6165a`), and implemented verified Mask ROM slot `0x0000_70a0` (`sw_blend_a8_over_rgb565`, caller @ `0x1019_8784`, **21/27** referenced `v1.0.6` ROM slots now implemented!) |
+| 2026-12-26 | `bb8e75a` | Shadowed `VGLite` `STATE` regs (`af6165a`) and implemented Mask ROM `0x70a0` `sw_blend_a8_over_rgb565` (`33573c6`); **66/66 tests passing** |
+| 2026-12-26 | `rom-70c8` | Implemented verified Mask ROM slot `0x0000_70c8` (`sw_rotate_point`, uniform-scale Q30 rotation @ `0x1019_9340..0x1019_93f2`), bringing coverage to **22/27** referenced `v1.0.6` ROM slots (5 SW blit slots left: `0x70a8`, `0x70b0`, `0x70d4`, `0x70dc`, `0x70e4`) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
