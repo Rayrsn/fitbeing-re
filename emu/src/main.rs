@@ -42,6 +42,9 @@ enum Commands {
         /// Simulate a paired watch so launcher skips first-boot Language OOBE and opens dial_ui (view 59)
         #[arg(long, default_value_t = false)]
         skip_oobe: bool,
+        /// Optional flat 16 MiB SPI NOR image for persistent read/write storage
+        #[arg(long)]
+        nor: Option<PathBuf>,
     },
     /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
     Call {
@@ -140,6 +143,9 @@ enum Commands {
         /// Directory to save GUI screenshots and frame-time metrics (metrics.jsonl)
         #[arg(long)]
         screenshot_dir: Option<PathBuf>,
+        /// Optional flat 16 MiB SPI NOR image for persistent read/write storage
+        #[arg(long)]
+        nor: Option<PathBuf>,
     },
 }
 
@@ -184,6 +190,7 @@ fn main() -> Result<()> {
             max_steps,
             dump_fb,
             skip_oobe,
+            nor,
         } => {
             let img = OtaImage::from_file(&path)?;
             let (ok, _) = img.verify();
@@ -196,7 +203,7 @@ fn main() -> Result<()> {
                 img.vectors.reset_handler, img.vectors.initial_sp
             );
             let (report, fb_rgba) =
-                cpu::run_boot_with_fb(&img, max_steps, dump_fb.is_some(), skip_oobe)?;
+                cpu::run_boot_with_nor(&img, max_steps, dump_fb.is_some(), skip_oobe, None, nor.as_deref())?;
             cpu::print_report(&report);
             if let Some(out_path) = dump_fb {
                 if let Some(rgba) = fb_rgba {
@@ -432,8 +439,9 @@ fn main() -> Result<()> {
             skip_oobe,
             script,
             screenshot_dir,
+            nor,
         } => {
-            ui::launch_ui(path, face, skip_oobe, script, screenshot_dir)?;
+            ui::launch_ui(path, face, skip_oobe, nor, script, screenshot_dir)?;
         }
     }
     Ok(())

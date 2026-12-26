@@ -81,6 +81,16 @@ impl EmuWorker {
         battery_pct: u8,
         prefer_real_fb: bool,
     ) -> Result<Self> {
+        Self::spawn_with_nor(ota_path, skip_oobe, battery_pct, prefer_real_fb, None)
+    }
+
+    pub fn spawn_with_nor(
+        ota_path: PathBuf,
+        skip_oobe: bool,
+        battery_pct: u8,
+        prefer_real_fb: bool,
+        nor_path: Option<PathBuf>,
+    ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EmuCmd>();
         let (snap_tx, snap_rx) = mpsc::channel::<UiSnapshot>();
         let (init_tx, init_rx) = mpsc::channel::<Result<UiSnapshot>>();
@@ -91,7 +101,7 @@ impl EmuWorker {
                 // Construct Unicorn & EmulatorSession directly on the worker thread (not Send).
                 let init = (|| -> Result<EmulatorSession> {
                     let ota = OtaImage::from_file(&ota_path)?;
-                    let mut session = EmulatorSession::new(ota)?;
+                    let mut session = EmulatorSession::new_with_nor(ota, nor_path)?;
                     session.set_skip_oobe(skip_oobe);
                     session.set_battery_pct(battery_pct);
                     session.running = session.boot_ok;

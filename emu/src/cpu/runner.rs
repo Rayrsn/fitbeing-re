@@ -3,7 +3,7 @@ use super::display::decode_rgb565_to_rgba;
 use super::engines::{BtEngine, GpuEngine};
 use super::exc::{enter_exception, handle_exc_return};
 use super::hooks::{attach_code_hook, attach_intr_hook};
-use super::{setup_unicorn, FirmwareProfile, HookState, RunReport, RETURN_SENTINEL};
+use super::{setup_unicorn, setup_unicorn_with_nor, FirmwareProfile, HookState, RunReport, RETURN_SENTINEL};
 use crate::flash::NorFlashImage;
 use crate::mmio::{describe_addr, MmioState};
 use crate::ota::OtaImage;
@@ -262,7 +262,19 @@ pub fn run_boot_with_options(
     skip_oobe: bool,
     rtc_override: Option<chrono::NaiveDateTime>,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
-    let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn(ota)?;
+    run_boot_with_nor(ota, max_steps, capture_fb, skip_oobe, rtc_override, None)
+}
+
+pub fn run_boot_with_nor(
+    ota: &OtaImage,
+    max_steps: usize,
+    capture_fb: bool,
+    skip_oobe: bool,
+    rtc_override: Option<chrono::NaiveDateTime>,
+    nor_path: Option<&std::path::Path>,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
+    let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn_with_nor(ota, nor_path)?;
+    let nor_persist = Rc::clone(&nor);
     mmio.borrow_mut().rtc_override = rtc_override;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
@@ -274,7 +286,13 @@ pub fn run_boot_with_options(
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    execute_oneshot(uc, mmio, nor, gpu, bt, bus, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)
+    let res = execute_oneshot(uc, mmio, nor, gpu, bt, bus, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)?;
+    if let Some(path) = nor_path {
+        if let Some(ref img) = *nor_persist.borrow() {
+            img.save_to_file(path)?;
+        }
+    }
+    Ok(res)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {

@@ -7,7 +7,7 @@ mod profile;
 mod recomp;
 mod runner;
 
-pub use runner::{print_report, run_boot_with_fb, run_function};
+pub use runner::{print_report, run_boot_with_fb, run_boot_with_nor, run_function};
 #[cfg(test)]
 pub use runner::run_boot_with_options;
 
@@ -386,6 +386,20 @@ pub(in crate::cpu) fn setup_unicorn(
     Rc<RefCell<BtEngine>>,
     SharedBus,
 )> {
+    setup_unicorn_with_nor(ota, None)
+}
+
+pub(in crate::cpu) fn setup_unicorn_with_nor(
+    ota: &OtaImage,
+    nor_path: Option<&std::path::Path>,
+) -> Result<(
+    Unicorn<'static, ()>,
+    Rc<RefCell<MmioState>>,
+    Rc<RefCell<Option<NorFlashImage>>>,
+    Rc<RefCell<GpuEngine>>,
+    Rc<RefCell<BtEngine>>,
+    SharedBus,
+)> {
     let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS)
         .map_err(|e| anyhow!("failed to create Unicorn ARM Cortex-M4F: {e:?}"))?;
 
@@ -408,7 +422,22 @@ pub(in crate::cpu) fn setup_unicorn(
     uc.mem_write(ALIAS1_BASE, &xip[..a1_len])
         .map_err(|e| anyhow!("mem_write alias 0x0100_0000 failed: {e:?}"))?;
 
-    let nor = Rc::new(RefCell::new(NorFlashImage::load_default(ota)));
+    let loaded_nor = match nor_path {
+        Some(p) => {
+            let mut img = NorFlashImage::from_image_file(p)
+                .ok_or_else(|| anyhow!("failed to load persistent NOR image {}", p.display()))?;
+            // Overlay active fw0_sys with the OTA image being booted so XIP stays coherent.
+            let fw_start = NOR_FW0_SYS_OFFSET as usize;
+            let fw_len = xip.len().min(0x0021_0000);
+            if fw_start + fw_len <= img.data.len() {
+                img.data[fw_start..fw_start + fw_len].copy_from_slice(&xip[..fw_len]);
+                img.loaded_parts.push(("fw0_sys(ota)", NOR_FW0_SYS_OFFSET, fw_len));
+            }
+            Some(img)
+        }
+        None => NorFlashImage::load_default(ota),
+    };
+    let nor = Rc::new(RefCell::new(loaded_nor));
     let nor_snapshot = nor.borrow().as_ref().map(|img| img.data.clone());
     let shared_bus = SharedBus::new(xip[..copy_len].to_vec(), nor_snapshot)?;
 
@@ -538,6 +567,8 @@ pub struct EmulatorSession {
     bt_engine: Rc<RefCell<BtEngine>>,
     /// Host-backed SRAM/PSRAM kept alive strictly longer than `uc` (dropped after `uc`).
     _shared_bus: SharedBus,
+    nor_rc: Rc<RefCell<Option<NorFlashImage>>>,
+    nor_backing_path: Option<std::path::PathBuf>,
     aot_engine: Option<crate::recomp::runtime::AotEngine>,
     aot_cpu: crate::recomp::cpu::CpuState,
     last_logged_mmio: usize,
@@ -545,6 +576,10 @@ pub struct EmulatorSession {
 
 impl EmulatorSession {
     pub fn new(ota: OtaImage) -> Result<Self> {
+        Self::new_with_nor(ota, None)
+    }
+
+    pub fn new_with_nor(ota: OtaImage, nor_path: Option<std::path::PathBuf>) -> Result<Self> {
         let (boot_ok, boot_checks) = ota.verify();
         let mut flash = VirtualFlash::default_btalk3_gps();
         let mut logs = Vec::new();
@@ -569,7 +604,8 @@ impl EmulatorSession {
             }
         };
 
-        let (mut uc, mmio, nor, gpu_engine, bt_engine, shared_bus) = setup_unicorn(&ota)?;
+        let (mut uc, mmio, nor, gpu_engine, bt_engine, shared_bus) =
+            setup_unicorn_with_nor(&ota, nor_path.as_deref())?;
         if let Some(ref img) = *nor.borrow() {
             logs.push(format!(
                 "[FLASH] Mounted real 16 MiB SPI NOR dump ({} partitions)",
@@ -653,10 +689,23 @@ impl EmulatorSession {
             gpu_engine,
             bt_engine,
             _shared_bus: shared_bus,
+            nor_rc: nor,
+            nor_backing_path: nor_path,
             aot_engine: None,
             aot_cpu,
             last_logged_mmio: 0,
         })
+    }
+
+    /// Flushes in-memory SPI NOR modifications back to `--nor <img_path>` when configured.
+    pub fn save_nor(&self) -> std::io::Result<bool> {
+        if let Some(ref path) = self.nor_backing_path {
+            if let Some(ref img) = *self.nor_rc.borrow() {
+                img.save_to_file(path)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Loads a prebuilt cached pure-Rust AOT module (`libkrono_aot_v106_full.so` or `KRONO_AOT_SO`)
@@ -1819,7 +1868,9 @@ impl EmulatorSession {
 
     pub fn reset(&mut self) -> Result<()> {
         let ota = self.ota.clone();
-        *self = Self::new(ota)?;
+        let nor_path = self.nor_backing_path.clone();
+        let _ = self.save_nor();
+        *self = Self::new_with_nor(ota, nor_path)?;
         Ok(())
     }
 
@@ -1954,6 +2005,12 @@ impl EmulatorSession {
             return None;
         }
         Some(decode_rgb565_to_rgba(&raw, width, height))
+    }
+}
+
+impl Drop for EmulatorSession {
+    fn drop(&mut self) {
+        let _ = self.save_nor();
     }
 }
 

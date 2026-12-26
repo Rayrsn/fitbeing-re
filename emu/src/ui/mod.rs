@@ -56,11 +56,13 @@ impl KronoEmuApp {
         ota_path: PathBuf,
         explicit_face: Option<PathBuf>,
         skip_oobe: bool,
+        nor_path: Option<PathBuf>,
         harness: Option<GuiHarness>,
     ) -> Result<Self> {
         let battery_pct = 78;
         let prefer_real_fb = true;
-        let worker = EmuWorker::spawn(ota_path.clone(), skip_oobe, battery_pct, prefer_real_fb)?;
+        let worker =
+            EmuWorker::spawn_with_nor(ota_path.clone(), skip_oobe, battery_pct, prefer_real_fb, nor_path)?;
         let face_mgr = WatchFaceManager::discover(&ota_path, explicit_face.as_deref());
         Ok(Self {
             worker,
@@ -390,11 +392,12 @@ pub fn launch_ui(
     ota_path: PathBuf,
     explicit_face: Option<PathBuf>,
     skip_oobe: bool,
+    nor_path: Option<PathBuf>,
     script_path: Option<PathBuf>,
     screenshot_dir: Option<PathBuf>,
 ) -> Result<()> {
     let harness = GuiHarness::from_options(script_path.as_deref(), screenshot_dir.as_deref())?;
-    let app = KronoEmuApp::new(ota_path, explicit_face, skip_oobe, harness)?;
+    let app = KronoEmuApp::new(ota_path, explicit_face, skip_oobe, nor_path, harness)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1220.0, 760.0])
