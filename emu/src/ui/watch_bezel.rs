@@ -271,6 +271,9 @@ impl KronoEmuApp {
 
         // Touchscreen interaction layer (Tap, Long-Press, Swipe Up/Down/Left/Right)
         let screen_rect = Rect::from_center_size(center, Vec2::splat(screen_r * 2.0));
+        if let Some(h) = self.harness.as_mut() {
+            h.last_screen_rect = Some(screen_rect);
+        }
         let touch_resp = ui.interact(
             screen_rect,
             ui.id().with("watch_touch_screen"),
@@ -291,12 +294,21 @@ impl KronoEmuApp {
                         let tx = wp.x.clamp(0.0, 465.0) as u16;
                         let ty = wp.y.clamp(0.0, 465.0) as u16;
                         if self.screen_press_start.is_none() {
-                            self.session.inject_touch_and_pump(tx, ty, false);
-                            self.session.inject_touch_and_pump(tx, ty, true);
+                            self.pending_touches.push_back((tx, ty, false));
+                            self.pending_touches.push_back((tx, ty, true));
                             self.last_touch_xy = Some((tx, ty));
                             self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         } else if self.last_touch_xy != Some((tx, ty)) {
-                            self.session.inject_touch_and_pump(tx, ty, true);
+                            // Coalesce consecutive queued move samples so drags stay snappy.
+                            if let Some(last) = self.pending_touches.back_mut() {
+                                if last.2 {
+                                    *last = (tx, ty, true);
+                                } else {
+                                    self.pending_touches.push_back((tx, ty, true));
+                                }
+                            } else {
+                                self.pending_touches.push_back((tx, ty, true));
+                            }
                             self.last_touch_xy = Some((tx, ty));
                             self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         }
@@ -323,11 +335,11 @@ impl KronoEmuApp {
                     .unwrap_or(start_pos);
                 let w_end = to_watch(end_pos);
                 if self.prefer_real_fb {
-                    self.session.inject_touch_and_pump(
+                    self.pending_touches.push_back((
                         w_end.x.clamp(0.0, 465.0) as u16,
                         w_end.y.clamp(0.0, 465.0) as u16,
                         false,
-                    );
+                    ));
                     self.last_touch_xy = None;
                     self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                 } else if !self.screen_long_fired {

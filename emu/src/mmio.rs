@@ -352,6 +352,10 @@ impl MmioState {
             let cur = self.regs.get(&0x4004_8008).copied().unwrap_or(0);
             self.regs.insert(0x4004_8008, cur | 0x04);
             self.i2c1_irq_pending = true;
+        } else if addr == 0x4001_8004 {
+            // Actions CACHE_OP_CTL: bit 0 (START/BUSY) self-clears immediately once the
+            // cache invalidate/writeback finishes (avoids spinning in 0x100c_458a).
+            self.regs.insert(addr, value & !1);
         } else if (0x4001_c104..=0x4001_ca04).contains(&addr)
             && ((addr - 0x4001_c104) % 0x100) == 0
             && (value & 1) != 0

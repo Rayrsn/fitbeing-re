@@ -1,0 +1,20 @@
+wait_ready
+tab bootloader
+wait_ms 300
+screenshot 01_view76_bootloader.png
+tap 233 400
+wait_ms 1000
+screenshot 02_page1_welcome.png
+swipe 380 233 80 233 8
+wait_ms 1000
+screenshot 03_page2_appguide.png
+swipe 380 233 80 233 8
+wait_ms 1000
+screenshot 04_page3_pair_qr.png
+tab console
+pair
+wait_ms 1000
+screenshot 05_well_done_console.png
+wait_ms 2500
+screenshot 06_after_pair_launcher.png
+quit

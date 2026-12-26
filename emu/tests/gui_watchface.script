@@ -1,0 +1,11 @@
+wait_ready
+tab cpu
+wait_ms 3000
+screenshot 01_watchface_cpu.png
+swipe 380 233 80 233 8
+wait_ms 1500
+screenshot 02_swipe_activity.png
+swipe 80 233 380 233 8
+wait_ms 1500
+screenshot 03_swipe_back_watchface.png
+quit

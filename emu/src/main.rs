@@ -62,6 +62,15 @@ enum Commands {
         /// Optional path to a watch face directory (defaults to stock Dynamic 1 / bymm_1023_03)
         #[arg(long)]
         face: Option<PathBuf>,
+        /// Simulate a paired watch so launcher skips first-boot OOBE and opens dial_ui (view 59)
+        #[arg(long, default_value_t = false)]
+        skip_oobe: bool,
+        /// Optional path to a scripted GUI test sequence (wait_ready, tap, swipe, pair, tab, screenshot, quit)
+        #[arg(long)]
+        script: Option<PathBuf>,
+        /// Directory to save GUI screenshots and frame-time metrics (metrics.jsonl)
+        #[arg(long)]
+        screenshot_dir: Option<PathBuf>,
     },
 }
 
@@ -151,8 +160,14 @@ fn main() -> Result<()> {
             let report = cpu::run_function(&img, addr_val, &parsed_args, max_steps)?;
             cpu::print_report(&report);
         }
-        Commands::Ui { ota: path, face } => {
-            ui::launch_ui(path, face)?;
+        Commands::Ui {
+            ota: path,
+            face,
+            skip_oobe,
+            script,
+            screenshot_dir,
+        } => {
+            ui::launch_ui(path, face, skip_oobe, script, screenshot_dir)?;
         }
     }
     Ok(())

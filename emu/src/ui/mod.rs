@@ -1,3 +1,4 @@
+mod harness;
 mod panels;
 mod watch_bezel;
 
@@ -7,6 +8,8 @@ use crate::watch_os::{WatchAction, WatchOsState};
 use crate::watchface::{WatchFaceManager, FACE_SIZE};
 use anyhow::{anyhow, Result};
 use eframe::egui::{self, Color32, ColorImage, Pos2, TextureHandle, TextureOptions};
+use harness::GuiHarness;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,7 @@ struct KronoEmuApp {
     last_rtc_tick: Option<Instant>,
     vsync_until: Option<Instant>,
     pair_finish_at: Option<Instant>,
+    paired: bool,
     last_vsync_tick: Option<Instant>,
     last_touch_xy: Option<(u16, u16)>,
     watch_os: WatchOsState,
@@ -50,13 +54,20 @@ struct KronoEmuApp {
     crown_long_fired: bool,
     btn_press_start: Option<Instant>,
     btn_long_fired: bool,
+    pending_touches: VecDeque<(u16, u16, bool)>,
+    harness: Option<GuiHarness>,
 }
 
 impl KronoEmuApp {
-    fn new(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<Self> {
+    fn new(
+        ota_path: PathBuf,
+        explicit_face: Option<PathBuf>,
+        skip_oobe: bool,
+        harness: Option<GuiHarness>,
+    ) -> Result<Self> {
         let ota = OtaImage::from_file(&ota_path)?;
         let mut session = EmulatorSession::new(ota)?;
-        session.set_skip_oobe(false);
+        session.set_skip_oobe(skip_oobe);
         session.running = session.boot_ok;
         let face_mgr = WatchFaceManager::discover(&ota_path, explicit_face.as_deref());
         Ok(Self {
@@ -70,7 +81,7 @@ impl KronoEmuApp {
             last_fb_frame: 0,
             last_surf_sig: 0,
             prefer_real_fb: true,
-            skip_oobe: false,
+            skip_oobe,
             face_mgr,
             face_texture: None,
             last_face_key: (usize::MAX, false, 99, 99),
@@ -82,6 +93,7 @@ impl KronoEmuApp {
             last_rtc_tick: None,
             vsync_until: None,
             pair_finish_at: None,
+            paired: false,
             last_vsync_tick: None,
             last_touch_xy: None,
             watch_os: WatchOsState::new(),
@@ -91,6 +103,8 @@ impl KronoEmuApp {
             crown_long_fired: false,
             btn_press_start: None,
             btn_long_fired: false,
+            pending_touches: VecDeque::new(),
+            harness,
         })
     }
 
@@ -131,8 +145,10 @@ impl KronoEmuApp {
                 self.last_rtc_tick = None;
                 self.vsync_until = None;
                 self.pair_finish_at = None;
+                self.paired = false;
                 self.last_vsync_tick = None;
                 self.last_touch_xy = None;
+                self.pending_touches.clear();
                 self.watch_os.reset();
                 self.aod_dimmed = false;
             }
@@ -142,7 +158,18 @@ impl KronoEmuApp {
 }
 
 impl eframe::App for KronoEmuApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(h) = self.harness.as_mut() {
+            h.queue_raw_events(raw_input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_t0 = Instant::now();
+        let (_fb_addr0, fb_frame0) = self.session.fb_info();
+        if let Some(h) = self.harness.as_mut() {
+            h.begin_frame(self.session.total_steps, self.session.idle_wfi_hits, fb_frame0);
+        }
         self.watch_os.tick();
         if self.watch_os.needs_animation_repaint() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -171,14 +198,51 @@ impl eframe::App for KronoEmuApp {
                 }
                 ctx.request_repaint();
             } else {
-                let _ = self.session.step_n(60_000);
+                let st_t0 = Instant::now();
+                if self.session.is_idle_wfi() {
+                    let _ = self.session.step_n(60_000);
+                } else {
+                    // Adaptive burst while the firmware is actively rendering/preloading so
+                    // neighbors (Activity/Suggestions) finish ~4x faster without dropping FPS.
+                    while st_t0.elapsed() < Duration::from_millis(12)
+                        && !self.session.is_idle_wfi()
+                        && self.session.stop_reason.is_none()
+                    {
+                        let _ = self.session.step_n(120_000);
+                    }
+                    ctx.request_repaint();
+                }
+                if let Some(h) = self.harness.as_mut() {
+                    h.cur_metrics.step_ms += st_t0.elapsed().as_secs_f32() * 1000.0;
+                }
+                // Drain queued Real FW FB touches non-blockingly only when the CPU is parked
+                // cleanly at idle `wfi` (prevents 300ms+ UI stalls and dropped drags mid-preload).
+                if self.prefer_real_fb && self.session.is_idle_wfi() {
+                    if let Some((tx, ty, pressed)) = self.pending_touches.pop_front() {
+                        let tt0 = Instant::now();
+                        let _ = self.session.inject_touch_and_pump(tx, ty, pressed);
+                        self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
+                        if let Some(h) = self.harness.as_mut() {
+                            h.cur_metrics.touch_ms += tt0.elapsed().as_secs_f32() * 1000.0;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                if !self.pending_touches.is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
                 // After displaying the real "Well Done" bind_result_view for ~2s, finish the
                 // transition into launcher (dial_ui, view 59) via the firmware's bind_result_done().
                 if let Some(deadline) = self.pair_finish_at {
                     if Instant::now() >= deadline && self.session.is_idle_wfi() {
                         self.pair_finish_at = None;
+                        let pt0 = Instant::now();
                         if self.session.finish_pair() {
+                            self.skip_oobe = true;
                             self.vsync_until = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        if let Some(h) = self.harness.as_mut() {
+                            h.cur_metrics.vsync_ms += pt0.elapsed().as_secs_f32() * 1000.0;
                         }
                     } else {
                         ctx.request_repaint_after(Duration::from_millis(16));
@@ -198,9 +262,13 @@ impl eframe::App for KronoEmuApp {
                         .map(|t| t.elapsed() >= Duration::from_millis(16))
                         .unwrap_or(true);
                     if due {
-                        self.last_vsync_tick = Some(Instant::now());
+                        let vt0 = Instant::now();
+                        self.last_vsync_tick = Some(vt0);
                         let _ = self.session.tick_ui_vsync();
                         let _ = self.session.pump_lvgl_task_handler();
+                        if let Some(h) = self.harness.as_mut() {
+                            h.cur_metrics.vsync_ms += vt0.elapsed().as_secs_f32() * 1000.0;
+                        }
                     }
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
@@ -212,7 +280,11 @@ impl eframe::App for KronoEmuApp {
                         if last.elapsed() >= Duration::from_secs(1) {
                             let elapsed_ms = last.elapsed().as_millis().clamp(1, 5_000) as u32;
                             self.last_rtc_tick = Some(now);
+                            let rt0 = Instant::now();
                             let _ = self.session.tick_watchface(elapsed_ms);
+                            if let Some(h) = self.harness.as_mut() {
+                                h.cur_metrics.rtc_ms += rt0.elapsed().as_secs_f32() * 1000.0;
+                            }
                         }
                     } else {
                         self.last_rtc_tick = Some(now);
@@ -241,11 +313,15 @@ impl eframe::App for KronoEmuApp {
                 || surf_sig != self.last_surf_sig
                 || self.fb_texture.is_none())
         {
+            let ft0 = Instant::now();
             if let Some(rgba) = self.session.read_framebuffer_rgba(FACE_SIZE, FACE_SIZE) {
                 let img = ColorImage::from_rgba_unmultiplied([FACE_SIZE, FACE_SIZE], &rgba);
                 self.fb_texture = Some(ctx.load_texture("watch_fb", img, TextureOptions::LINEAR));
                 self.last_fb_frame = fb_frame;
                 self.last_surf_sig = surf_sig;
+            }
+            if let Some(h) = self.harness.as_mut() {
+                h.cur_metrics.fb_ms += ft0.elapsed().as_secs_f32() * 1000.0;
             }
         }
 
@@ -321,6 +397,7 @@ impl eframe::App for KronoEmuApp {
                         }
                         if self.prefer_real_fb
                             && !self.skip_oobe
+                            && !self.paired
                             && self.session.boot_stage == BootStage::DisplayReady
                         {
                             let pair_btn = egui::Button::new(
@@ -332,6 +409,7 @@ impl eframe::App for KronoEmuApp {
                             if ui.add_sized([156.0, 30.0], pair_btn).clicked()
                                 && self.session.simulate_pair()
                             {
+                                self.paired = true;
                                 self.vsync_until = Some(Instant::now() + Duration::from_secs(5));
                                 self.pair_finish_at = Some(Instant::now() + Duration::from_secs(2));
                             }
@@ -346,28 +424,35 @@ impl eframe::App for KronoEmuApp {
                         if ui.checkbox(&mut self.skip_oobe, "Skip OOBE").changed() {
                             self.session.set_skip_oobe(self.skip_oobe);
                         }
-                        if ui.checkbox(&mut self.aod_dimmed, "AOD Dim").changed() {
-                            self.watch_os.aod_dimmed = self.aod_dimmed;
-                        }
+                        ui.add_enabled_ui(!self.prefer_real_fb, |ui| {
+                            if ui.checkbox(&mut self.aod_dimmed, "AOD Dim").changed() {
+                                self.watch_os.aod_dimmed = self.aod_dimmed;
+                            }
+                        });
                     });
 
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Watch Face:");
-                        let selected_label = self.face_mgr.active_label().to_string();
-                        let mut next_idx = self.face_mgr.selected_idx;
-                        egui::ComboBox::from_id_salt("watch_face_combo")
-                            .width(260.0)
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                for (i, face) in self.face_mgr.faces.iter().enumerate() {
-                                    ui.selectable_value(&mut next_idx, i, &face.label);
-                                }
-                            });
-                        if next_idx != self.face_mgr.selected_idx {
-                            self.face_mgr.select(next_idx);
-                        }
+                    ui.add_enabled_ui(!self.prefer_real_fb, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Watch Face:");
+                            let selected_label = self.face_mgr.active_label().to_string();
+                            let mut next_idx = self.face_mgr.selected_idx;
+                            egui::ComboBox::from_id_salt("watch_face_combo")
+                                .width(260.0)
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for (i, face) in self.face_mgr.faces.iter().enumerate() {
+                                        ui.selectable_value(&mut next_idx, i, &face.label);
+                                    }
+                                });
+                            if next_idx != self.face_mgr.selected_idx {
+                                self.face_mgr.select(next_idx);
+                            }
+                        });
                     });
+                    if self.prefer_real_fb {
+                        ui.weak("Watch Face & AOD Dim apply to Mock UI only (uncheck Real FW FB).");
+                    }
 
                     ui.add_space(6.0);
                     ui.add(
@@ -411,6 +496,11 @@ impl eframe::App for KronoEmuApp {
                 RightTab::BootConsole => self.draw_console_tab(ui),
             });
         });
+
+        self.tick_harness(ctx);
+        if let Some(h) = self.harness.as_mut() {
+            h.end_frame(frame_t0.elapsed().as_secs_f32() * 1000.0);
+        }
     }
 }
 
@@ -423,8 +513,15 @@ pub(super) fn parse_hex_or_dec(s: &str) -> Result<u64> {
     }
 }
 
-pub fn launch_ui(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<()> {
-    let app = KronoEmuApp::new(ota_path, explicit_face)?;
+pub fn launch_ui(
+    ota_path: PathBuf,
+    explicit_face: Option<PathBuf>,
+    skip_oobe: bool,
+    script_path: Option<PathBuf>,
+    screenshot_dir: Option<PathBuf>,
+) -> Result<()> {
+    let harness = GuiHarness::from_options(script_path.as_deref(), screenshot_dir.as_deref())?;
+    let app = KronoEmuApp::new(ota_path, explicit_face, skip_oobe, harness)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1220.0, 760.0])
