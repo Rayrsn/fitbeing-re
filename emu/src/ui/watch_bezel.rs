@@ -118,8 +118,9 @@ impl KronoEmuApp {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                 if rect.expand(16.0).contains(pointer) {
                     if self.prefer_real_fb {
-                        let step = if scroll_y > 0.0 { -1 } else { 1 };
-                        self.session.inject_crown_and_pump(step, false);
+                        let step: i16 = if scroll_y > 0.0 { -1 } else { 1 };
+                        self.watch_os.crown_angle += step as f32 * 0.35;
+                        self.pending_crown.push_back((step, false));
                     } else {
                         let act = self
                             .watch_os
@@ -142,9 +143,6 @@ impl KronoEmuApp {
             if self.crown_press_start.is_none() {
                 self.crown_press_start = Some(Instant::now());
                 self.crown_long_fired = false;
-                if interactive_ready && self.prefer_real_fb {
-                    self.session.inject_crown_and_pump(0, true);
-                }
             } else if !self.crown_long_fired
                 && crown_resp.drag_delta().length() < 2.0
                 && self
@@ -153,15 +151,16 @@ impl KronoEmuApp {
                     .unwrap_or(false)
             {
                 self.crown_long_fired = true;
-                if interactive_ready && !self.prefer_real_fb {
-                    let act = self.watch_os.handle_crown_long_press();
-                    self.apply_watch_action(act);
+                if interactive_ready {
+                    if self.prefer_real_fb {
+                        self.pending_keys.push_back(1);
+                    } else {
+                        let act = self.watch_os.handle_crown_long_press();
+                        self.apply_watch_action(act);
+                    }
                 }
             }
         } else {
-            if self.crown_press_start.is_some() && interactive_ready && self.prefer_real_fb {
-                self.session.inject_crown_and_pump(0, false);
-            }
             self.crown_press_start = None;
             self.crown_long_fired = false;
         }
@@ -169,8 +168,9 @@ impl KronoEmuApp {
             let dy = crown_resp.drag_delta().y;
             if dy.abs() > 0.1 {
                 if self.prefer_real_fb {
-                    let step = if dy > 0.0 { 1 } else { -1 };
-                    self.session.inject_crown_and_pump(step, false);
+                    let step: i16 = if dy > 0.0 { 1 } else { -1 };
+                    self.watch_os.crown_angle += step as f32 * 0.35;
+                    self.pending_crown.push_back((step, false));
                 } else {
                     let act = self
                         .watch_os
@@ -181,7 +181,9 @@ impl KronoEmuApp {
         }
         if crown_resp.clicked() && !self.crown_long_fired {
             if interactive_ready {
-                if !self.prefer_real_fb {
+                if self.prefer_real_fb {
+                    self.pending_keys.push_back(1);
+                } else {
                     let act = self.watch_os.handle_crown_click();
                     self.apply_watch_action(act);
                 }
@@ -229,9 +231,13 @@ impl KronoEmuApp {
                     .unwrap_or(false)
             {
                 self.btn_long_fired = true;
-                if interactive_ready && !self.prefer_real_fb {
-                    let act = self.watch_os.handle_second_button_long_press();
-                    self.apply_watch_action(act);
+                if interactive_ready {
+                    if self.prefer_real_fb {
+                        self.pending_keys.push_back(2);
+                    } else {
+                        let act = self.watch_os.handle_second_button_long_press();
+                        self.apply_watch_action(act);
+                    }
                 }
             }
         } else {
@@ -240,7 +246,9 @@ impl KronoEmuApp {
         }
         if btn_resp.clicked() && !self.btn_long_fired {
             if interactive_ready {
-                if !self.prefer_real_fb {
+                if self.prefer_real_fb {
+                    self.pending_keys.push_back(2);
+                } else {
                     let act = self.watch_os.handle_second_button_click();
                     self.apply_watch_action(act);
                 }

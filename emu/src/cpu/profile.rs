@@ -55,6 +55,12 @@ pub(crate) struct FirmwareProfile {
     /// `z_impl_k_thread_priority_set()` (`0x100f_05d4` on v1.0.6): guarded during
     /// `call_thumb_fn` on the idle thread so restoring prio 15 doesn't trigger Zephyr assert.
     pub k_thread_priority_set_addr: Option<u64>,
+    /// `go_home_view_59()` (`0x100f_4510` on v1.0.6): returns to `dial_ui` (view 59).
+    pub go_home_addr: Option<u64>,
+    /// `open_activity_list()` (`0x100d_df5c` on v1.0.6): opens `activity_list_view` (view `0x61` / 97).
+    pub open_activity_list_addr: Option<u64>,
+    /// `open_sport_list()` (`0x100e_0f48` on v1.0.6): opens `sport_list_view` (Workouts, view `0x58` / 88).
+    pub open_workouts_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -410,6 +416,33 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let go_home_addr = find_unique(
+            xip,
+            &[
+                0x70, 0xb5, 0x19, 0x48, 0x3b, 0x21, 0x01, 0x80, 0x18, 0x48, 0x42, 0x68, 0x12,
+                0xb1, 0x17, 0x48, 0x01, 0x21, 0x90, 0x47,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let open_activity_list_addr = find_unique(
+            xip,
+            &[
+                0x80, 0xb5, 0x00, 0x20, 0x06, 0xf0, 0x66, 0xfd, 0x02, 0x49, 0x61, 0x20, 0xbd,
+                0xe8, 0x80, 0x40, 0x17, 0xf0, 0x3d, 0xbe,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let open_workouts_addr = find_unique(
+            xip,
+            &[
+                0x80, 0xb5, 0x01, 0x20, 0x03, 0xf0, 0x70, 0xfd, 0x02, 0x49, 0x58, 0x20, 0xbd,
+                0xe8, 0x80, 0x40, 0x14, 0xf0, 0x47, 0xbe,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -433,6 +466,9 @@ impl FirmwareProfile {
             ble_is_connected_addr,
             bind_result_done_addr,
             k_thread_priority_set_addr,
+            go_home_addr,
+            open_activity_list_addr,
+            open_workouts_addr,
         }
     }
 }

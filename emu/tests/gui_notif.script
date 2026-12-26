@@ -1,0 +1,10 @@
+wait_ready
+wait_ms 5000
+screenshot 01_watchface.png
+swipe 233 15 233 400 10
+wait_ms 1500
+screenshot 02_notif_open.png
+swipe 233 350 233 120 10
+wait_ms 1000
+screenshot 03_notif_scroll.png
+quit

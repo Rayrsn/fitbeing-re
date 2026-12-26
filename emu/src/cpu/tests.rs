@@ -763,6 +763,9 @@ use super::*;
         assert_eq!(p.ble_is_connected_addr, Some(0x100f_4fbc));
         assert_eq!(p.bind_result_done_addr, Some(0x1009_8d28));
         assert_eq!(p.k_thread_priority_set_addr, Some(0x100f_05d4));
+        assert_eq!(p.go_home_addr, Some(0x100f_4510));
+        assert_eq!(p.open_activity_list_addr, Some(0x100d_df5c));
+        assert_eq!(p.open_workouts_addr, Some(0x100e_0f48));
     }
 
     #[test]

@@ -55,6 +55,9 @@ struct KronoEmuApp {
     btn_press_start: Option<Instant>,
     btn_long_fired: bool,
     pending_touches: VecDeque<(u16, u16, bool)>,
+    pending_crown: VecDeque<(i16, bool)>,
+    pending_keys: VecDeque<u32>,
+    crown_app_list_open: bool,
     harness: Option<GuiHarness>,
 }
 
@@ -104,6 +107,9 @@ impl KronoEmuApp {
             btn_press_start: None,
             btn_long_fired: false,
             pending_touches: VecDeque::new(),
+            pending_crown: VecDeque::new(),
+            pending_keys: VecDeque::new(),
+            crown_app_list_open: false,
             harness,
         })
     }
@@ -149,6 +155,9 @@ impl KronoEmuApp {
                 self.last_vsync_tick = None;
                 self.last_touch_xy = None;
                 self.pending_touches.clear();
+                self.pending_crown.clear();
+                self.pending_keys.clear();
+                self.crown_app_list_open = false;
                 self.watch_os.reset();
                 self.aod_dimmed = false;
             }
@@ -215,8 +224,8 @@ impl eframe::App for KronoEmuApp {
                 if let Some(h) = self.harness.as_mut() {
                     h.cur_metrics.step_ms += st_t0.elapsed().as_secs_f32() * 1000.0;
                 }
-                // Drain queued Real FW FB touches non-blockingly only when the CPU is parked
-                // cleanly at idle `wfi` (prevents 300ms+ UI stalls and dropped drags mid-preload).
+                // Drain queued Real FW FB touches, crown encoder steps, and hardware button events
+                // non-blockingly only when the CPU is parked cleanly at idle `wfi`.
                 if self.prefer_real_fb && self.session.is_idle_wfi() {
                     if let Some((tx, ty, pressed)) = self.pending_touches.pop_front() {
                         let tt0 = Instant::now();
@@ -226,9 +235,41 @@ impl eframe::App for KronoEmuApp {
                             h.cur_metrics.touch_ms += tt0.elapsed().as_secs_f32() * 1000.0;
                         }
                         ctx.request_repaint();
+                    } else if let Some(ev) = self.pending_keys.pop_front() {
+                        let tt0 = Instant::now();
+                        match ev {
+                            1 => {
+                                let open = !self.crown_app_list_open;
+                                if self.session.press_crown_button(open) {
+                                    self.crown_app_list_open = open;
+                                }
+                            }
+                            2 => {
+                                if self.session.press_side_button() {
+                                    self.crown_app_list_open = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.vsync_until = Some(Instant::now() + Duration::from_millis(2000));
+                        if let Some(h) = self.harness.as_mut() {
+                            h.cur_metrics.touch_ms += tt0.elapsed().as_secs_f32() * 1000.0;
+                        }
+                        ctx.request_repaint();
+                    } else if let Some((diff, pressed)) = self.pending_crown.pop_front() {
+                        let tt0 = Instant::now();
+                        let _ = self.session.inject_crown_and_pump(diff, pressed);
+                        self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
+                        if let Some(h) = self.harness.as_mut() {
+                            h.cur_metrics.touch_ms += tt0.elapsed().as_secs_f32() * 1000.0;
+                        }
+                        ctx.request_repaint();
                     }
                 }
-                if !self.pending_touches.is_empty() {
+                if !self.pending_touches.is_empty()
+                    || !self.pending_keys.is_empty()
+                    || !self.pending_crown.is_empty()
+                {
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
                 // After displaying the real "Well Done" bind_result_view for ~2s, finish the

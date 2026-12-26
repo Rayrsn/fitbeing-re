@@ -23,6 +23,8 @@ pub(super) enum ScriptStep {
         steps: usize,
     },
     Pair,
+    Key(u32),
+    Scroll(i16),
     Tab(RightTab),
     Screenshot(String),
     Quit,
@@ -292,6 +294,17 @@ impl KronoEmuApp {
                 }
                 ctx.request_repaint();
             }
+            ScriptStep::Key(ev) => {
+                println!("[gui-harness] key 0x{ev:08x}");
+                self.pending_keys.push_back(ev);
+                ctx.request_repaint();
+            }
+            ScriptStep::Scroll(diff) => {
+                println!("[gui-harness] scroll {diff}");
+                self.watch_os.crown_angle += diff as f32 * 0.35;
+                self.pending_crown.push_back((diff, false));
+                ctx.request_repaint();
+            }
             ScriptStep::Tab(tab) => {
                 self.active_tab = tab;
                 h.waiting_until = Some(Instant::now() + Duration::from_millis(80));
@@ -334,6 +347,18 @@ fn parse_script(src: &str) -> anyhow::Result<VecDeque<ScriptStep>> {
                 steps: parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(8),
             },
             "pair" => ScriptStep::Pair,
+            "key" => {
+                let raw = parts.get(1).ok_or_else(|| anyhow::anyhow!("key <hex_or_dec>"))?;
+                let val = if let Some(h) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                    u32::from_str_radix(h, 16)?
+                } else {
+                    raw.parse()?
+                };
+                ScriptStep::Key(val)
+            }
+            "scroll" => ScriptStep::Scroll(
+                parts.get(1).ok_or_else(|| anyhow::anyhow!("scroll <diff>"))?.parse()?,
+            ),
             "tab" => match parts.get(1).copied().unwrap_or("") {
                 "bootloader" => ScriptStep::Tab(RightTab::BootloaderFlash),
                 "cpu" => ScriptStep::Tab(RightTab::CpuMmio),

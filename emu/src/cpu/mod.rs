@@ -907,6 +907,39 @@ impl EmulatorSession {
         self.pump_lvgl_task_handler()
     }
 
+    /// Handles a physical crown click in `Real FW FB` mode: opens `activity_list_view` (`0x61`,
+    /// safe stack usage — `apps_waterfall_view` `0xd0` overflows `ui_service` by 592 B) when
+    /// toggled from home, or returns home (`view 59` via `0x100f_4510`) otherwise.
+    pub fn press_crown_button(&mut self, open_menu: bool) -> bool {
+        let (act_opt, home_opt) = {
+            let p = self.hook_state.borrow().profile;
+            (p.open_activity_list_addr, p.go_home_addr)
+        };
+        if open_menu {
+            let Some(act_fn) = act_opt else {
+                return false;
+            };
+            self.mmio.borrow_mut().view_surfaces.clear();
+            self.call_thumb_fn(act_fn, 0, 0, 0).0
+        } else {
+            let Some(home_fn) = home_opt else {
+                return false;
+            };
+            self.mmio.borrow_mut().view_surfaces.clear();
+            self.call_thumb_fn(home_fn, 0, 0, 0).0
+        }
+    }
+
+    /// Handles a physical second/red side button click in `Real FW FB` mode: opens the real
+    /// `sport_list_view` (Workouts, view `0x58` / 88) via `0x100e_0f48`.
+    pub fn press_side_button(&mut self) -> bool {
+        let Some(workouts_fn) = self.hook_state.borrow().profile.open_workouts_addr else {
+            return false;
+        };
+        self.mmio.borrow_mut().view_surfaces.clear();
+        self.call_thumb_fn(workouts_fn, 0, 0, 0).0
+    }
+
     /// Reads `(active_idx, view_ids)` from the firmware's live `g_view_cache` / `view_cache_dsc`
     /// carousel state (e.g. `[51, 59, 55, 61, 65, 57, 60]` on v1.0.6).
     pub fn carousel_state(&self) -> Option<(usize, Vec<u16>)> {
