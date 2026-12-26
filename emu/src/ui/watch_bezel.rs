@@ -291,10 +291,15 @@ impl KronoEmuApp {
                         let tx = wp.x.clamp(0.0, 465.0) as u16;
                         let ty = wp.y.clamp(0.0, 465.0) as u16;
                         if self.screen_press_start.is_none() {
-                            // Clear LVGL wait_until_release before delivering the new press.
                             self.session.inject_touch_and_pump(tx, ty, false);
+                            self.session.inject_touch_and_pump(tx, ty, true);
+                            self.last_touch_xy = Some((tx, ty));
+                            self.last_touch_at = Some(Instant::now());
+                        } else if self.last_touch_xy != Some((tx, ty)) {
+                            self.session.inject_touch_and_pump(tx, ty, true);
+                            self.last_touch_xy = Some((tx, ty));
+                            self.last_touch_at = Some(Instant::now());
                         }
-                        self.session.inject_touch_and_pump(tx, ty, true);
                     }
                     if self.screen_press_start.is_none() {
                         self.screen_press_start = Some((pos, Instant::now()));
@@ -323,6 +328,8 @@ impl KronoEmuApp {
                         w_end.y.clamp(0.0, 465.0) as u16,
                         false,
                     );
+                    self.last_touch_xy = None;
+                    self.last_touch_at = Some(Instant::now());
                 } else if !self.screen_long_fired {
                     let w_start = to_watch(start_pos);
                     let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());

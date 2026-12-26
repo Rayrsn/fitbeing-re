@@ -19,3 +19,14 @@
 - [x] Map BLE GATT, Classic BT/SPP, 262 `protocol_*` endpoints, and Cloud HTTP APIs — see [watch_endpoints.md](watch_endpoints.md) and [protocol_architecture.md](protocol_architecture.md).
 - [x] Scan live `Btalk 3 GPS` (`F4:4E:FD:A2:F2:6F`, model `leopard`, Actions `10D6:B009`) and dump full GATT table.
 - [x] Capture an Android `btsnoop_hci_202612211252.cfa` while FitBeing connects to `Btalk 3 GPS`, reassemble all **190/190 frames**, verify **CRC-16/CCITT-FALSE (LE)**, decode **19 unique `cmd_id`s**, and extract live `device_info` (`4058`, `UC6228CI`, `466×466`), `protocol_function_table`, and watch face list — see [wire_protocol.md](wire_protocol.md) and [parse_creek_btsnoop.py](../scripts/parse_creek_btsnoop.py).
+
+## `v1.0.6` Firmware & `krono-emu` Input/Gesture Findings (2026-12-26)
+
+Full chronicle: [docs/STORY.md](../docs/STORY.md).
+
+- **OOBE `view_cache` list (`0x101b_5400`, `dsc->list` at `0x101b_542c`):** `[157, 75, 80]` (`0x9d` `bind_welcome_view` @ `0x1009_8510`, `0x4b` `appguide_view` QR @ `0x1009_027c`, `0x50`).
+- **Additional view entries:** `welcome_view_handler` (`0x1008_5945`) at `0x1000_03f0` (view `0x93` / 147); `binding_view_handler` (`0x1009_a235`) at `0x1000_0750` (view `0xd1` / 209, case table at `0x101a_f770`).
+- **`ui_service` display vsync callback (`0x1007_da10`, registered at `0x101f_c794`):** steps `view_cache` slide animations (`0x101a_4eb8`), calls `input_pointer_proc` (`0x1012_9654`) to drain `tp_queue` (`0x3801_f9d8`), run the gesture processor (`0x1011_d55c`), and push `lv_indev_data_t` into `lv_touch_rb` (`0x3800_4268`) via `0x1008_0cd4`, then posts surface refreshes (`0x101a_3bb0` / `0x101a_4760`).
+- **Gesture ops vtable (`0x101b_7d20`, referenced at `0x1015_b13c`):** `gesture_begin` = `0x1011_d8bc`, `gesture_move` = `0x1011_d6e8`, `gesture_end` = `0x1011_d9bc` (commit threshold `0x9b` = 155 px, or `0x64` = 100 px with `r4[0x4e] & 2`; animates via `0x101a_4108` / `0x101a_3e88` / `0x101a_4f98`).
+- **Related globals:** `gesture_lock_cnt` (`0x3800_998c`), `input_mgr` array pointer (`0x3801_f528`), `view_manager_ctx` (`0x380c_cc20`), `lv_touch_state` (`0x3800_a388`), `lv_touch_read_cb` (`0x1000_74a0`).
+- **Emulator fix:** signature-resolved `ui_vsync_cb_addr` in `FirmwareProfile::detect`; routed `inject_touch_and_pump` through `tp_queue` → `tick_ui_vsync()` → `pump_lvgl_task_handler()`; added `view_surface_signature()` texture refresh and 1.5 s post-touch ~16 ms vsync/LVGL pumping in `emu/src/ui/mod.rs` plus stationary drag deduplication in `emu/src/ui/watch_bezel.rs`.

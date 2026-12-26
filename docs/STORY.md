@@ -259,6 +259,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-22 | `e3c863e`–`f770300` | Wired `466×466` PSRAM FB into GUI, booted `launcher` (`view 76`), added `A1`/`A8`/word-fill & `--dump-fb` |
 | 2026-12-22 | `2e40f6e` | Fixed `DE_CTL` bit 5, direct `l2` blit, ROM `strcat` (`0x7054`) & rotated gfx stubs (`0x70b8`/`0x70d0`/`0x70ec`); verified `view 76` & `view 59` (**10/10 tests passing**) |
 | 2026-12-22 | `05b4e1a`–`d901837` | Modularized `emu/src/`; removed `PendSV` RAM hack; added `I2C_0/1` FIFO+IRQ, signature-based `FirmwareProfile`, exact `DE_CTL1`/`lx_abmp_ctl` decoder, host-synced `RTC`, `60 Hz` `LCDC` TE VSync, `CST816T` `tp_queue`, `PMUADC` `BATADC`, and UI full-speed boot loop (**16/16 tests passing**) |
+| 2026-12-25 | `8796354` | Fixed `Real FW FB` input lockout and mock-UI overlap; verified Actions `I2C_0/1` `FIFOSTAT` silicon model; mapped real `GPIOB` pin 31 touch IRQ (`IRQ 37` / `exc 53`) into `tp_queue` (**31/31 tests passing**) |
+| 2026-12-26 | `ui_vsync_cb` | RE'd `ui_service` display vsync (`0x1007_da10`) → `input_pointer_proc` (`0x1012_9654`) → gesture manager (`0x101b_7d20`); routed `inject_touch_and_pump` through the native gesture pipeline and added `view_surface_signature` texture refresh + post-touch vsync pumping so OOBE Page 1 (`bind_welcome_view`) swipes live to Page 2 (`appguide_view` QR code) (**32/32 tests passing**, 2 ignored) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
@@ -347,6 +349,29 @@ Both addresses plus `plate_dial_ctx_hook` (`0x1015_c9e4`) are signature-derived 
 ![Real unmodified v1.0.6 CW06G_187_04@LC ticked live from 10:10:00 to 10:10:15](images/16_dial_ui_live_tick_10_10_15.png)
 
 *Figure 16 — Live `plate_dial_tick` advancing unmodified `v1.0.6` `CW06G_187_04@LC` from `10:10:00` to **`10:10:15`**, with the weekday needle locked on **`TUE`** (`24/24` tests passing).*
+
+### Native Gesture Pipeline & OOBE Page 1 → Page 2 Swipe (`ui_vsync_cb` → `input_pointer_proc`)
+
+In the emulator, tapping `Next` on `view 76` landed cleanly on OOBE Page 1 (`bind_welcome_view`, view `157`/`0x9d`, handler `0x1009_8510`) with Page 2 (`appguide_view` QR code, view `75`/`0x4b`, handler `0x1009_027c`, preloaded at `x=+466` in `0x3813_7040`) — yet swiping left did nothing.
+
+Disassembling `v1.0.6` uncovered the exact missing link:
+- **LVGL widgets** (buttons, rollers) consume touch samples from `lv_touch_rb` (`0x3800_4268`) inside `lvgl_task_handler` (`0x1008_1030`).
+- **View-level swipes** (`view_cache` pages — OOBE `[157, 75, 80]` at `0x101b_5400`, plus the main launcher carousel) are *not* driven by `lvgl_task_handler`. They run inside the **`ui_service` display vsync callback `0x1007_da10`** (registered at `0x101f_c794`):
+  1. `0x101a_4eb8`: steps active `view_cache` slide animations.
+  2. `0x1012_9654` (`input_pointer_proc`): drains `tp_queue` (`0x3801_f9d8`), runs the gesture processor (`0x1011_d55c`), and forwards the resulting 20-byte `lv_indev_data_t` into `lv_touch_rb` via `0x1008_0cd4`.
+  3. `0x101a_3bb0` / `0x101a_4760`: posts the updated composite surface frame.
+- **Gesture ops vtable (`0x101b_7d20`, referenced at `0x1015_b13c`)**:
+  - `+0x08` (`0x101b_7d28`): `gesture_begin` = `0x1011_d8bc`
+  - `+0x0c` (`0x101b_7d2c`): `gesture_move` = `0x1011_d6e8`
+  - `+0x10` (`0x101b_7d30`): `gesture_end` = `0x1011_d9bc` (commit threshold `0x9b` = **155 px**, or `0x64` = **100 px** with flag `r4[0x4e] & 2`; animates `view` → `related_view` via `0x101a_4108` / `0x101a_3e88` / `0x101a_4f98`).
+- **Additional key globals**: `gesture_lock_cnt` at `0x3800_998c`, `input_mgr` array holder at `0x3801_f528`, `view_manager_ctx` at `0x380c_cc20`, `welcome_view_handler` (`0x1008_5945`) at `0x1000_03f0` (view `0x93`), `binding_view_handler` (`0x1009_a235`) at `0x1000_0750` (view `0xd1`).
+
+Previously, `inject_touch_and_pump` wrote straight into `lv_touch_rb`, bypassing `0x1007_da10` / `0x1012_9654` completely. Three targeted fixes resolved it across the entire watch OS:
+1. Signature-resolved `ui_vsync_cb_addr` (`0x1007_da10` on `v1.0.6`) in `FirmwareProfile::detect` and added `EmulatorSession::tick_ui_vsync()`.
+2. Routed `inject_touch_and_pump` through `tp_queue` → `tick_ui_vsync()` → `pump_lvgl_task_handler()` (falling back to direct `lv_touch_rb` only when `ui_vsync_cb_addr` is absent), with a 1.5 s post-touch ~16 ms vsync/LVGL settle loop in `emu/src/ui/mod.rs` (active regardless of `skip_oobe`) and stationary drag deduplication in `emu/src/ui/watch_bezel.rs`.
+3. Added `EmulatorSession::view_surface_signature()` so `fb_texture` refreshes during live `view_cache` slide animations even when `psram_fb_seq` stays flat.
+
+Verified with new regression test `real_firmware_swipe_advances_oobe_page1_to_qr_page2`: swiping `(380, 233) → (80, 233)` natively fires `gesture_begin` → `gesture_move` → `gesture_end` → `view_anim_4f98(0x4b, 0x9d, 4)`, slides `bind_welcome_view` to `x=-466`, and brings the real `appguide_view` QR code (`0x3813_7040`) to `x=0` (`32/32` tests passing, 2 ignored).
 
 ---
 

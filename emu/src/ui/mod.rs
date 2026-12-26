@@ -26,6 +26,7 @@ struct KronoEmuApp {
     override_status: String,
     fb_texture: Option<TextureHandle>,
     last_fb_frame: usize,
+    last_surf_sig: u64,
     prefer_real_fb: bool,
     skip_oobe: bool,
     face_mgr: WatchFaceManager,
@@ -37,6 +38,9 @@ struct KronoEmuApp {
     boot_started_at: Instant,
     display_ready_at: Option<Instant>,
     last_rtc_tick: Option<Instant>,
+    last_touch_at: Option<Instant>,
+    last_vsync_tick: Option<Instant>,
+    last_touch_xy: Option<(u16, u16)>,
     watch_os: WatchOsState,
     // Gesture tracking
     screen_press_start: Option<(Pos2, Instant)>,
@@ -63,6 +67,7 @@ impl KronoEmuApp {
             override_status: String::new(),
             fb_texture: None,
             last_fb_frame: 0,
+            last_surf_sig: 0,
             prefer_real_fb: true,
             skip_oobe: true,
             face_mgr,
@@ -74,6 +79,9 @@ impl KronoEmuApp {
             boot_started_at: Instant::now(),
             display_ready_at: None,
             last_rtc_tick: None,
+            last_touch_at: None,
+            last_vsync_tick: None,
+            last_touch_xy: None,
             watch_os: WatchOsState::new(),
             screen_press_start: None,
             screen_long_fired: false,
@@ -115,9 +123,13 @@ impl KronoEmuApp {
                 self.session.running = self.session.boot_ok;
                 self.fb_texture = None;
                 self.last_fb_frame = 0;
+                self.last_surf_sig = 0;
                 self.boot_started_at = Instant::now();
                 self.display_ready_at = None;
                 self.last_rtc_tick = None;
+                self.last_touch_at = None;
+                self.last_vsync_tick = None;
+                self.last_touch_xy = None;
                 self.watch_os.reset();
                 self.aod_dimmed = false;
             }
@@ -157,7 +169,26 @@ impl eframe::App for KronoEmuApp {
                 ctx.request_repaint();
             } else {
                 let _ = self.session.step_n(60_000);
-                // Tick the real firmware watchface once per wall-clock second against the host RTC.
+                // Pump the firmware's ui_service display vsync callback (0x1007_da10) and LVGL
+                // task_handler after touch/drag interactions so view_cache slide animations (OOBE
+                // Page 1 -> QR Page 2, watchface carousel) finish smoothly on both OOBE and main UI.
+                let vsync_active = self.prefer_real_fb
+                    && self
+                        .last_touch_at
+                        .map(|t| t.elapsed() < Duration::from_millis(1500))
+                        .unwrap_or(false);
+                if vsync_active && self.session.is_idle_wfi() {
+                    let due = self
+                        .last_vsync_tick
+                        .map(|t| t.elapsed() >= Duration::from_millis(16))
+                        .unwrap_or(true);
+                    if due {
+                        self.last_vsync_tick = Some(Instant::now());
+                        let _ = self.session.tick_ui_vsync();
+                        let _ = self.session.pump_lvgl_task_handler();
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
                 // Tick the real firmware watchface once per wall-clock second when idle at `wfi`
                 // so we never re-enter LVGL mid-frame (prevents lv_mem_buf_get OOM crashes).
                 if self.prefer_real_fb && self.skip_oobe && self.session.is_idle_wfi() {
@@ -172,7 +203,7 @@ impl eframe::App for KronoEmuApp {
                         self.last_rtc_tick = Some(now);
                     }
                 }
-                if !self.watch_os.needs_animation_repaint() {
+                if !vsync_active && !self.watch_os.needs_animation_repaint() {
                     ctx.request_repaint_after(Duration::from_millis(33));
                 }
             }
@@ -188,12 +219,18 @@ impl eframe::App for KronoEmuApp {
         }
 
         let (fb_addr, fb_frame) = self.session.fb_info();
-        // Refresh the texture whenever a new SDMA2 band/partial redraw completes (or on first frame).
-        if fb_addr.is_some() && (fb_frame != self.last_fb_frame || self.fb_texture.is_none()) {
+        let surf_sig = self.session.view_surface_signature();
+        // Refresh whenever a new SDMA2/DE write completes OR view_cache surface offsets slide.
+        if fb_addr.is_some()
+            && (fb_frame != self.last_fb_frame
+                || surf_sig != self.last_surf_sig
+                || self.fb_texture.is_none())
+        {
             if let Some(rgba) = self.session.read_framebuffer_rgba(FACE_SIZE, FACE_SIZE) {
                 let img = ColorImage::from_rgba_unmultiplied([FACE_SIZE, FACE_SIZE], &rgba);
                 self.fb_texture = Some(ctx.load_texture("watch_fb", img, TextureOptions::LINEAR));
                 self.last_fb_frame = fb_frame;
+                self.last_surf_sig = surf_sig;
             }
         }
 

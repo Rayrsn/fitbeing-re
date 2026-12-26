@@ -800,20 +800,40 @@ impl EmulatorSession {
         self.call_thumb_fn(fn_addr, r0, r1, r2).0
     }
 
-    /// Enqueues a 20-byte `lv_indev_data_t` (`i32 x, i32 y, state @ +0x12`) into the firmware's
-    /// real `lv_touch_rb` ring buffer (`0x3800_4268` via `rbuf_put` `0x100e_d4c0`) so
-    /// `lv_touch_read_cb` (`0x1000_74a0`) consumes it natively, then pumps `lvgl_task_handler`.
+    /// Invokes the firmware's `ui_service` display vsync callback (`0x1007_da10` on v1.0.6),
+    /// which steps `view_cache` slide animations, drains `tp_queue` through the gesture manager
+    /// (`gesture_begin`/`gesture_move`/`gesture_end`) into `lv_touch_rb`, and posts surface updates.
+    pub fn tick_ui_vsync(&mut self) -> bool {
+        let Some(fn_addr) = self.hook_state.borrow().profile.ui_vsync_cb_addr else {
+            return false;
+        };
+        self.call_thumb_fn(fn_addr, 0, 0, 0).0
+    }
+
+    /// Routes a touch sample through the firmware's native `tp_queue` -> `ui_vsync_cb`
+    /// (`input_pointer_proc` + gesture manager + `rbuf_put` into `lv_touch_rb`) -> LVGL
+    /// `task_handler` path when `ui_vsync_cb_addr` is resolved, so both LVGL widgets and
+    /// `view_cache` page swipes (e.g. OOBE Page 1 -> QR Page 2, watchface carousel) work natively.
+    /// Falls back to writing directly into `lv_touch_rb` when `ui_vsync_cb_addr` is unavailable.
     pub fn inject_touch_and_pump(&mut self, x: u16, y: u16, pressed: bool) -> bool {
         let _ = self.inject_touch(x, y, pressed);
+        let (has_vsync, rb_opt, put_opt, state_opt) = {
+            let p = self.hook_state.borrow().profile;
+            (
+                p.ui_vsync_cb_addr.is_some(),
+                p.lv_touch_rb_addr,
+                p.rbuf_put_addr,
+                p.lv_touch_state_addr,
+            )
+        };
+        if has_vsync {
+            let _ = self.tick_ui_vsync();
+            return self.pump_lvgl_task_handler();
+        }
         let mut data = [0u8; 20];
         data[0..4].copy_from_slice(&(x.min(465) as i32).to_le_bytes());
         data[4..8].copy_from_slice(&(y.min(465) as i32).to_le_bytes());
         data[0x12] = u8::from(pressed);
-
-        let (rb_opt, put_opt, state_opt) = {
-            let p = self.hook_state.borrow().profile;
-            (p.lv_touch_rb_addr, p.rbuf_put_addr, p.lv_touch_state_addr)
-        };
         if let (Some(rb_addr), Some(put_fn)) = (rb_opt, put_opt) {
             const SCRATCH_DATA: u64 = 0x387f_e000;
             let _ = self.uc.mem_write(SCRATCH_DATA, &data);
@@ -1049,6 +1069,27 @@ impl EmulatorSession {
         } else {
             (mm.fb_addr, mm.fb_frame_count)
         }
+    }
+
+    /// Lightweight signature of the tracked `view_cache` surface rects/focus bytes so the UI
+    /// refreshes `fb_texture` during live slide animations even when `psram_fb_seq` stays flat.
+    pub fn view_surface_signature(&self) -> u64 {
+        let surfs = self.mmio.borrow().view_surfaces.clone();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |acc: &mut u64, v: u64| {
+            *acc ^= v;
+            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, surfs.len() as u64);
+        let mut entry = [0u8; 0x24];
+        for (surf, data) in surfs {
+            mix(&mut h, data);
+            if surf >= 0x40 && self.uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+                mix(&mut h, u64::from_le_bytes(entry[0x18..0x20].try_into().unwrap()));
+                mix(&mut h, entry[0x22] as u64);
+            }
+        }
+        h
     }
 
     pub fn read_framebuffer_rgba(&self, width: usize, height: usize) -> Option<Vec<u8>> {

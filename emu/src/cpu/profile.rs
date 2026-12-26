@@ -40,6 +40,10 @@ pub(crate) struct FirmwareProfile {
     /// Derived pointer to the firmware's RTC cache struct holder (`0x3800_7dc0` on v1.0.6;
     /// actual `rtc_time_t*` lives at `*(addr + 0x1c)`).
     pub rtc_cache_holder_addr: Option<u64>,
+    /// `ui_service` display vsync callback (`0x1007_da10` on v1.0.6): steps `view_cache`
+    /// animations (`0x101a_4eb8`), drains `tp_queue` through the gesture manager into
+    /// `lv_touch_rb` (`0x1012_9654`), and posts composite frame updates (`0x101a_3bb0`).
+    pub ui_vsync_cb_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -350,6 +354,15 @@ impl FirmwareProfile {
             ]) as u64)
         });
 
+        let ui_vsync_cb_addr = find_unique(
+            xip,
+            &[
+                0xb0, 0xb5, 0x86, 0xb0, 0x26, 0xf1, 0x12, 0xfd, 0x04, 0x46, 0x27, 0xf1, 0x4d,
+                0xfa, 0xab, 0xf0, 0x19, 0xfe, 0x49, 0xf6, 0x44, 0x15, 0xc3, 0xf6,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -368,6 +381,7 @@ impl FirmwareProfile {
             plate_dial_tick_addr,
             plate_dial_ctx_hook,
             rtc_cache_holder_addr,
+            ui_vsync_cb_addr,
         }
     }
 }
