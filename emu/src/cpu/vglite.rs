@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use super::bus::SharedBus;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum VgCmd {
@@ -35,7 +36,10 @@ pub(super) struct VgCmdSummary {
     pub states: usize,
     pub draws: usize,
     pub events: usize,
+    pub stalls: usize,
     pub ended: bool,
+    /// Shadowed 32-bit Vivante state registers written by `STATE` (`0x01`) commands.
+    pub state_regs: BTreeMap<u16, u32>,
     pub parsed: Vec<VgCmd>,
 }
 
@@ -60,15 +64,39 @@ pub(super) fn parse_vglite_cmdbuf(buf: &[u8], qwords: usize) -> VgCmdSummary {
                 let count = ((w0 >> 16) & 0x03ff).max(1) as u16;
                 let addr = (w0 & 0xffff) as u16;
                 sum.states += count as usize;
-                // Skip extra payload qwords belonging to LOAD_STATE.
-                let skip = (count as usize).saturating_sub(1) / 2;
+                // Record inline word 1, then each trailing payload qword pair.
+                if sum.state_regs.len() < 256 {
+                    sum.state_regs.insert(addr, w1);
+                    let mut reg = addr.wrapping_add(1);
+                    let mut rem = (count as usize).saturating_sub(1);
+                    let mut qi = i + 1;
+                    while rem > 0 && qi < max_qw {
+                        let po = qi * 8;
+                        let pw0 = u32::from_le_bytes(buf[po..po + 4].try_into().unwrap());
+                        sum.state_regs.insert(reg, pw0);
+                        reg = reg.wrapping_add(1);
+                        rem -= 1;
+                        if rem > 0 {
+                            let pw1 = u32::from_le_bytes(buf[po + 4..po + 8].try_into().unwrap());
+                            sum.state_regs.insert(reg, pw1);
+                            reg = reg.wrapping_add(1);
+                            rem -= 1;
+                        }
+                        qi += 1;
+                    }
+                }
+                // Consume extra qwords carrying remaining state words (ceiling division by 2).
+                let skip = (count as usize) / 2;
                 i += skip;
                 VgCmd::State { addr, count }
             }
-            0x02 => VgCmd::Stall {
-                from: (w1 & 0x1f) as u8,
-                to: ((w1 >> 8) & 0x1f) as u8,
-            },
+            0x02 => {
+                sum.stalls += 1;
+                VgCmd::Stall {
+                    from: (w1 & 0x1f) as u8,
+                    to: ((w1 >> 8) & 0x1f) as u8,
+                }
+            }
             0x03 => VgCmd::Return,
             0x05 => {
                 sum.draws += 1;
@@ -132,6 +160,9 @@ mod tests {
         let sum = parse_vglite_cmdbuf(&buf, 6);
         assert!(sum.ended);
         assert_eq!(sum.states, 3);
+        assert_eq!(sum.state_regs.get(&0x0a10), Some(&0x1111_1111));
+        assert_eq!(sum.state_regs.get(&0x0a11), Some(&0x2222_2222));
+        assert_eq!(sum.state_regs.get(&0x0a12), Some(&0x3333_3333));
         assert_eq!(sum.draws, 1);
         assert_eq!(sum.events, 1);
         assert_eq!(sum.cmds, 4);
