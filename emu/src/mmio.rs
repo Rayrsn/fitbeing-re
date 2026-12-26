@@ -181,6 +181,36 @@ impl MmioState {
         self.timer_ticks = self.timer_ticks.wrapping_add(delta);
     }
 
+    /// Drains `dac_pcm_ring` into a standard 44-byte RIFF/WAVE 16-bit stereo PCM buffer
+    /// (low 16 bits = left sample, high 16 bits = right sample).
+    #[allow(dead_code)]
+    pub fn drain_dac_pcm_wav_bytes(&mut self, sample_rate: u32) -> Vec<u8> {
+        let frames = self.dac_pcm_ring.len();
+        let data_bytes = (frames * 4) as u32;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let block_align: u16 = channels * (bits_per_sample / 8);
+        let byte_rate: u32 = sample_rate.saturating_mul(block_align as u32);
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+        out.extend_from_slice(&1u16.to_le_bytes());  // audio format = PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        while let Some(word) = self.dac_pcm_ring.pop_front() {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
     #[inline]
     pub fn any_irq_pending(&self) -> bool {
         self.pendsv_pending
@@ -872,8 +902,17 @@ mod tests {
         mm.write(0, 0x4005_c00c, 4, 0x1234_5678);
         mm.write(0, 0x4005_c010, 4, 0x9abc_def0);
         assert_eq!(mm.dac_pcm_samples, 2);
-        assert_eq!(mm.dac_pcm_ring.pop_front(), Some(0x1234_5678));
-        assert_eq!(mm.dac_pcm_ring.pop_front(), Some(0x9abc_def0));
+        let wav = mm.drain_dac_pcm_wav_bytes(16_000);
+        assert_eq!(wav.len(), 44 + 8);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 44);
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(wav[44..48].try_into().unwrap()), 0x1234_5678);
+        assert_eq!(u32::from_le_bytes(wav[48..52].try_into().unwrap()), 0x9abc_def0);
+        assert!(mm.dac_pcm_ring.is_empty());
         mm.write(0, 0x4005_c004, 4, 0x00);
         mm.write(0, 0x4005_c000, 4, 0x00);
         assert!(!mm.dac_enabled && !mm.dac_fifo_enabled);
