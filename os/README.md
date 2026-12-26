@@ -1,37 +1,33 @@
-# Krono OS Starter (`os/`)
+# `krono-os` v0.2.0
 
-Minimal `#![no_std]` Rust custom OS skeleton targeting the **Zeblaze Btalk 3 GPS (`ATS3085S`)** memory map and verified `ACPT` 16 MiB SPI NOR layout.
+Clean-room `#![no_std]` Rust watch OS targeting the **Zeblaze Btalk 3 GPS (`ATS3085S`)** memory map inside `krono-emu`. Uses **zero assets from real firmware dumps** (original `5×7` bitmap font, vector bezel, and drivers).
 
-## Build (when `thumbv7em-none-eabihf` is installed)
+## Quick Start (One Command)
+```bash
+# Launch interactive desktop GUI
+./scripts/run_os.sh
+
+# Headless smoke test + capture 466x466 PNG
+./scripts/run_os.sh --dump /tmp/opencode/krono_os.png
+
+# Attach GDB RSP debugger (`target remote 127.0.0.1:12349`)
+./scripts/run_os.sh --gdb 12349
+
+# Compile pure-Rust AOT module (.so)
+./scripts/run_os.sh --recomp
+```
+
+## What's Included in v0.2.0
+- **`src/hal.rs`**: clean-room drivers for `RTC` (`0x4000_c018/c01c`), `I2C_0` `CST816T` touch (`0x15`), `GPIO` buttons/IRQ (`0x4006_8230..8244`), `PWM` backlight/motor (`0x4006_0000`/`0100`), `WDT` (`0x4000_c200`), `DE_FILL` (`0x4006_c400`), `SDMA2` (`0x4007_8200`), and RGB565 2D primitives.
+- **`src/font.rs`**: original `5×7` monochrome bitmap font (zero external assets).
+- **`src/main.rs`**: double-buffered (`0x3808_0000 → 0x3800_0000` via `SDMA2`) 2-screen UI — live **Watchface** (obsidian & emerald ring, live `HH:MM:SS` / `YYYY-MM-DD`, tap/button counters, `SETTINGS` button) and **Settings** (`-20%`/`+20%` brightness driving `PWM0`, `VIBRATE` toggle driving `PWM1`, `BACK`).
+
+## Manual Build
 ```bash
 rustup target add thumbv7em-none-eabihf
 cd os && cargo build --release
-```
-
-Then convert to a raw XIP binary (`.header` already includes the `0x200`-byte Actions pad), pack into `.ota`, verify, AOT-compile, and boot in `krono-emu`:
-```bash
-llvm-objcopy -O binary target/thumbv7em-none-eabihf/release/krono-os krono_os.bin
-../emu/target/release/krono-emu pack-ota krono_os.bin krono_os.ota --name krono_os.bin
-../emu/target/release/krono-emu verify krono_os.ota
-../emu/target/release/krono-emu recomp krono_os.ota --name libkrono_aot_custom
-../emu/target/release/krono-emu boot krono_os.ota --dump-fb out.png
-```
-*(Uses `llvm-objcopy`, already provided by LLVM — `arm-none-eabi-objcopy` also works if installed.)*
-
-## Without ARM cross-toolchain
-Use `python3 scripts/build_demo_os.py` to generate a real Thumb-2 demo OS `.bin` directly and test the full `pack-ota → verify → boot --dump-fb` loop in `krono-emu`.
-
-## Debugging, Audio & Persistent Flash Flags
-```bash
-# Persist NOR writes across reboots
-../emu/target/release/krono-emu boot krono_os.ota --nor custom_16m.img
-
-# Attach GDB (arm-none-eabi-gdb / gdb-multiarch) over TCP RSP
-../emu/target/release/krono-emu boot krono_os.ota --gdb 12349
-
-# Export captured DAC_0 stereo PCM16 audio to RIFF/WAVE
-../emu/target/release/krono-emu boot krono_os.ota --audio-wav out.wav --audio-rate 16000
-
-# Start virtual Creek BLE bridge for tui/ or scripts/creek_ble.py
-../emu/target/release/krono-emu ble-serve --port 19999
+llvm-objcopy -O binary target/thumbv7em-none-eabihf/release/krono-os /tmp/opencode/krono_os.bin
+../emu/target/release/krono-emu pack-ota /tmp/opencode/krono_os.bin /tmp/opencode/krono_os.ota --name krono_os.bin
+../emu/target/release/krono-emu verify /tmp/opencode/krono_os.ota
+../emu/target/release/krono-emu boot /tmp/opencode/krono_os.ota --dump-fb /tmp/opencode/krono_os.png
 ```
