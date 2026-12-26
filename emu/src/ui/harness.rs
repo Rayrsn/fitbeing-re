@@ -301,10 +301,10 @@ impl KronoEmuApp {
             }
             ScriptStep::Scroll(diff) => {
                 println!("[gui-harness] scroll {diff}");
-                self.watch_os.crown_angle += diff as f32 * 0.35;
+                self.watch_os.crown_angle += diff as f32 * 0.06;
                 self.worker.send(EmuCmd::Crown {
                     diff,
-                    pressed: false,
+                    pressed: diff != 0,
                 });
                 ctx.request_repaint();
             }

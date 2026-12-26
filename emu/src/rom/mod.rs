@@ -123,6 +123,13 @@ fn format_cbvprintf(uc: &Unicorn<()>, fmt_addr: u64, va_ptr: u64, trim_newline: 
             } else if c == b'.' {
                 in_prec = true;
                 i += 1;
+            } else if c == b'*' {
+                let dyn_val = read_u32_le(uc, va_ptr.wrapping_add(arg_idx * 4)) as i32;
+                arg_idx += 1;
+                if !in_prec && dyn_val > 0 {
+                    width = (dyn_val as usize).min(32);
+                }
+                i += 1;
             } else if matches!(c, b'-' | b'+' | b' ' | b'#' | b'l' | b'h' | b'z') {
                 i += 1;
             } else {

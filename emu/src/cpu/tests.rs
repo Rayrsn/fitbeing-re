@@ -1089,6 +1089,88 @@ use super::*;
     }
 
     #[test]
+    fn real_firmware_crown_scrolls_apps_waterfall_and_sport_list() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start = s.idle_wfi_hits;
+            let mut last = start;
+            for _ in 0..(ms * 10 + 500) {
+                if s.idle_wfi_hits >= start + ms || s.stop_reason.is_some() {
+                    break;
+                }
+                let _ = s.step_n(200_000);
+                if s.idle_wfi_hits >= last + 16 {
+                    last = s.idle_wfi_hits;
+                    let _ = s.tick_ui_vsync();
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+        let px_diff = |a: &[u8], b: &[u8]| -> usize {
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(p, q)| {
+                    (p[0] as i32 - q[0] as i32).abs()
+                        + (p[1] as i32 - q[1] as i32).abs()
+                        + (p[2] as i32 - q[2] as i32).abs()
+                        > 30
+                })
+                .count()
+        };
+        run_ms(&mut s, 600);
+        // 1. Crown scroll inside apps_waterfall_view (0xd0).
+        assert!(s.press_crown_button(true), "open apps_waterfall_view");
+        run_ms(&mut s, 800);
+        let app_before = s.read_framebuffer_rgba(466, 466).expect("app list before");
+        for _ in 0..3 {
+            assert!(s.inject_crown_and_pump(12, true));
+            run_ms(&mut s, 100);
+        }
+        let app_after = s.read_framebuffer_rgba(466, 466).expect("app list after");
+        let app_diff = px_diff(&app_before, &app_after);
+        assert!(
+            app_diff > 10_000,
+            "expected crown scroll to move apps_waterfall_view, got {app_diff} changed px"
+        );
+        // 2. Crown scroll inside sport_list_view (0x58).
+        assert!(s.press_side_button(), "open sport_list_view");
+        run_ms(&mut s, 800);
+        let sport_before = s.read_framebuffer_rgba(466, 466).expect("sport list before");
+        for _ in 0..3 {
+            assert!(s.inject_crown_and_pump(12, true));
+            run_ms(&mut s, 100);
+        }
+        let sport_after = s.read_framebuffer_rgba(466, 466).expect("sport list after");
+        let sport_diff = px_diff(&sport_before, &sport_after);
+        assert!(
+            sport_diff > 10_000,
+            "expected crown scroll to move sport_list_view, got {sport_diff} changed px"
+        );
+        // 3. Zero false-positive gui_malloc/gui_free thread warnings during call_thumb_fn.
+        let gui_warns = s
+            .logs
+            .iter()
+            .filter(|l| l.contains("called in thread 0x380cfa38"))
+            .count();
+        assert_eq!(gui_warns, 0, "expected zero gui_thread_check warnings during call_thumb_fn");
+    }
+
+    #[test]
     fn real_firmware_crown_opens_apps_waterfall_view() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
@@ -1420,6 +1502,14 @@ use super::*;
                 (0x1000_0000..0x1020_0000).contains(&ep)
             });
         assert!(launched, "expected launcher view_cache surfaces after finish_pair");
+        let home_rgba = session
+            .read_framebuffer_rgba(466, 466)
+            .expect("read framebuffer after finish_pair");
+        let pip_green = home_rgba
+            .chunks_exact(4)
+            .filter(|p| p[1] > p[0].saturating_add(30) && p[1] > p[2].saturating_add(30) && p[1] > 80)
+            .count();
+        assert!(pip_green > 15_000, "expected Pip-Boy watchface view 59 after finish_pair, got {pip_green} green px");
     }
 
     #[test]

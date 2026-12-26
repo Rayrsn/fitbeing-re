@@ -492,7 +492,9 @@ impl MmioState {
                 ));
             }
         }
-        self.poll_counts.retain(|k, _| k.1 != addr);
+        if !self.poll_counts.is_empty() {
+            self.poll_counts.retain(|k, _| k.1 != addr);
+        }
         *self.write_counts.entry(addr).or_insert(0) += 1;
         if self.recent.len() >= MAX_RECENT {
             self.recent.remove(0);

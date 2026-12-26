@@ -40,6 +40,8 @@ pub(super) struct UiSnapshot {
     pub vectors: VectorTable,
     pub paired: bool,
     pub skip_oobe: bool,
+    pub emu_fps: f32,
+    pub emu_mips: f32,
 }
 
 #[derive(Debug)]
@@ -91,7 +93,7 @@ impl EmuWorker {
                 })();
                 let session = match init {
                     Ok(s) => {
-                        let first = build_snapshot(&s, None, false, skip_oobe);
+                        let first = build_snapshot(&s, None, false, skip_oobe, 0.0, 0.0, None);
                         let _ = init_tx.send(Ok(first));
                         s
                     }
@@ -148,12 +150,20 @@ fn build_snapshot(
     fb_rgba: Option<Arc<Vec<u8>>>,
     paired: bool,
     skip_oobe: bool,
+    emu_fps: f32,
+    emu_mips: f32,
+    cached_meta: Option<&(Vec<(u64, usize)>, Vec<(u64, usize)>, VirtualFlash)>,
 ) -> UiSnapshot {
     let (_fb_addr, fb_seq) = session.fb_info();
     let logs = if session.logs.len() > MAX_LOG_LINES {
         session.logs[session.logs.len() - MAX_LOG_LINES..].to_vec()
     } else {
         session.logs.clone()
+    };
+    let (top_reads, top_writes, flash) = if let Some((tr, tw, fl)) = cached_meta {
+        (tr.clone(), tw.clone(), fl.clone())
+    } else {
+        (session.top_reads(12), session.top_writes(12), session.flash.clone())
     };
     UiSnapshot {
         boot_ok: session.boot_ok,
@@ -167,12 +177,12 @@ fn build_snapshot(
         fb_seq,
         fb_rgba,
         regs: session.regs(),
-        top_reads: session.top_reads(12),
-        top_writes: session.top_writes(12),
+        top_reads,
+        top_writes,
         overrides: session.overrides(),
         logs,
         recent_mmio: session.recent_mmio(12),
-        flash: session.flash.clone(),
+        flash,
         staged_slot: session.staged_slot,
         total_mmio_ops: session.total_mmio_ops(),
         ota_magic: session.ota.magic,
@@ -182,6 +192,8 @@ fn build_snapshot(
         vectors: session.ota.vectors.clone(),
         paired,
         skip_oobe,
+        emu_fps,
+        emu_mips,
     }
 }
 
@@ -205,6 +217,13 @@ fn worker_loop(
     let mut last_fb_seq = 0usize;
     let mut last_surf_sig = 0u64;
     let mut sent_any_fb = false;
+    let mut perf_window_start = Instant::now();
+    let mut perf_steps_start = session.total_steps;
+    let mut perf_fb_frames = 0usize;
+    let mut emu_fps = 0.0f32;
+    let mut emu_mips = 0.0f32;
+    let mut last_meta_at = Instant::now() - Duration::from_secs(1);
+    let mut cached_meta: Option<(Vec<(u64, usize)>, Vec<(u64, usize)>, VirtualFlash)> = None;
 
     loop {
         let mut force_snap = false;
@@ -276,7 +295,15 @@ fn worker_loop(
                     vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                 }
                 EmuCmd::Crown { diff, pressed } => {
-                    pending_crown.push_back((diff, pressed));
+                    if let Some(last) = pending_crown.back_mut() {
+                        if last.1 == pressed && (last.0 as i32) * (diff as i32) > 0 {
+                            last.0 = (last.0 as i32 + diff as i32).clamp(-48, 48) as i16;
+                        } else {
+                            pending_crown.push_back((diff, pressed));
+                        }
+                    } else {
+                        pending_crown.push_back((diff, pressed));
+                    }
                     vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                 }
                 EmuCmd::CrownButton => {
@@ -381,7 +408,18 @@ fn worker_loop(
                     }
                 }
 
-                if prefer_real_fb && skip_oobe && session.is_idle_wfi() {
+                // Only tick the watchface when it is actually in the foreground and no input/scroll
+                // animation is running (plate_dial_tick blocks ~250-780ms when called off-screen!).
+                let has_pending_input = !pending_touches.is_empty()
+                    || !pending_crown.is_empty()
+                    || !pending_keys.is_empty();
+                if prefer_real_fb
+                    && skip_oobe
+                    && !crown_app_list_open
+                    && !vsync_active
+                    && !has_pending_input
+                    && session.is_idle_wfi()
+                {
                     let now = Instant::now();
                     if let Some(last) = last_rtc_tick {
                         if last.elapsed() >= Duration::from_secs(1) {
@@ -411,22 +449,49 @@ fn worker_loop(
                         last_fb_seq = fb_seq;
                         last_surf_sig = surf_sig;
                         sent_any_fb = true;
+                        perf_fb_frames += 1;
                         Arc::new(buf)
                     })
             } else {
                 None
             };
-            let snap = build_snapshot(&session, fb_rgba, paired, skip_oobe);
+            let perf_dt = perf_window_start.elapsed().as_secs_f32();
+            if perf_dt >= 0.5 {
+                emu_fps = perf_fb_frames as f32 / perf_dt;
+                let ds = session.total_steps.saturating_sub(perf_steps_start);
+                emu_mips = ds as f32 / perf_dt / 1_000_000.0;
+                perf_window_start = Instant::now();
+                perf_steps_start = session.total_steps;
+                perf_fb_frames = 0;
+            }
+            if force_snap || cached_meta.is_none() || last_meta_at.elapsed() >= Duration::from_millis(250) {
+                cached_meta = Some((
+                    session.top_reads(12),
+                    session.top_writes(12),
+                    session.flash.clone(),
+                ));
+                last_meta_at = Instant::now();
+            }
+            let snap = build_snapshot(
+                &session,
+                fb_rgba,
+                paired,
+                skip_oobe,
+                emu_fps,
+                emu_mips,
+                cached_meta.as_ref(),
+            );
             if snap_tx.send(snap).is_err() {
                 return;
             }
             last_snap_at = Instant::now();
         }
 
+        let has_input = !pending_touches.is_empty() || !pending_crown.is_empty() || !pending_keys.is_empty();
         if !did_work {
             thread::sleep(Duration::from_millis(10));
-        } else if session.is_idle_wfi() {
-            thread::sleep(Duration::from_millis(2));
+        } else if session.is_idle_wfi() && !has_input {
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }

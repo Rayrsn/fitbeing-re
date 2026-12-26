@@ -34,10 +34,38 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
         let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as usize;
         let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as usize;
         if line_len > 0 && line_cnt > 0 && line_len * line_cnt <= 2 * 1024 * 1024 {
+            let src_span = (line_cnt - 1).saturating_mul(src_str).saturating_add(line_len);
+            let dst_span = (line_cnt - 1).saturating_mul(dst_str).saturating_add(line_len);
+            let overlap = dst_cpu < src_cpu + src_span as u64 && src_cpu < dst_cpu + dst_span as u64;
+            if !overlap && src_span <= 4 * 1024 * 1024 && dst_span <= 4 * 1024 * 1024 {
+                if let (Ok(src_buf), Ok(mut dst_buf)) = (
+                    uc.mem_read_as_vec(src_cpu, src_span),
+                    if src_str == dst_str && line_len == dst_str {
+                        Ok(Vec::new())
+                    } else {
+                        uc.mem_read_as_vec(dst_cpu, dst_span)
+                    },
+                ) {
+                    if dst_buf.is_empty() {
+                        let _ = uc.mem_write(dst_cpu, &src_buf[..dst_span.min(src_buf.len())]);
+                    } else {
+                        for y in 0..line_cnt {
+                            let s = y * src_str;
+                            let d = y * dst_str;
+                            if s + line_len <= src_buf.len() && d + line_len <= dst_buf.len() {
+                                dst_buf[d..d + line_len].copy_from_slice(&src_buf[s..s + line_len]);
+                            }
+                        }
+                        let _ = uc.mem_write(dst_cpu, &dst_buf);
+                    }
+                    return;
+                }
+            }
             let rev = dst_cpu > src_cpu;
+            let mut row = vec![0u8; line_len];
             for idx in 0..line_cnt {
                 let y = if rev { line_cnt - 1 - idx } else { idx };
-                if let Ok(row) = uc.mem_read_as_vec(src_cpu + (y * src_str) as u64, line_len) {
+                if uc.mem_read(src_cpu + (y * src_str) as u64, &mut row).is_ok() {
                     let _ = uc.mem_write(dst_cpu + (y * dst_str) as u64, &row);
                 }
             }
@@ -540,7 +568,40 @@ pub(super) fn composite_view_surfaces_rgba(
         }
     }
     if visible.is_empty() {
-        return None;
+        // When offscreen view_cache neighbors are explicitly parked at +/-width (e.g. view 55 at
+        // +466 and view 51 at -466 right after finish_pair()), a remaining tracked surface whose
+        // header was cleared during view transition (ep == 0, rect == 0) still holds the real
+        // active center buffer (view 59 watchface). Prefer it over the offscreen psram_fb_addr.
+        let has_offscreen_neighbors = mm.view_surfaces.iter().any(|&(surf, _)| {
+            if surf >= 0x40 && uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+                let ep = u32::from_le_bytes([entry[0x14], entry[0x15], entry[0x16], entry[0x17]]);
+                let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]) as i32;
+                let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]) as i32;
+                (0x1000_0000..0x1020_0000).contains(&ep)
+                    && (x2 - x1 + 1) == width as i32
+                    && (x2 < 0 || x1 >= width as i32)
+            } else {
+                false
+            }
+        });
+        if has_offscreen_neighbors {
+            for &(surf, data) in &mm.view_surfaces {
+                if surf >= 0x40 && uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+                    let ep = u32::from_le_bytes([entry[0x14], entry[0x15], entry[0x16], entry[0x17]]);
+                    let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]) as i32;
+                    let y1 = i16::from_le_bytes([entry[0x1a], entry[0x1b]]) as i32;
+                    let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]) as i32;
+                    let y2 = i16::from_le_bytes([entry[0x1e], entry[0x1f]]) as i32;
+                    if ep == 0 && x1 == 0 && y1 == 0 && x2 == 0 && y2 == 0 {
+                        visible.push((0, 0, 0, data));
+                        break;
+                    }
+                }
+            }
+        }
+        if visible.is_empty() {
+            return None;
+        }
     }
     visible.sort_by_key(|&(focus, _, _, _)| focus);
     let byte_len = width * height * 2;
@@ -574,24 +635,36 @@ pub(super) fn composite_view_surfaces_rgba(
 
 pub(super) fn decode_rgb565_to_rgba(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; width * height * 4];
-    let cx = (width as f32) * 0.5;
-    let cy = (height as f32) * 0.5;
-    let r_sq = cx * cx;
+    // Integer circle mask in half-pixel coordinates: (2*x + 1 - w)^2 + (2*y + 1 - h)^2 <= w^2.
+    let w2 = width as i32;
+    let h2 = height as i32;
+    let r_sq = (w2 * w2) as i64;
     for y in 0..height {
-        let dy = (y as f32 + 0.5) - cy;
-        for x in 0..width {
-            let dx = (x as f32 + 0.5) - cx;
-            let idx = y * width + x;
-            let out = idx * 4;
-            if dx * dx + dy * dy > r_sq {
-                rgba[out + 3] = 0;
+        let dy = (2 * y as i32 + 1 - h2) as i64;
+        let dy_sq = dy * dy;
+        let row_in = y * width * 2;
+        let row_out = y * width * 4;
+        if dy_sq > r_sq {
+            continue;
+        }
+        let max_dx = ((r_sq - dy_sq) as f64).sqrt() as i32;
+        let x0 = ((w2 - max_dx) / 2).max(0) as usize;
+        let x1 = ((w2 + max_dx + 1) / 2).min(width as i32) as usize;
+        for x in x0..x1 {
+            let dx = (2 * x as i32 + 1 - w2) as i64;
+            if dx * dx + dy_sq > r_sq {
                 continue;
             }
-            let p = u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]]);
-            rgba[out] = (((p >> 11) & 0x1f) as u32 * 255 / 31) as u8;
-            rgba[out + 1] = (((p >> 5) & 0x3f) as u32 * 255 / 63) as u8;
-            rgba[out + 2] = ((p & 0x1f) as u32 * 255 / 31) as u8;
-            rgba[out + 3] = 255;
+            let s = row_in + x * 2;
+            let o = row_out + x * 4;
+            let p = u16::from_le_bytes([raw[s], raw[s + 1]]);
+            let r5 = ((p >> 11) & 0x1f) as u8;
+            let g6 = ((p >> 5) & 0x3f) as u8;
+            let b5 = (p & 0x1f) as u8;
+            rgba[o] = (r5 << 3) | (r5 >> 2);
+            rgba[o + 1] = (g6 << 2) | (g6 >> 4);
+            rgba[o + 2] = (b5 << 3) | (b5 >> 2);
+            rgba[o + 3] = 255;
         }
     }
     rgba

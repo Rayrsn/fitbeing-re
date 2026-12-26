@@ -117,16 +117,21 @@ impl KronoEmuApp {
             && splash_elapsed;
 
         // Capture scroll wheel when hovering over the watch bezel or crown
+        let crown_pos = Pos2::new(center.x + 178.0, center.y - 44.0);
+        let crown_rect = Rect::from_center_size(crown_pos, Vec2::new(18.0, 46.0));
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if interactive_ready && scroll_y.abs() > 0.1 {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-                if rect.expand(16.0).contains(pointer) {
+                if rect.expand(16.0).contains(pointer) || crown_rect.expand(16.0).contains(pointer) {
                     if self.prefer_real_fb {
-                        let step: i16 = if scroll_y > 0.0 { -1 } else { 1 };
-                        self.watch_os.crown_angle += step as f32 * 0.35;
+                        let mag = (scroll_y.abs() * 0.6).clamp(8.0, 24.0) as i16;
+                        let step: i16 = if scroll_y > 0.0 { -mag } else { mag };
+                        self.watch_os.crown_angle += step as f32 * 0.06;
+                        // Unmodified v1.0.6 indev_encoder_proc (0x1002_385e) zeroes enc_diff unless
+                        // LV_INDEV_STATE_PRESSED (1) is set alongside non-zero enc_diff.
                         self.worker.send(EmuCmd::Crown {
                             diff: step,
-                            pressed: false,
+                            pressed: true,
                         });
                     } else {
                         let act = self
@@ -139,8 +144,6 @@ impl KronoEmuApp {
         }
 
         // Outer metallic crown at ~2 o'clock (click: launcher/home, hold: power menu, drag: scroll)
-        let crown_pos = Pos2::new(center.x + 178.0, center.y - 44.0);
-        let crown_rect = Rect::from_center_size(crown_pos, Vec2::new(18.0, 46.0));
         let crown_resp = ui.interact(
             crown_rect.expand(5.0),
             ui.id().with("watch_crown"),
@@ -175,11 +178,12 @@ impl KronoEmuApp {
             let dy = crown_resp.drag_delta().y;
             if dy.abs() > 0.1 {
                 if self.prefer_real_fb {
-                    let step: i16 = if dy > 0.0 { 1 } else { -1 };
-                    self.watch_os.crown_angle += step as f32 * 0.35;
+                    let mag = (dy.abs() * 1.5).clamp(4.0, 24.0) as i16;
+                    let step: i16 = if dy > 0.0 { mag } else { -mag };
+                    self.watch_os.crown_angle += step as f32 * 0.06;
                     self.worker.send(EmuCmd::Crown {
                         diff: step,
-                        pressed: false,
+                        pressed: true,
                     });
                 } else {
                     let act = self

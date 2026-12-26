@@ -40,7 +40,9 @@ const SCS_SIZE: u64 = 1024 * 1024;
 pub(super) const RETURN_SENTINEL: u64 = 0x103f_fffe;
 pub(super) const MMIO_POLL_THRESHOLD: usize = 5_000;
 // Higher than the real 2 MiB SPI NOR resource checksum loop (0x1f7df0 / 4 = 515,964 iterations).
-pub(super) const CPU_SPIN_THRESHOLD: usize = 1_000_000;
+pub(super) // Raised from 1M to 4M because block-level spin sampling sees 100% of tight 1-block loops
+// (like the firmware's NOR/watchface checksum at 0x100f0e44, ~1M word iterations).
+const CPU_SPIN_THRESHOLD: usize = 4_000_000;
 const MAX_LOGS: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,6 +104,8 @@ pub(super) struct HookState {
     pub(super) skip_oobe: bool,
     pub(super) simulated_pair: bool,
     pub(super) in_thumb_call: bool,
+    pub(super) block_count: usize,
+    pub(super) last_boot_tick_step: usize,
     pub(super) profile: FirmwareProfile,
     pub(super) pending_exception: Option<u32>,
 }
@@ -887,6 +891,9 @@ impl EmulatorSession {
 
     /// Pushes a crown encoder event (`enc_diff`, `pressed`) into the firmware's LVGL encoder
     /// ring buffer (`0x3800_18e8` on v1.0.6, derived by `FirmwareProfile`) and pumps LVGL.
+    ///
+    /// Note: unmodified `v1.0.6` `indev_encoder_proc` (`0x1002_385e`–`0x1002_3878`) zeroes
+    /// `enc_diff` unless `pressed == true` (`LV_INDEV_STATE_PRESSED = 1`).
     pub fn inject_crown_and_pump(&mut self, diff: i16, pressed: bool) -> bool {
         let Some(base) = self.hook_state.borrow().profile.lv_crown_rb_addr else {
             return false;

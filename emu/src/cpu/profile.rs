@@ -62,6 +62,9 @@ pub(crate) struct FirmwareProfile {
     pub open_app_list_addr: Option<u64>,
     /// `open_sport_list()` (`0x100e_0f48` on v1.0.6): opens `sport_list_view` (Workouts, view `0x58` / 88).
     pub open_workouts_addr: Option<u64>,
+    /// `gui_thread_check` `cmp r1, r5; beq +0x10` (`0x100a_4682` on v1.0.6): skips the
+    /// false-positive `"%s called in thread 0x%x"` warning during synchronous `call_thumb_fn`.
+    pub gui_thread_check_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -445,6 +448,15 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let gui_thread_check_addr = find_unique(
+            xip,
+            &[
+                0x01, 0x68, 0x41, 0xb1, 0xa9, 0x42, 0x07, 0xd0, 0x05, 0xa0, 0x21, 0x46, 0x2a,
+                0x46, 0xbd, 0xe8, 0xb0, 0x40,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64 + 4);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -471,6 +483,7 @@ impl FirmwareProfile {
             go_home_addr,
             open_app_list_addr,
             open_workouts_addr,
+            gui_thread_check_addr,
         }
     }
 }
