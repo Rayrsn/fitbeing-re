@@ -1555,8 +1555,9 @@ use super::*;
             0x1019_83f8, 0x100e_ddcc, 0x1006_863c, 0x100c_dd04, 0x100c_9fd2,
             0x1013_b920, 0x100b_0ccc,
             // Top remaining go_home exits (4,690 + 400+ bounces):
-            0x2ff6_05d8, 0x1012_ae06, 0x100a_d938, 0x100c_3eb0, 0x1004_22d0,
-            0x1004_22d8, 0x100e_db56, 0x100e_217c, 0x100e_dee4, 0x1000_11dc,
+            0x2ff6_05d8, 0x1012_ae06, 0x1012_add6, 0x100d_85d8, 0x100a_d938,
+            0x100c_3eb0, 0x1004_22d0, 0x1004_22d8, 0x100e_db56, 0x100e_217c,
+            0x100e_dee4, 0x1000_11dc,
         ]);
         let mut hooks = std::collections::BTreeSet::new();
         for opt in [
