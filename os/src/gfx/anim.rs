@@ -1,13 +1,13 @@
-//! Clean-room fixed-point animation, easing & radial-arc engine for `krono-os`.
-//! Uses integer Q12 (`0..=4096`) math and zero heap allocations for fluid 60 FPS motion.
+//! Clean-room Q12 fixed-point animation, easing, radial-arc & slide compositor.
 
 #![allow(dead_code)]
 
+use super::prim::{blend_rgb565, fill_circle_aa, isqrt_u32};
 use crate::hal::{FB_HEIGHT, FB_WIDTH};
 
 pub const Q12_ONE: i32 = 4096;
 
-/// Quarter-wave `sin(theta)` lookup table in Q12 (`0..=4096`) for `0°..=90°` (step 3°, 31 entries).
+/// Quarter-wave `sin(theta)` lookup table in Q12 (`0..=4096`) for `0°..=90°` (step 3°).
 const SIN_LUT_Q12: [i32; 31] = [
        0,  214,  428,  641,  852, 1060, 1266, 1468, 1666, 1859,
     2048, 2231, 2408, 2578, 2741, 2896, 3044, 3183, 3314, 3435,
@@ -43,7 +43,7 @@ pub fn cos_deg_q12(deg: i32) -> i32 {
     sin_deg_q12(deg + 90)
 }
 
-/// Cubic ease-out (`t` in `0..=4096` -> `0..=4096`): fast start, velvety settle.
+/// Cubic ease-out (`t` in `0..=4096` -> `0..=4096`).
 pub fn ease_out_cubic(t: i32) -> i32 {
     let tc = t.clamp(0, Q12_ONE);
     let inv = Q12_ONE - tc;
@@ -69,13 +69,12 @@ pub fn ease_out_back(t: i32) -> i32 {
     let inv = tc - Q12_ONE;
     let inv2 = (inv * inv) >> 12;
     let inv3 = (inv2 * inv) >> 12;
-    // 1 + (c1 + 1) * (t - 1)^3 + c1 * (t - 1)^2
     let c1 = 6970i32;
     let c3 = c1 + Q12_ONE;
     Q12_ONE + ((c3 * inv3) >> 12) + ((c1 * inv2) >> 12)
 }
 
-/// Reusable fixed-point tween driving smooth UI properties (positions, bars, arcs, pulses).
+/// Reusable fixed-point tween driving smooth UI properties.
 #[derive(Clone, Copy)]
 pub struct Tween {
     pub from: i32,
@@ -86,12 +85,7 @@ pub struct Tween {
 
 impl Tween {
     pub const fn new(val: i32) -> Self {
-        Self {
-            from: val,
-            to: val,
-            elapsed_ms: 0,
-            duration_ms: 0,
-        }
+        Self { from: val, to: val, elapsed_ms: 0, duration_ms: 0 }
     }
 
     pub fn snap(&mut self, val: i32) {
@@ -140,7 +134,7 @@ impl Tween {
 }
 
 /// Draws a fast single-pass anti-aliased clockwise circular arc from 12 o'clock
-/// (`0° = top, 90° = right`) using chord-span scanning (~40× faster, zero overdraw).
+/// (`0° = top, 90° = right`) using chord-span scanning and rounded endcaps.
 pub unsafe fn draw_arc_deg_aa(
     fb: *mut u16,
     cx: i32,
@@ -165,7 +159,6 @@ pub unsafe fn draw_arc_deg_aa(
     let ro_pad2 = ro_pad * ro_pad;
     let ri_in2 = ri_in * ri_in;
 
-    // Clockwise unit vectors u(a) = (sin(a), -cos(a)) in Q12
     let sx = sin_deg_q12(start_deg);
     let sy = -cos_deg_q12(start_deg);
     let ex = sin_deg_q12(start_deg + sweep);
@@ -182,10 +175,10 @@ pub unsafe fn draw_arc_deg_aa(
         if dy2 > ro_pad2 {
             continue;
         }
-        let x_out = crate::hal::isqrt_u32(ro_pad2 - dy2) as i32;
+        let x_out = isqrt_u32(ro_pad2 - dy2) as i32;
         let row = fb.add((y as usize) * FB_WIDTH);
         let spans: [(i32, i32); 2] = if dy2 < ri_in2 {
-            let x_in = crate::hal::isqrt_u32(ri_in2 - dy2) as i32;
+            let x_in = isqrt_u32(ri_in2 - dy2) as i32;
             [(cx - x_out, cx - x_in), (cx + x_in, cx + x_out)]
         } else {
             [(cx - x_out, cx + x_out), (1, 0)]
@@ -214,7 +207,7 @@ pub unsafe fn draw_arc_deg_aa(
                 if d2 > ro_pad2 || d2 < ri_in2 {
                     continue;
                 }
-                let d_q8 = crate::hal::isqrt_u32(d2.min(65534) << 16);
+                let d_q8 = isqrt_u32(d2.min(65534) << 16);
                 let outer_cov = if d_q8 <= ro_q8.saturating_sub(128) {
                     255
                 } else if d_q8 >= ro_q8 + 128 {
@@ -234,59 +227,22 @@ pub unsafe fn draw_arc_deg_aa(
                     row.add(x as usize).write_volatile(color);
                 } else if cov > 0 {
                     let p = row.add(x as usize);
-                    p.write_volatile(crate::hal::blend_rgb565(p.read_volatile(), color, cov));
+                    p.write_volatile(blend_rgb565(p.read_volatile(), color, cov));
                 }
             }
         }
     }
     if !full {
-        let cap_r = half;
         let scx = cx + ((radius * sx) >> 12);
         let scy = cy + ((radius * sy) >> 12);
         let ecx = cx + ((radius * ex) >> 12);
         let ecy = cy + ((radius * ey) >> 12);
-        crate::hal::fill_circle_aa(fb, scx, scy, cap_r, color);
-        crate::hal::fill_circle_aa(fb, ecx, ecy, cap_r, color);
+        fill_circle_aa(fb, scx, scy, half, color);
+        fill_circle_aa(fb, ecx, ecy, half, color);
     }
 }
 
-/// Draws a smooth clockwise circular arc starting from 12 o'clock (`0° = top, 90° = right`).
-pub unsafe fn draw_arc_deg(
-    fb: *mut u16,
-    cx: i32,
-    cy: i32,
-    radius: i32,
-    thickness: i32,
-    start_deg: i32,
-    sweep_deg: i32,
-    color: u16,
-) {
-    if sweep_deg <= 0 || radius <= 0 || thickness <= 0 {
-        return;
-    }
-    let sweep = sweep_deg.min(360);
-    let half = thickness / 2;
-    let steps = (sweep * 2).max(4);
-    for s in 0..=steps {
-        let deg = start_deg + (sweep * s) / steps;
-        // 0° at top (0, -r), clockwise: x = cx + r*sin, y = cy - r*cos
-        let px = cx + ((radius * sin_deg_q12(deg)) >> 12);
-        let py = cy - ((radius * cos_deg_q12(deg)) >> 12);
-        let y0 = (py - half).max(0);
-        let y1 = (py + half).min(FB_HEIGHT as i32 - 1);
-        let x0 = (px - half).max(0);
-        let x1 = (px + half).min(FB_WIDTH as i32 - 1);
-        for y in y0..=y1 {
-            let row = fb.add((y as usize) * FB_WIDTH);
-            for x in x0..=x1 {
-                row.add(x as usize).write_volatile(color);
-            }
-        }
-    }
-}
-
-/// Composites two 466x466 RGB565 buffers side-by-side with horizontal slide offset `slide_x`
-/// (`0` = fully `next`, `-466` = sliding in from right, `+466` = sliding in from left).
+/// Composites two 466×466 RGB565 buffers side-by-side with horizontal slide offset `slide_x`.
 pub unsafe fn blit_slide_horizontal(
     dst: *mut u16,
     prev: *const u16,
@@ -300,8 +256,7 @@ pub unsafe fn blit_slide_horizontal(
         }
         return;
     }
-    let w = FB_WIDTH as i32;
-    let sx = sx & !1; // align to 2px boundary for fast u32 pair copies
+    let sx = sx & !1;
     let dst32 = dst as *mut u32;
     let prev32 = prev as *const u32;
     let next32 = next as *const u32;
@@ -327,5 +282,4 @@ pub unsafe fn blit_slide_horizontal(
             drow.add(x as usize).write_volatile(px);
         }
     }
-    let _ = w;
 }

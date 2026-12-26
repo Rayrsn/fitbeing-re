@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use crate::hal::put_px;
+use crate::gfx::put_px;
 
 /// Returns 7 row bitmasks (bits 4..0 = left..right pixels) for an ASCII character.
 pub fn glyph_5x7(ch: u8) -> [u8; 7] {
