@@ -298,6 +298,27 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let _ = uc.reg_write(RegisterARM::R0, found);
             None
         }
+        0x0000_703c => {
+            // strrchr(const char *s, int c)
+            let target = (r1 & 0xff) as u8;
+            let mut found = 0u64;
+            let mut b = [0u8; 1];
+            if r0 != 0 {
+                for i in 0..1024u64 {
+                    if uc.mem_read(r0 as u64 + i, &mut b).is_err() {
+                        break;
+                    }
+                    if b[0] == target {
+                        found = r0 as u64 + i;
+                    }
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = uc.reg_write(RegisterARM::R0, found);
+            None
+        }
         0x0000_7040 => {
             let mut len = 0u64;
             let mut b = [0u8; 1];
@@ -333,6 +354,58 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
                 std::cmp::Ordering::Greater => 1,
             };
             let _ = uc.reg_write(RegisterARM::R0, res);
+            None
+        }
+        0x0000_7050 => {
+            // strtok_r(char *str, const char *delim, char **saveptr)
+            let save_ptr = r2 as u64;
+            let delim = read_c_string(uc, r1 as u64, 64).into_bytes();
+            let mut cur = if r0 != 0 {
+                r0 as u64
+            } else if save_ptr != 0 {
+                let mut spb = [0u8; 4];
+                if uc.mem_read(save_ptr, &mut spb).is_ok() {
+                    u32::from_le_bytes(spb) as u64
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let mut tok_start = 0u64;
+            let mut b = [0u8; 1];
+            if cur != 0 {
+                // Skip leading delimiters
+                loop {
+                    if uc.mem_read(cur, &mut b).is_err() || b[0] == 0 {
+                        cur = 0;
+                        break;
+                    }
+                    if !delim.contains(&b[0]) {
+                        break;
+                    }
+                    cur += 1;
+                }
+                if cur != 0 {
+                    tok_start = cur;
+                    loop {
+                        if uc.mem_read(cur, &mut b).is_err() || b[0] == 0 {
+                            cur = 0;
+                            break;
+                        }
+                        if delim.contains(&b[0]) {
+                            let _ = uc.mem_write(cur, &[0u8]);
+                            cur += 1;
+                            break;
+                        }
+                        cur += 1;
+                    }
+                }
+            }
+            if save_ptr != 0 {
+                let _ = uc.mem_write(save_ptr, &(cur as u32).to_le_bytes());
+            }
+            let _ = uc.reg_write(RegisterARM::R0, tok_start);
             None
         }
         0x0000_7054 => {
@@ -557,5 +630,43 @@ pub fn handle_spinor_stub(
                 "[ROM-SPINOR] slot +0x{slot_off:02x}(r0=0x{r0:08x}, r1=0x{r1:08x}, r2=0x{r2:08x}) lr=0x{lr:08x} -> 0"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicorn_engine::unicorn_const::{Arch, Mode};
+
+    #[test]
+    fn rom_strrchr_and_strtok_r_match_c_semantics() {
+        let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS).unwrap();
+        install_virtual_rom(&mut uc).unwrap();
+        uc.mem_map(0x2ff0_0000, 0x1000, Prot::ALL).unwrap();
+        uc.mem_write(0x2ff0_0000, b"a:b:c\0").unwrap();
+        // strrchr("a:b:c", ':') -> 0x2ff0_0003
+        uc.reg_write(RegisterARM::R0, 0x2ff0_0000).unwrap();
+        uc.reg_write(RegisterARM::R1, b':' as u64).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0x3c);
+        assert_eq!(uc.reg_read(RegisterARM::R0).unwrap(), 0x2ff0_0003);
+
+        // strtok_r("x,y,z", ",", &save)
+        uc.mem_write(0x2ff0_0100, b"x,y,z\0").unwrap();
+        uc.mem_write(0x2ff0_0200, b",\0").unwrap();
+        uc.mem_write(0x2ff0_0300, &0u32.to_le_bytes()).unwrap();
+        uc.reg_write(RegisterARM::R0, 0x2ff0_0100).unwrap();
+        uc.reg_write(RegisterARM::R1, 0x2ff0_0200).unwrap();
+        uc.reg_write(RegisterARM::R2, 0x2ff0_0300).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0x50);
+        assert_eq!(read_c_string(&uc, uc.reg_read(RegisterARM::R0).unwrap(), 16), "x");
+        uc.reg_write(RegisterARM::R0, 0).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0x50);
+        assert_eq!(read_c_string(&uc, uc.reg_read(RegisterARM::R0).unwrap(), 16), "y");
+        uc.reg_write(RegisterARM::R0, 0).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0x50);
+        assert_eq!(read_c_string(&uc, uc.reg_read(RegisterARM::R0).unwrap(), 16), "z");
+        uc.reg_write(RegisterARM::R0, 0).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0x50);
+        assert_eq!(uc.reg_read(RegisterARM::R0).unwrap(), 0);
     }
 }
