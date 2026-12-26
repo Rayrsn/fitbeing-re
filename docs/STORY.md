@@ -307,6 +307,7 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `bbb77b0` | Added `VGLite` FP32 `QUAD`/`CUBIC` Bezier curve flattening & ARGB8888 → RGB565 alpha-over blending (`7/7` tests), updating overall progress to **`~86.6%` done / `~13.4%` left** |
 | 2026-12-26 | `2438618` | Added `VGLite` 2D affine path transform (`0x0a16..0x0a1b`) & 4× vertical-supersampled scanline AA (`0x0a1c`, `9/9` tests), updating overall progress to **`~87.7%` done / `~12.3%` left** |
 | 2026-12-26 | `2d08449` | Added `VGLite` linear gradient fill & RGB565/ARGB8888 source-buffer blit (`0x0a1d..0x0a1f`, `11/11` tests), updating overall progress to **`~88.7%` done / `~11.3%` left** |
+| 2026-12-26 | `985ed63` | Added `VGLite` radial gradient fill (`8fdc66c`, `12/12` tests) and live `DAC_0` PCM count + `Export WAV` button in desktop UI (`985ed63`), updating overall progress to **`~89.3%` done / `~10.7%` left** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
