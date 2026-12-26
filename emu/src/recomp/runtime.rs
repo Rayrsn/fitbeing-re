@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use super::cpu::{CpuState, EXIT_UNLIFTED_PC};
-use super::emit::{discover_cfg, emit_rust_module_with_hooks};
+use super::emit::{discover_cfg, emit_rust_module_with_hooks_and_entries};
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
@@ -92,7 +92,7 @@ impl AotEngine {
             )
         };
         if !so_path.exists() {
-            let src = emit_rust_module_with_hooks(&insns, hook_pcs, return_sentinel);
+            let src = emit_rust_module_with_hooks_and_entries(&insns, hook_pcs, &funcs, return_sentinel);
             std::fs::write(&rs_path, &src).ok()?;
             eprintln!(
                 "[AOT-BUILD] compiling {} funcs / {} insns / {} lines -> {}",
@@ -155,7 +155,7 @@ impl AotEngine {
         let so_path = dir.join(format!("libkrono_aot_{cache_tag}_{hash:08x}.so"));
 
         if !so_path.exists() {
-            let src = emit_rust_module_with_hooks(&insns, hook_pcs, return_sentinel);
+            let src = emit_rust_module_with_hooks_and_entries(&insns, hook_pcs, &funcs, return_sentinel);
             std::fs::write(&rs_path, &src).ok()?;
             let status = Command::new("rustc")
                 .args([

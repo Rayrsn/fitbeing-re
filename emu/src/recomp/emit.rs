@@ -204,6 +204,16 @@ pub fn emit_rust_module_with_hooks(
     hook_pcs: &BTreeSet<u32>,
     return_sentinel: u32,
 ) -> String {
+    let empty = BTreeSet::new();
+    emit_rust_module_with_hooks_and_entries(insns, hook_pcs, &empty, return_sentinel)
+}
+
+pub fn emit_rust_module_with_hooks_and_entries(
+    insns: &BTreeMap<u32, Insn>,
+    hook_pcs: &BTreeSet<u32>,
+    extra_leaders: &BTreeSet<u32>,
+    return_sentinel: u32,
+) -> String {
     let mut out = String::with_capacity(insns.len() * 140 + 4096);
     out.push_str(
 r#"#![allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unreachable_code)]
@@ -414,9 +424,22 @@ r#"    loop {
     let mut leaders: BTreeSet<u32> = BTreeSet::new();
     let mut prev_end: Option<u32> = None;
     let mut prev_term = true;
+    let mut skip_it = 0u8;
     for (&addr, insn) in insns {
-        if prev_term || prev_end != Some(addr) || hook_pcs.contains(&addr) {
+        if prev_end != Some(addr) {
+            skip_it = 0;
+        }
+        if skip_it > 0 {
+            skip_it -= 1;
+        } else if prev_term
+            || prev_end != Some(addr)
+            || hook_pcs.contains(&addr)
+            || extra_leaders.contains(&addr)
+        {
             leaders.insert(addr);
+        }
+        if let InsnKind::It { mask, .. } = insn.kind {
+            skip_it = if (mask & 1) != 0 { 4 } else if (mask & 2) != 0 { 3 } else if (mask & 4) != 0 { 2 } else { 1 };
         }
         let next = addr.wrapping_add(insn.len as u32);
         prev_end = Some(next);

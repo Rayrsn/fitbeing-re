@@ -404,3 +404,49 @@ fn vpush_vpop_emit_and_round_trip_d8() {
     assert_eq!(u32::from_le_bytes(sram[0x0ff8..0x0ffc].try_into().unwrap()), 0x1122_3344);
     assert_eq!(u32::from_le_bytes(sram[0x0ffc..0x1000].try_into().unwrap()), 0x5566_7788);
 }
+
+#[test]
+fn mid_block_entry_becomes_leader_in_emit() {
+    // movs r0, #1 (2B); movs r0, #2 (2B); bx lr (2B)
+    let code: [u8; 6] = [0x01, 0x20, 0x02, 0x20, 0x70, 0x47];
+    let base = FLASH_BASE;
+    let mid = base + 2; // inside contiguous block!
+    let sentinel = 0x1fff_f000u32;
+    let hooks = std::collections::BTreeSet::new();
+    let engine = crate::recomp::runtime::AotEngine::build_multi_cached(
+        &[(base, base + code.len() as u32, &code)],
+        &[base, mid],
+        &hooks,
+        sentinel,
+        "mid_block_leader_test",
+        None,
+    )
+    .expect("compile mid-block leader snippet");
+
+    let mut sram = vec![0u8; 0x1000];
+    let mut psram = vec![0u8; 0x1000];
+    let mut cpu = CpuState {
+        r: [0; 16],
+        n: 0, z: 0, c: 0, v: 0,
+        primask: 0, basepri: 0, control: 0,
+        msp: SRAM_BASE + 0x800, psp: SRAM_BASE + 0x800,
+        it_state: 0,
+        steps: 0, budget: 100, exit_reason: 0, fault_addr: 0,
+        sram: sram.as_mut_ptr(),
+        psram: psram.as_mut_ptr(),
+        flash: code.as_ptr(),
+        flash_len: code.len(),
+        nor: std::ptr::null(),
+        nor_len: 0,
+        host_ctx: std::ptr::null_mut(),
+        mmio_read: None,
+        mmio_write: None,
+        s: [0; 32],
+    };
+    cpu.r[14] = sentinel | 1;
+    cpu.r[15] = mid;
+    let (rc, ran) = engine.run_raw(&mut cpu, 100);
+    assert_eq!(rc, EXIT_RETURN);
+    assert_eq!(ran, 2);
+    assert_eq!(cpu.r[0], 2);
+}
