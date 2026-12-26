@@ -516,6 +516,10 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             gfx::sw_blend_a8_over_rgb565(uc, r0, r1, r2, r3);
             None
         }
+        0x0000_70a8 => {
+            gfx::sw_blend_argb8565_over_rgb565(uc, r0, r1, r2, r3);
+            None
+        }
         0x0000_70b8 => {
             gfx::sw_blend_argb8888_over_rgb565(uc, r0, r1, r2, r3);
             None
@@ -762,5 +766,39 @@ mod tests {
         handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xc8);
         assert_eq!(read_u32_le(&uc, ox as u64) as i32, 10);
         assert_eq!(read_u32_le(&uc, oy as u64) as i32, 20);
+    }
+
+    #[test]
+    fn rom_sw_blend_argb8565_over_rgb565_blends_alpha() {
+        let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS).unwrap();
+        install_virtual_rom(&mut uc).unwrap();
+        uc.mem_map(0x2ff0_0000, 0x1000, Prot::ALL).unwrap();
+        let dst = 0x2ff0_0100u32;
+        let src = 0x2ff0_0200u32;
+        let sp = 0x2ff0_0300u32;
+        // 3 RGB565 black pixels
+        uc.mem_write(dst as u64, &[0u8; 6]).unwrap();
+        // 3 ARGB8565 pixels (RGB565 LE + alpha): pure green (0x07e0) at alpha 0, 128, 255
+        let mut s_buf = [0u8; 9];
+        for (i, a) in [0u8, 128u8, 255u8].iter().enumerate() {
+            s_buf[i * 3..i * 3 + 2].copy_from_slice(&0x07e0u16.to_le_bytes());
+            s_buf[i * 3 + 2] = *a;
+        }
+        uc.mem_write(src as u64, &s_buf).unwrap();
+        uc.mem_write(sp as u64, &3u32.to_le_bytes()).unwrap(); // w
+        uc.mem_write((sp + 4) as u64, &1u32.to_le_bytes()).unwrap(); // h
+        uc.reg_write(RegisterARM::SP, sp as u64).unwrap();
+        uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
+        uc.reg_write(RegisterARM::R1, src as u64).unwrap();
+        uc.reg_write(RegisterARM::R2, 6).unwrap(); // dst_stride
+        uc.reg_write(RegisterARM::R3, 9).unwrap(); // src_stride
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xa8);
+        let out = uc.mem_read_as_vec(dst as u64, 6).unwrap();
+        let p0 = u16::from_le_bytes([out[0], out[1]]);
+        let p1 = u16::from_le_bytes([out[2], out[3]]);
+        let p2 = u16::from_le_bytes([out[4], out[5]]);
+        assert_eq!(p0, 0x0000);
+        assert!(p1 > 0 && p1 < 0x07e0);
+        assert_eq!(p2, 0x07e0);
     }
 }
