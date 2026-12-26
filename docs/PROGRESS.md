@@ -1,6 +1,6 @@
 # `krono-emu` Progress & Remaining Work Report
 
-> **Snapshot:** commit `02499b8` (`216` commits on `main`) · **Date:** 2026-12-26 · **Rust codebase:** `21,066` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`75 passed, 0 failed, 4 ignored`** (`cargo test --release`, `65.16s`) · **Release build:** clean (`8.71s`, 7 pre-existing dead-code warnings).
+> **Snapshot:** commit `57b9fe8` · **Date:** 2026-12-26 · **Rust codebase:** `~21,170` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`76 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
 
 This document quantifies **how much of the full `krono-emu` + custom-OS playground is complete vs. what remains**, using **verified repository facts, live CLI output, and explicit weighting** rather than guesswork.
 
@@ -173,15 +173,15 @@ flowchart LR
 - [ ] **`VGLite` (`0x4007_0000`) vector graphics (~4.5% weight):**
   - Done: register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN` RGB565 solid fill.
   - Remaining: actual path command decoding (`MOVE_TO`/`LINE_TO`/`QUAD_TO`/`CUBIC_TO`), scanline rasterization with anti-aliasing, affine transforms, alpha blending, gradients, and source-buffer blits.
-- [ ] **`DAC_0`/`I2STX` audio playback & CLI (~1.2% weight):**
-  - Done: verified register state, 4,096-word bounded PCM ring sink, `drain_dac_pcm_wav_bytes` 44-byte RIFF/WAVE PCM16 export helper (`#[allow(dead_code)]`).
-  - Remaining: remove `#[allow(dead_code)]` by wiring `drain_dac_pcm_wav_bytes` into a CLI flag (`--audio-wav <path>`) / UI export button and optionally live host audio output.
+- [ ] **`DAC_0`/`I2STX` live audio playback (~0.8% weight):**
+  - Done: verified register state, 4,096-word bounded PCM ring sink, `drain_dac_pcm_wav_bytes` wired to **`krono-emu boot --audio-wav <path> --audio-rate <hz>`** (`bb81abd`) + end-to-end unit test `run_boot_exports_dac_audio_wav_file` (`57b9fe8`).
+  - Remaining: optional live host audio playback stream / UI export button.
 - [ ] **Bluetooth baseband / full controller depth (~3.0% weight):**
   - Done: `krono-bt-cpu` mailbox thread (`IRQ 50`), Creek BLE codec (`0xC1`/`0xC2`/`0xC3` + CRC-16/CCITT-FALSE), live TCP `ble-serve`.
   - Remaining: full HCI / link-layer / audio A2DP/HFP emulation (only needed if running unmodified BT audio/phone-call firmware features).
-- [ ] **Minor polish & cleanup (~1.5% weight):**
-  - Clear the 7 pre-existing `dead_code` warnings in `emu/src/`.
-  - Add unit test covering `drain_dac_pcm_wav_bytes` end-to-end through `krono-emu boot`.
+- [x] **Clear the 7 pre-existing `dead_code` warnings in `emu/src/` (`81ad65c` — 0 warnings in release & test builds).**
+- [x] **Add unit test covering `drain_dac_pcm_wav_bytes` end-to-end through `krono-emu boot` (`57b9fe8`).**
+- [ ] **Minor polish & cleanup (~0.8% weight):**
   - Document `os/` + `krono-emu` custom-OS quickstart with verified build steps once toolchain is available.
 
 ### B. External / Hardware-Blocked (~3.9% of total project)
