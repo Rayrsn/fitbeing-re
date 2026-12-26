@@ -200,6 +200,7 @@ impl Drop for GpuEngine {
 pub(super) enum BtCmd {
     ResetReleased,
     HciCmd(Vec<u8>),
+    AclData(Vec<u8>),
     Shutdown,
 }
 
@@ -393,6 +394,57 @@ impl BtEngine {
                                     scan_ref.store(en, Ordering::Release);
                                     hci_cmd_complete(opcode, 0x00, &[])
                                 }
+                                0x0c13 | 0x0c1a | 0x0c24 => {
+                                    // Classic BT Write_Local_Name / Write_Scan_Enable / Write_Class_of_Device
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
+                                0x1005 => {
+                                    // Read_Buffer_Size (Classic ACL 1021B x4, SCO 60B x2)
+                                    hci_cmd_complete(
+                                        opcode,
+                                        0x00,
+                                        &[0xfd, 0x03, 0x3c, 0x04, 0x00, 0x02, 0x00],
+                                    )
+                                }
+                                0x200d => {
+                                    // HCI_LE_Create_Connection -> Command Status + LE Connection Complete (handle 0x0040)
+                                    if let Ok(mut q) = q_ref.lock() {
+                                        if q.len() >= 64 {
+                                            q.pop_front();
+                                        }
+                                        q.push_back(vec![0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20]);
+                                    }
+                                    vec![
+                                        0x04, 0x3e, 0x13, // H4 Event, LE Meta, len=19
+                                        0x01, // Subevent: LE Connection Complete
+                                        0x00, // Status: Success
+                                        0x40, 0x00, // Handle: 0x0040
+                                        0x00, // Role: Central
+                                        0x00, // Peer Address Type: Public
+                                        0x6f, 0xf2, 0xa2, 0xfd, 0x4e, 0xf4, // Peer BD_ADDR
+                                        0x18, 0x00, // Conn Interval (30 ms)
+                                        0x00, 0x00, // Latency
+                                        0xc8, 0x00, // Supervision Timeout (2000 ms)
+                                        0x00, // Master Clock Accuracy
+                                    ]
+                                }
+                                0x2016 => {
+                                    // HCI_LE_Read_Remote_Features -> Command Status + LE Meta (0x04)
+                                    let h_lo = params.first().copied().unwrap_or(0x40);
+                                    let h_hi = params.get(1).copied().unwrap_or(0x00);
+                                    if let Ok(mut q) = q_ref.lock() {
+                                        if q.len() >= 64 {
+                                            q.pop_front();
+                                        }
+                                        q.push_back(vec![0x04, 0x0f, 0x04, 0x00, 0x01, 0x16, 0x20]);
+                                    }
+                                    vec![
+                                        0x04, 0x3e, 0x0c, // H4 Event, LE Meta, len=12
+                                        0x04, // Subevent: LE Read Remote Features Complete
+                                        0x00, h_lo, h_hi,
+                                        0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                    ]
+                                }
                                 0x200e => {
                                     // HCI_LE_Create_Connection_Cancel
                                     hci_cmd_complete(opcode, 0x00, &[])
@@ -419,6 +471,41 @@ impl BtEngine {
                             }
                             a_ref.fetch_add(1, Ordering::Relaxed);
                             i_ref.store(true, Ordering::Release);
+                        }
+                        BtCmd::AclData(raw) => {
+                            // H4 ACL Data (`0x02`): [handle_lo, handle_hi, len_lo, len_hi, l2cap_len_lo, l2cap_len_hi, cid_lo, cid_hi, payload...]
+                            let off = if raw.first() == Some(&0x02) { 1 } else { 0 };
+                            if raw.len() < off + 8 {
+                                continue;
+                            }
+                            let handle = u16::from_le_bytes([raw[off], raw[off + 1]]) & 0x0fff;
+                            let cid = u16::from_le_bytes([raw[off + 6], raw[off + 7]]);
+                            let payload = &raw[off + 8..];
+                            // Route ATT (CID 0x0004) Creek frames (`0xC1`) straight through ble_bridge.
+                            if cid == 0x0004 && !payload.is_empty() {
+                                if let Ok(req) = crate::ble_bridge::decode_frame(&[payload.to_vec()]) {
+                                    let resps = crate::ble_bridge::handle_virtual_ble_cmd(&req);
+                                    if let Ok(mut q) = q_ref.lock() {
+                                        for frag in resps {
+                                            let l2cap_len = frag.len() as u16;
+                                            let acl_len = l2cap_len + 4;
+                                            let mut pkt = Vec::with_capacity(9 + frag.len());
+                                            pkt.push(0x02); // H4 ACL indicator
+                                            pkt.extend_from_slice(&(handle | 0x2000).to_le_bytes());
+                                            pkt.extend_from_slice(&acl_len.to_le_bytes());
+                                            pkt.extend_from_slice(&l2cap_len.to_le_bytes());
+                                            pkt.extend_from_slice(&0x0004u16.to_le_bytes()); // ATT CID
+                                            pkt.extend_from_slice(&frag);
+                                            if q.len() >= 64 {
+                                                q.pop_front();
+                                            }
+                                            q.push_back(pkt);
+                                        }
+                                    }
+                                    a_ref.fetch_add(1, Ordering::Relaxed);
+                                    i_ref.store(true, Ordering::Release);
+                                }
+                            }
                         }
                     }
                 }
@@ -550,6 +637,69 @@ mod tests {
         let dc = wait_evt();
         assert_eq!(&cs[..7], &[0x04, 0x0f, 0x04, 0x00, 0x01, 0x06, 0x04]);
         assert_eq!(dc, vec![0x04, 0x05, 0x04, 0x00, 0x40, 0x00, 0x13]);
+    }
+
+    #[test]
+    fn bt_engine_le_connect_and_creek_acl_loopback() {
+        let bt = BtEngine::spawn();
+        let wait_evt = || -> Vec<u8> {
+            for _ in 0..200 {
+                if let Some(e) = bt.pop_hci_event() {
+                    return e;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("timed out waiting for HCI/ACL packet");
+        };
+
+        // Classic Buffer Size + Scan Enable + Write Local Name
+        bt.send(BtCmd::HciCmd(vec![0x05, 0x10, 0x00]));
+        let e_buf = wait_evt();
+        assert_eq!(e_buf[6], 0x00);
+        assert_eq!(u16::from_le_bytes([e_buf[7], e_buf[8]]), 1021);
+        bt.send(BtCmd::HciCmd(vec![0x1a, 0x0c, 0x01, 0x03]));
+        assert_eq!(wait_evt()[6], 0x00);
+        bt.send(BtCmd::HciCmd(vec![0x13, 0x0c, 0x02, b'K', 0]));
+        assert_eq!(wait_evt()[6], 0x00);
+
+        // LE_Create_Connection -> Command Status + LE Connection Complete (handle 0x0040)
+        bt.send(BtCmd::HciCmd(vec![0x0d, 0x20, 0x00]));
+        let cs = wait_evt();
+        let cc = wait_evt();
+        assert_eq!(cs[1], 0x0f);
+        assert_eq!(cc[1], 0x3e);
+        assert_eq!(cc[3], 0x01); // LE Connection Complete
+        assert_eq!(u16::from_le_bytes([cc[5], cc[6]]), 0x0040);
+
+        // LE_Read_Remote_Features
+        bt.send(BtCmd::HciCmd(vec![0x16, 0x20, 0x02, 0x40, 0x00]));
+        assert_eq!(wait_evt()[1], 0x0f);
+        let rf = wait_evt();
+        assert_eq!(rf[1], 0x3e);
+        assert_eq!(rf[3], 0x04); // LE Read Remote Features Complete
+
+        // Send a real Creek device_info (0x0001) request wrapped in an H4 ACL L2CAP/ATT packet!
+        let frags = crate::ble_bridge::encode_rx_fragments(1, 0x0001, 0x00, &[], 244);
+        assert_eq!(frags.len(), 1);
+        let payload = &frags[0];
+        let l2cap_len = payload.len() as u16;
+        let acl_len = l2cap_len + 4;
+        let mut acl = vec![0x02];
+        acl.extend_from_slice(&0x0040u16.to_le_bytes());
+        acl.extend_from_slice(&acl_len.to_le_bytes());
+        acl.extend_from_slice(&l2cap_len.to_le_bytes());
+        acl.extend_from_slice(&0x0004u16.to_le_bytes()); // ATT CID
+        acl.extend_from_slice(payload);
+        bt.send(BtCmd::AclData(acl));
+
+        let resp_acl = wait_evt();
+        assert_eq!(resp_acl[0], 0x02); // H4 ACL indicator
+        assert_eq!(u16::from_le_bytes([resp_acl[1], resp_acl[2]]) & 0x0fff, 0x0040);
+        assert_eq!(u16::from_le_bytes([resp_acl[7], resp_acl[8]]), 0x0004);
+        let resp_frame = crate::ble_bridge::decode_frame(&[resp_acl[9..].to_vec()]).expect("decode creek acl resp");
+        assert_eq!(resp_frame.cmd_id, 0x0001);
+        assert_eq!(resp_frame.status, 0x00);
+        assert!(!resp_frame.payload.is_empty());
     }
 
     #[test]

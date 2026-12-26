@@ -281,9 +281,13 @@ fn dispatch_mmio_write(
         bt.borrow().send(BtCmd::ResetReleased);
     }
     if let Some((cmd_addr, len)) = mm.btc_hci_trigger.take() {
-        if let Some(cmd) = bus.mem_read_vec(cmd_addr as u64, len as usize) {
+        if let Some(pkt) = bus.mem_read_vec(cmd_addr as u64, len as usize) {
             let evt_addr = mm.btc_hci_evt_addr;
-            bt.borrow().send(BtCmd::HciCmd(cmd));
+            if pkt.first() == Some(&0x02) {
+                bt.borrow().send(BtCmd::AclData(pkt));
+            } else {
+                bt.borrow().send(BtCmd::HciCmd(pkt));
+            }
             if evt_addr != 0 {
                 // Wait briefly for krono-bt-cpu to deliver the matching H4 Command Complete event.
                 let mut got = None;
