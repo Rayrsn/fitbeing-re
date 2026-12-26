@@ -38,5 +38,6 @@ mobile/android/
 mobile/ios/
 mobile/*.apk
 
-# Rust emulator build artifacts
+# Rust emulator & custom OS build artifacts
 emu/target/
+os/target/
