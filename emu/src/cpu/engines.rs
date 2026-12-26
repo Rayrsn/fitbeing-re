@@ -226,6 +226,12 @@ pub(super) struct BtEngine {
     pub(super) irq_pending: Arc<AtomicBool>,
     pub(super) mailbox_acks: Arc<AtomicU64>,
     pub(super) adv_enabled: Arc<AtomicBool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) scan_enabled: Arc<AtomicBool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) adv_data: Arc<std::sync::Mutex<Vec<u8>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) scan_rsp_data: Arc<std::sync::Mutex<Vec<u8>>>,
     hci_rx: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
@@ -236,11 +242,17 @@ impl BtEngine {
         let irq_pending = Arc::new(AtomicBool::new(false));
         let mailbox_acks = Arc::new(AtomicU64::new(0));
         let adv_enabled = Arc::new(AtomicBool::new(false));
+        let scan_enabled = Arc::new(AtomicBool::new(false));
+        let adv_data = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scan_rsp_data = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hci_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let r_ref = Arc::clone(&ready);
         let i_ref = Arc::clone(&irq_pending);
         let a_ref = Arc::clone(&mailbox_acks);
         let adv_ref = Arc::clone(&adv_enabled);
+        let scan_ref = Arc::clone(&scan_enabled);
+        let adv_data_ref = Arc::clone(&adv_data);
+        let scan_rsp_ref = Arc::clone(&scan_rsp_data);
         let q_ref = Arc::clone(&hci_rx);
 
         let join = thread::Builder::new()
@@ -273,6 +285,13 @@ impl BtEngine {
                                 0x0c03 => {
                                     // HCI_Reset
                                     adv_ref.store(false, Ordering::Release);
+                                    scan_ref.store(false, Ordering::Release);
+                                    if let Ok(mut d) = adv_data_ref.lock() {
+                                        d.clear();
+                                    }
+                                    if let Ok(mut d) = scan_rsp_ref.lock() {
+                                        d.clear();
+                                    }
                                     r_ref.store(true, Ordering::Release);
                                     hci_cmd_complete(opcode, 0x00, &[])
                                 }
@@ -282,6 +301,14 @@ impl BtEngine {
                                         opcode,
                                         0x00,
                                         &[0x0b, 0x01, 0x00, 0x0b, 0xe0, 0x03, 0x01, 0x00],
+                                    )
+                                }
+                                0x1003 => {
+                                    // HCI_Read_Local_Supported_Features (BR/EDR + LE Supported Host bit)
+                                    hci_cmd_complete(
+                                        opcode,
+                                        0x00,
+                                        &[0xbf, 0xfe, 0x0f, 0xfe, 0xdb, 0xff, 0x5b, 0x87],
                                     )
                                 }
                                 0x1009 => {
@@ -296,10 +323,48 @@ impl BtEngine {
                                     // HCI_LE_Read_Buffer_Size (251-byte ACL, 4 buffers)
                                     hci_cmd_complete(opcode, 0x00, &[0xfb, 0x00, 0x04])
                                 }
+                                0x2003 => {
+                                    // HCI_LE_Read_Local_Supported_Features (Enc + DataLenExt + 2M PHY)
+                                    hci_cmd_complete(
+                                        opcode,
+                                        0x00,
+                                        &[0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                                    )
+                                }
+                                0x2006 => {
+                                    // HCI_LE_Set_Advertising_Parameters
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
+                                0x2008 => {
+                                    // HCI_LE_Set_Advertising_Data (len byte + up to 31 payload bytes)
+                                    if let Some(&len) = params.first() {
+                                        let n = (len as usize).min(31).min(params.len() - 1);
+                                        if let Ok(mut d) = adv_data_ref.lock() {
+                                            *d = params[1..1 + n].to_vec();
+                                        }
+                                    }
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
+                                0x2009 => {
+                                    // HCI_LE_Set_Scan_Response_Data (len byte + up to 31 payload bytes)
+                                    if let Some(&len) = params.first() {
+                                        let n = (len as usize).min(31).min(params.len() - 1);
+                                        if let Ok(mut d) = scan_rsp_ref.lock() {
+                                            *d = params[1..1 + n].to_vec();
+                                        }
+                                    }
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
                                 0x200a => {
                                     // HCI_LE_Set_Advertising_Enable
                                     let en = params.first().copied().unwrap_or(0) != 0;
                                     adv_ref.store(en, Ordering::Release);
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
+                                0x200c => {
+                                    // HCI_LE_Set_Scan_Enable
+                                    let en = params.first().copied().unwrap_or(0) != 0;
+                                    scan_ref.store(en, Ordering::Release);
                                     hci_cmd_complete(opcode, 0x00, &[])
                                 }
                                 _ => hci_cmd_complete(opcode, 0x01, &[]),
@@ -325,6 +390,9 @@ impl BtEngine {
             irq_pending,
             mailbox_acks,
             adv_enabled,
+            scan_enabled,
+            adv_data,
+            scan_rsp_data,
             hci_rx,
         }
     }
@@ -383,6 +451,31 @@ mod tests {
         let e4 = wait_evt();
         assert_eq!(e4[6], 0x00);
         assert!(bt.adv_enabled.load(Ordering::Acquire));
+
+        bt.send(BtCmd::HciCmd(vec![0x03, 0x10, 0x00])); // Read_Local_Supported_Features
+        let e5 = wait_evt();
+        assert_eq!(e5[6], 0x00);
+        assert_eq!(e5.len(), 15);
+
+        bt.send(BtCmd::HciCmd(vec![0x03, 0x20, 0x00])); // LE_Read_Local_Supported_Features
+        let e6 = wait_evt();
+        assert_eq!(e6[6], 0x00);
+        assert_eq!(e6[7], 0x21); // LE Enc + DataLenExt
+
+        bt.send(BtCmd::HciCmd(vec![0x06, 0x20, 0x00])); // LE_Set_Advertising_Parameters
+        assert_eq!(wait_evt()[6], 0x00);
+
+        bt.send(BtCmd::HciCmd(vec![0x08, 0x20, 0x05, 0x04, 0x03, 0x09, b'K', b'R'])); // LE_Set_Adv_Data
+        assert_eq!(wait_evt()[6], 0x00);
+        assert_eq!(*bt.adv_data.lock().unwrap(), vec![0x03, 0x09, b'K', b'R']);
+
+        bt.send(BtCmd::HciCmd(vec![0x09, 0x20, 0x03, 0x02, b'O', b'K'])); // LE_Set_Scan_Rsp_Data
+        assert_eq!(wait_evt()[6], 0x00);
+        assert_eq!(*bt.scan_rsp_data.lock().unwrap(), vec![b'O', b'K']);
+
+        bt.send(BtCmd::HciCmd(vec![0x0c, 0x20, 0x02, 0x01, 0x00])); // LE_Set_Scan_Enable(1)
+        assert_eq!(wait_evt()[6], 0x00);
+        assert!(bt.scan_enabled.load(Ordering::Acquire));
     }
 
     #[test]
