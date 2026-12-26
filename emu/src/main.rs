@@ -402,6 +402,12 @@ fn main() -> Result<()> {
                 cursor = cursor.max(e.offset + e.size);
             }
             println!("  Coverage: 0x00000000..0x{:08x} ({:.1} MiB, {} gaps)", cursor, cursor as f64 / (1024.0 * 1024.0), gap_count);
+            if let Some(mbrec) = flash::parse_mbrec_header(&nor.data[..0x1000.min(nor.data.len())]) {
+                println!(
+                    "  Bootloader (mbrec): name={} chip={} load=0x{:08x} entry=0x{:08x} size={}B hdr={}B ver=0x{:08x}",
+                    mbrec.name, mbrec.chip_tag, mbrec.load_addr, mbrec.entry_addr, mbrec.payload_size, mbrec.hdr_size, mbrec.version
+                );
+            }
         }
         Commands::PackOta { input, output, name, dev_id } => {
             let xip = std::fs::read(&input)?;

@@ -864,4 +864,55 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn parse_mbrec_reads_real_fw0_boot() {
+        let p = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../captures/part_1_fw0_boot.bin"
+        ));
+        if !p.is_file() {
+            return;
+        }
+        let raw = fs::read(p).expect("read fw0_boot");
+        let hdr = parse_mbrec_header(&raw).expect("parse ACTHHTCA mbrec header");
+        assert_eq!(hdr.name, "mbrec");
+        assert_eq!(hdr.load_addr, 0x2ff7_0000);
+        assert_eq!(hdr.entry_addr, 0x2ff7_0039);
+        assert_eq!(hdr.hdr_size, 0x38);
+        assert_eq!(hdr.payload_size, 0x0e34);
+        assert_eq!(hdr.chip_tag, "5128");
+    }
+}
+
+/// Parsed Actions `ACTHHTCA` (`mbrec`) bootloader header stored at `fw0_boot` (`0x0000_0000`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbrecHeader {
+    pub load_addr: u32,
+    pub name: String,
+    pub entry_addr: u32,
+    pub payload_size: u32,
+    pub hdr_size: u32,
+    pub version: u32,
+    pub chip_tag: String,
+}
+
+pub fn parse_mbrec_header(raw: &[u8]) -> Option<MbrecHeader> {
+    if raw.len() < 0x38 || &raw[0..8] != b"ACTHHTCA" {
+        return None;
+    }
+    let u32_le = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+    let cstr = |s: &[u8]| {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        String::from_utf8_lossy(&s[..end]).into_owned()
+    };
+    Some(MbrecHeader {
+        load_addr: u32_le(0x08),
+        name: cstr(&raw[0x0c..0x14]),
+        entry_addr: u32_le(0x14),
+        payload_size: u32_le(0x18),
+        hdr_size: u32_le(0x24),
+        version: u32_le(0x28),
+        chip_tag: cstr(&raw[0x30..0x34]),
+    })
 }
