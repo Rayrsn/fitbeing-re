@@ -685,6 +685,16 @@ impl EmulatorSession {
         false
     }
 
+    pub fn acpt_entries(&self) -> Vec<crate::flash::AcptEntry> {
+        let mut buf = vec![0u8; 0x1000];
+        if !self._shared_bus.mem_read(NOR_XIP_BASE + crate::flash::NOR_FW0_PARA_OFFSET as u64, &mut buf) {
+            return Vec::new();
+        }
+        let mut full = vec![0xffu8; 0x2000];
+        full[0x1000..0x2000].copy_from_slice(&buf);
+        crate::flash::NorFlashImage { data: full, loaded_parts: Vec::new() }.parse_acpt_table()
+    }
+
     pub fn aot_active(&self) -> bool {
         self.aot_engine.is_some()
     }

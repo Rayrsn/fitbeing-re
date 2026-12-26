@@ -1,5 +1,5 @@
 use crate::cpu::{BootStage, EmulatorSession};
-use crate::flash::{Slot, VirtualFlash};
+use crate::flash::{AcptEntry, Slot, VirtualFlash};
 use crate::mmio::MmioAccess;
 use crate::ota::{OtaImage, VectorTable};
 use crate::watchface::FACE_SIZE;
@@ -47,6 +47,7 @@ pub(super) struct UiSnapshot {
     pub bt_acks: u64,
     pub bt_ready: bool,
     pub aot_active: bool,
+    pub acpt_entries: Vec<AcptEntry>,
 }
 
 #[derive(Debug)]
@@ -98,7 +99,8 @@ impl EmuWorker {
                 })();
                 let session = match init {
                     Ok(s) => {
-                        let first = build_snapshot(&s, None, false, skip_oobe, 0.0, 0.0, None);
+                        let init_acpt = s.acpt_entries();
+                        let first = build_snapshot(&s, None, false, skip_oobe, 0.0, 0.0, None, &init_acpt);
                         let _ = init_tx.send(Ok(first));
                         s
                     }
@@ -158,6 +160,7 @@ fn build_snapshot(
     emu_fps: f32,
     emu_mips: f32,
     cached_meta: Option<&(Vec<(u64, usize)>, Vec<(u64, usize)>, VirtualFlash)>,
+    acpt_entries: &[AcptEntry],
 ) -> UiSnapshot {
     let (_fb_addr, fb_seq) = session.fb_info();
     let logs = if session.logs.len() > MAX_LOG_LINES {
@@ -205,6 +208,7 @@ fn build_snapshot(
         bt_acks,
         bt_ready,
         aot_active: session.aot_active(),
+        acpt_entries: acpt_entries.to_vec(),
     }
 }
 
@@ -219,6 +223,7 @@ fn worker_loop(
     if std::env::var_os("KRONO_NO_AOT").is_none() {
         let _ = session.enable_aot_cached();
     }
+    let acpt_entries = session.acpt_entries();
     let mut pending_touches: VecDeque<(u16, u16, bool)> = VecDeque::new();
     let mut pending_crown: VecDeque<(i16, bool)> = VecDeque::new();
     let mut pending_keys: VecDeque<u8> = VecDeque::new();
@@ -509,6 +514,7 @@ fn worker_loop(
                 emu_fps,
                 emu_mips,
                 cached_meta.as_ref(),
+                &acpt_entries,
             );
             if snap_tx.send(snap).is_err() {
                 return;

@@ -73,6 +73,36 @@ impl KronoEmuApp {
                     }
                 });
         }
+        if !self.worker.snap.acpt_entries.is_empty() {
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading(format!(
+                "Mounted 16 MiB SPI NOR (`ACPT` — {} Partitions)",
+                self.worker.snap.acpt_entries.len()
+            ));
+            ui.add_space(6.0);
+            egui::Grid::new("acpt_grid")
+                .striped(true)
+                .spacing([12.0, 3.0])
+                .show(ui, |ui| {
+                    for h in ["Name", "Type", "ID", "Mir", "Flag", "Offset", "Size", "Entry"] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    for e in &self.worker.snap.acpt_entries {
+                        ui.label(egui::RichText::new(&e.name).monospace().strong());
+                        ui.label(egui::RichText::new(format!("{}", e.part_type)).monospace());
+                        ui.label(egui::RichText::new(format!("{}", e.file_id)).monospace());
+                        ui.label(egui::RichText::new(format!("{}", e.mirror_id)).monospace());
+                        ui.label(egui::RichText::new(format!("0x{:02x}", e.flag)).monospace());
+                        ui.label(egui::RichText::new(format!("0x{:08x}", e.offset)).monospace());
+                        ui.label(egui::RichText::new(format!("{}K", e.size / 1024)).monospace());
+                        ui.label(egui::RichText::new(format!("0x{:08x}", e.entry_offs)).monospace());
+                        ui.end_row();
+                    }
+                });
+        }
     }
 
     pub(super) fn draw_cpu_mmio_tab(&mut self, ui: &mut egui::Ui) {
