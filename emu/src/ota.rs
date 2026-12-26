@@ -21,10 +21,14 @@ pub struct VectorTable {
     pub reset_handler: u32,
     pub nmi: u32,
     pub hard_fault: u32,
+    #[allow(dead_code)]
     pub mem_manage: u32,
+    #[allow(dead_code)]
     pub bus_fault: u32,
+    #[allow(dead_code)]
     pub usage_fault: u32,
     pub svcall: u32,
+    #[allow(dead_code)]
     pub debug_mon: u32,
     pub pendsv: u32,
     pub systick: u32,
@@ -90,7 +94,9 @@ pub struct OtaImage {
     pub magic: u32,
     pub header_crc: u32,
     pub computed_crc: u32,
+    #[allow(dead_code)]
     pub total_size_field: u32,
+    #[allow(dead_code)]
     pub file_count: u32,
     pub dev_id: u32,
     pub entry0_name: String,

@@ -89,6 +89,7 @@ pub(super) struct EmuWorker {
 }
 
 impl EmuWorker {
+    #[cfg(test)]
     pub fn spawn(
         ota_path: PathBuf,
         skip_oobe: bool,

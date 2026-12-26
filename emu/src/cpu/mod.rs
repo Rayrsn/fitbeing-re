@@ -589,6 +589,7 @@ pub struct EmulatorSession {
 }
 
 impl EmulatorSession {
+    #[cfg(test)]
     pub fn new(ota: OtaImage) -> Result<Self> {
         Self::new_with_nor(ota, None)
     }
@@ -1872,6 +1873,7 @@ impl EmulatorSession {
 
     /// Calls unmodified firmware's `view_cache_set_focus_view(view_id)` (`0x100e_fd5c` on v1.0.6)
     /// and lets `ui_service` / `display_workq` settle so the real target view renders at `(0, 0)`.
+    #[cfg(test)]
     pub fn focus_view(&mut self, view_id: u16) -> bool {
         let Some(fn_addr) = self
             .hook_state
@@ -1896,6 +1898,7 @@ impl EmulatorSession {
 
     /// Switches the real firmware carousel left/right by `delta` views relative to the current
     /// focused view in `g_view_cache` (e.g. watchface `59` <-> Activity `55` <-> Suggestions `51`).
+    #[cfg(test)]
     pub fn cycle_carousel_view(&mut self, delta: isize) -> Option<u16> {
         let (cur_idx, ids) = self.carousel_state()?;
         if ids.is_empty() {

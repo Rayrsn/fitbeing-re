@@ -24,6 +24,7 @@ struct CatalogEntry {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct DialConfig {
     #[serde(default)]
     describe_name: Option<String>,
@@ -285,10 +286,12 @@ impl WatchFaceManager {
         buf
     }
 
+    #[cfg(test)]
     pub fn is_using_sprites(&self) -> bool {
         matches!(self.loaded, LoadedFace::DialSprites { .. })
     }
 
+    #[cfg(test)]
     pub fn dial_title(&self) -> Option<&str> {
         match &self.loaded {
             LoadedFace::DialSprites { config, .. } => {

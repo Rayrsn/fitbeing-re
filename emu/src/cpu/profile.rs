@@ -30,6 +30,7 @@ pub(crate) struct FirmwareProfile {
     /// Hook inside `surface_get_draw_buf` (`0x1008_4716` on v1.0.6) right after `r0 = buf_ptr`.
     pub surface_get_draw_buf_hook: Option<u64>,
     /// `view_cache_set_focus_view(u16 view_id)` (`0x100e_fd5c` on v1.0.6).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub view_cache_set_focus_view_addr: Option<u64>,
     /// Derived `g_view_cache` struct address (`0x3800_9928` on v1.0.6).
     pub g_view_cache_addr: Option<u64>,
