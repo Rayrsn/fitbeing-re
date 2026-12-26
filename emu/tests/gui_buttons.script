@@ -2,12 +2,12 @@ wait_ready
 wait_ms 5000
 screenshot 00_home.png
 key 2
-wait_ms 2500
+wait_ms 6500
 screenshot 01_workouts_sport_list.png
 key 1
-wait_ms 2000
+wait_ms 4000
 screenshot 02_crown_home.png
 key 1
-wait_ms 2000
+wait_ms 4000
 screenshot 03_crown_activity.png
 quit

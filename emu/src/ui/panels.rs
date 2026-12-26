@@ -11,7 +11,7 @@ impl KronoEmuApp {
             .striped(true)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
-                for (name, ok, detail) in &self.session.boot_checks {
+                for (name, ok, detail) in &self.worker.snap.boot_checks {
                     let (tag, color) = if *ok {
                         ("PASS", Color32::from_rgb(52, 211, 153))
                     } else {
@@ -27,12 +27,12 @@ impl KronoEmuApp {
         ui.add_space(16.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.heading(format!("Virtual A/B NOR Flash (Active: {:?})", self.session.flash.active_slot));
+        ui.heading(format!("Virtual A/B NOR Flash (Active: {:?})", self.worker.snap.flash.active_slot));
         ui.add_space(6.0);
 
-        for part in &self.session.flash.partitions {
-            let is_active = (self.session.flash.active_slot == Slot::A && part.name == "firmware_a")
-                || (self.session.flash.active_slot == Slot::B && part.name == "firmware_b");
+        for part in &self.worker.snap.flash.partitions {
+            let is_active = (self.worker.snap.flash.active_slot == Slot::A && part.name == "firmware_a")
+                || (self.worker.snap.flash.active_slot == Slot::B && part.name == "firmware_b");
             let fill = if is_active {
                 Color32::from_rgb(16, 72, 54)
             } else if part.data_len > 0 {
@@ -78,7 +78,7 @@ impl KronoEmuApp {
     pub(super) fn draw_cpu_mmio_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("ARM Cortex-M4F Registers");
         ui.add_space(4.0);
-        let regs = self.session.regs();
+        let regs = self.worker.snap.regs;
         let names = [
             "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7",
             "R8", "R9", "R10", "R11", "R12", "SP", "LR", "PC",
@@ -115,7 +115,7 @@ impl KronoEmuApp {
             if ui.button("Apply Override").clicked() {
                 match (parse_hex_or_dec(&self.override_addr), parse_hex_or_dec(&self.override_val)) {
                     (Ok(addr), Ok(val)) => {
-                        self.session.set_mmio_override(addr, val);
+                        self.worker.send(super::worker::EmuCmd::SetMmioOverride(addr, val));
                         self.override_status = format!("Set 0x{addr:08x} = 0x{val:08x}");
                     }
                     _ => {
@@ -128,10 +128,10 @@ impl KronoEmuApp {
             ui.colored_label(Color32::from_rgb(52, 211, 153), &self.override_status);
         }
 
-        let overrides = self.session.overrides();
+        let overrides = &self.worker.snap.overrides;
         if !overrides.is_empty() {
             ui.add_space(4.0);
-            for (addr, val) in overrides {
+            for &(addr, val) in overrides {
                 ui.label(
                     egui::RichText::new(format!("  0x{addr:08x} -> 0x{val:08x}  ({})", describe_addr(addr)))
                         .monospace()
@@ -146,11 +146,11 @@ impl KronoEmuApp {
 
         ui.columns(2, |cols| {
             cols[0].heading("Top MMIO Reads");
-            let reads = self.session.top_reads(12);
+            let reads = &self.worker.snap.top_reads;
             if reads.is_empty() {
                 cols[0].weak("No MMIO reads yet.");
             } else {
-                for (addr, cnt) in reads {
+                for &(addr, cnt) in reads {
                     cols[0].label(
                         egui::RichText::new(format!("0x{addr:08x} ({cnt:5}x)  {}", describe_addr(addr))).monospace(),
                     );
@@ -158,11 +158,11 @@ impl KronoEmuApp {
             }
 
             cols[1].heading("Top MMIO Writes");
-            let writes = self.session.top_writes(12);
+            let writes = &self.worker.snap.top_writes;
             if writes.is_empty() {
                 cols[1].weak("No MMIO writes yet.");
             } else {
-                for (addr, cnt) in writes {
+                for &(addr, cnt) in writes {
                     cols[1].label(
                         egui::RichText::new(format!("0x{addr:08x} ({cnt:5}x)  {}", describe_addr(addr))).monospace(),
                     );
@@ -178,7 +178,7 @@ impl KronoEmuApp {
             .stick_to_bottom(true)
             .max_height(380.0)
             .show(ui, |ui| {
-                for line in &self.session.logs {
+                for line in &self.worker.snap.logs {
                     let color = if line.starts_with("[FAULT]") || line.contains("REJECTED") {
                         Color32::from_rgb(248, 113, 113)
                     } else if line.starts_with("[HALT]") {
@@ -200,7 +200,7 @@ impl KronoEmuApp {
         ui.separator();
         ui.add_space(6.0);
         ui.heading("Recent MMIO Activity");
-        let recent = self.session.recent_mmio(12);
+        let recent = &self.worker.snap.recent_mmio;
         if recent.is_empty() {
             ui.weak("No MMIO accesses yet.");
         } else {

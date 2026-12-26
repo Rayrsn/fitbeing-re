@@ -1,3 +1,4 @@
+use super::worker::EmuCmd;
 use super::{KronoEmuApp, RightTab};
 use crate::cpu::BootStage;
 use eframe::egui::{self, Event, PointerButton, Pos2, Rect, ViewportCommand};
@@ -182,10 +183,10 @@ impl GuiHarness {
 
 impl KronoEmuApp {
     pub(super) fn tick_harness(&mut self, ctx: &egui::Context) {
-        let (ready, fb_frame) = (
-            self.session.boot_stage == BootStage::DisplayReady,
-            self.session.fb_info().1,
-        );
+        let ready = self.worker.snap.boot_stage == BootStage::DisplayReady;
+        let fb_frame = self.worker.snap.fb_seq;
+        let total_steps = self.worker.snap.total_steps;
+        let stopped = self.worker.snap.stop_reason.is_some();
         let Some(h) = self.harness.as_mut() else {
             return;
         };
@@ -213,8 +214,8 @@ impl KronoEmuApp {
         };
         match step {
             ScriptStep::WaitReady => {
-                let done_boot = ready && (!self.prefer_real_fb || fb_frame >= 8 || self.session.total_steps >= 200_000_000);
-                if !done_boot && self.session.stop_reason.is_none() {
+                let done_boot = ready && (!self.prefer_real_fb || fb_frame >= 8 || total_steps >= 200_000_000);
+                if !done_boot && !stopped {
                     h.queue.push_front(ScriptStep::WaitReady);
                     ctx.request_repaint();
                 } else {
@@ -285,24 +286,26 @@ impl KronoEmuApp {
                 ctx.request_repaint();
             }
             ScriptStep::Pair => {
-                let ok = self.session.simulate_pair();
-                println!("[gui-harness] simulate_pair -> {ok}");
-                if ok {
-                    self.paired = true;
-                    self.vsync_until = Some(Instant::now() + Duration::from_secs(5));
-                    self.pair_finish_at = Some(Instant::now() + Duration::from_secs(2));
-                }
+                println!("[gui-harness] simulate_pair");
+                self.worker.send(EmuCmd::SimulatePair);
                 ctx.request_repaint();
             }
             ScriptStep::Key(ev) => {
                 println!("[gui-harness] key 0x{ev:08x}");
-                self.pending_keys.push_back(ev);
+                if ev == 2 {
+                    self.worker.send(EmuCmd::SideButton);
+                } else {
+                    self.worker.send(EmuCmd::CrownButton);
+                }
                 ctx.request_repaint();
             }
             ScriptStep::Scroll(diff) => {
                 println!("[gui-harness] scroll {diff}");
                 self.watch_os.crown_angle += diff as f32 * 0.35;
-                self.pending_crown.push_back((diff, false));
+                self.worker.send(EmuCmd::Crown {
+                    diff,
+                    pressed: false,
+                });
                 ctx.request_repaint();
             }
             ScriptStep::Tab(tab) => {

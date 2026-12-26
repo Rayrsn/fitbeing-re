@@ -1,3 +1,4 @@
+use super::worker::EmuCmd;
 use super::KronoEmuApp;
 use crate::cpu::BootStage;
 use crate::flash::Slot;
@@ -30,14 +31,14 @@ impl KronoEmuApp {
     }
 
     pub(super) fn draw_boot_splash(&self, p: &egui::Painter, center: Pos2, screen_r: f32) {
-        let (stage_label, target_prog) = match self.session.boot_stage {
+        let (stage_label, target_prog) = match self.worker.snap.boot_stage {
             BootStage::Bootloader => ("Verifying OTA 0xdeebeefa…", 0.18_f32),
             BootStage::ZephyrInit => ("Booting Zephyr OS…", 0.52_f32),
             BootStage::KernelReady => ("Initializing Display & GPU…", 0.84_f32),
             BootStage::DisplayReady => ("Starting Watch Face…", 1.0_f32),
             BootStage::Faulted => ("Boot Halted", 0.0_f32),
         };
-        let step_prog = (self.session.total_steps as f32 / 3_500_000.0).clamp(0.0, 1.0);
+        let step_prog = (self.worker.snap.total_steps as f32 / 3_500_000.0).clamp(0.0, 1.0);
         let prog = target_prog.max(step_prog * 0.92).clamp(0.08, 1.0);
 
         // Subtle track ring
@@ -93,7 +94,10 @@ impl KronoEmuApp {
         p.text(
             Pos2::new(center.x, center.y + 74.0),
             Align2::CENTER_CENTER,
-            format!("{} steps · 0x{:08x}", self.session.total_steps, self.session.pc as u32),
+            format!(
+                "{} steps · 0x{:08x}",
+                self.worker.snap.total_steps, self.worker.snap.pc as u32
+            ),
             FontId::monospace(9.5),
             Color32::from_rgb(100, 116, 139),
         );
@@ -108,8 +112,8 @@ impl KronoEmuApp {
         let screen_r = 158.0;
 
         let splash_elapsed = self.boot_started_at.elapsed() >= Duration::from_millis(850);
-        let interactive_ready = self.session.boot_ok
-            && self.session.boot_stage == BootStage::DisplayReady
+        let interactive_ready = self.worker.snap.boot_ok
+            && self.worker.snap.boot_stage == BootStage::DisplayReady
             && splash_elapsed;
 
         // Capture scroll wheel when hovering over the watch bezel or crown
@@ -120,7 +124,10 @@ impl KronoEmuApp {
                     if self.prefer_real_fb {
                         let step: i16 = if scroll_y > 0.0 { -1 } else { 1 };
                         self.watch_os.crown_angle += step as f32 * 0.35;
-                        self.pending_crown.push_back((step, false));
+                        self.worker.send(EmuCmd::Crown {
+                            diff: step,
+                            pressed: false,
+                        });
                     } else {
                         let act = self
                             .watch_os
@@ -153,7 +160,7 @@ impl KronoEmuApp {
                 self.crown_long_fired = true;
                 if interactive_ready {
                     if self.prefer_real_fb {
-                        self.pending_keys.push_back(1);
+                        self.worker.send(EmuCmd::CrownButton);
                     } else {
                         let act = self.watch_os.handle_crown_long_press();
                         self.apply_watch_action(act);
@@ -170,7 +177,10 @@ impl KronoEmuApp {
                 if self.prefer_real_fb {
                     let step: i16 = if dy > 0.0 { 1 } else { -1 };
                     self.watch_os.crown_angle += step as f32 * 0.35;
-                    self.pending_crown.push_back((step, false));
+                    self.worker.send(EmuCmd::Crown {
+                        diff: step,
+                        pressed: false,
+                    });
                 } else {
                     let act = self
                         .watch_os
@@ -182,7 +192,7 @@ impl KronoEmuApp {
         if crown_resp.clicked() && !self.crown_long_fired {
             if interactive_ready {
                 if self.prefer_real_fb {
-                    self.pending_keys.push_back(1);
+                    self.worker.send(EmuCmd::CrownButton);
                 } else {
                     let act = self.watch_os.handle_crown_click();
                     self.apply_watch_action(act);
@@ -233,7 +243,7 @@ impl KronoEmuApp {
                 self.btn_long_fired = true;
                 if interactive_ready {
                     if self.prefer_real_fb {
-                        self.pending_keys.push_back(2);
+                        self.worker.send(EmuCmd::SideButton);
                     } else {
                         let act = self.watch_os.handle_second_button_long_press();
                         self.apply_watch_action(act);
@@ -247,7 +257,7 @@ impl KronoEmuApp {
         if btn_resp.clicked() && !self.btn_long_fired {
             if interactive_ready {
                 if self.prefer_real_fb {
-                    self.pending_keys.push_back(2);
+                    self.worker.send(EmuCmd::SideButton);
                 } else {
                     let act = self.watch_os.handle_second_button_click();
                     self.apply_watch_action(act);
@@ -302,23 +312,24 @@ impl KronoEmuApp {
                         let tx = wp.x.clamp(0.0, 465.0) as u16;
                         let ty = wp.y.clamp(0.0, 465.0) as u16;
                         if self.screen_press_start.is_none() {
-                            self.pending_touches.push_back((tx, ty, false));
-                            self.pending_touches.push_back((tx, ty, true));
+                            self.worker.send(EmuCmd::Touch {
+                                x: tx,
+                                y: ty,
+                                pressed: false,
+                            });
+                            self.worker.send(EmuCmd::Touch {
+                                x: tx,
+                                y: ty,
+                                pressed: true,
+                            });
                             self.last_touch_xy = Some((tx, ty));
-                            self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         } else if self.last_touch_xy != Some((tx, ty)) {
-                            // Coalesce consecutive queued move samples so drags stay snappy.
-                            if let Some(last) = self.pending_touches.back_mut() {
-                                if last.2 {
-                                    *last = (tx, ty, true);
-                                } else {
-                                    self.pending_touches.push_back((tx, ty, true));
-                                }
-                            } else {
-                                self.pending_touches.push_back((tx, ty, true));
-                            }
+                            self.worker.send(EmuCmd::Touch {
+                                x: tx,
+                                y: ty,
+                                pressed: true,
+                            });
                             self.last_touch_xy = Some((tx, ty));
-                            self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         }
                     }
                     if self.screen_press_start.is_none() {
@@ -343,13 +354,12 @@ impl KronoEmuApp {
                     .unwrap_or(start_pos);
                 let w_end = to_watch(end_pos);
                 if self.prefer_real_fb {
-                    self.pending_touches.push_back((
-                        w_end.x.clamp(0.0, 465.0) as u16,
-                        w_end.y.clamp(0.0, 465.0) as u16,
-                        false,
-                    ));
+                    self.worker.send(EmuCmd::Touch {
+                        x: w_end.x.clamp(0.0, 465.0) as u16,
+                        y: w_end.y.clamp(0.0, 465.0) as u16,
+                        pressed: false,
+                    });
                     self.last_touch_xy = None;
-                    self.vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                 } else if !self.screen_long_fired {
                     let w_start = to_watch(start_pos);
                     let ev = WatchOsState::classify_gesture(w_start, w_end, t0.elapsed());
@@ -360,8 +370,8 @@ impl KronoEmuApp {
             }
         }
 
-        let show_face = self.session.boot_ok
-            && self.session.boot_stage == BootStage::DisplayReady
+        let show_face = self.worker.snap.boot_ok
+            && self.worker.snap.boot_stage == BootStage::DisplayReady
             && splash_elapsed;
 
         if self.prefer_real_fb {
@@ -388,7 +398,7 @@ impl KronoEmuApp {
                     fade,
                     self.battery_pct,
                 );
-            } else if self.session.boot_ok && self.session.boot_stage != BootStage::Faulted {
+            } else if self.worker.snap.boot_ok && self.worker.snap.boot_stage != BootStage::Faulted {
                 // Priority 2: Authentic Zeblaze / Kriki OS boot splash
                 self.draw_boot_splash(&p, center, screen_r);
             }
@@ -407,25 +417,26 @@ impl KronoEmuApp {
                 fade,
                 self.battery_pct,
             );
-        } else if self.session.boot_ok && self.session.boot_stage != BootStage::Faulted {
+        } else if self.worker.snap.boot_ok && self.worker.snap.boot_stage != BootStage::Faulted {
             self.draw_boot_splash(&p, center, screen_r);
         }
 
-        let booted = self.session.boot_stage >= BootStage::KernelReady
-            && self.session.boot_stage != BootStage::Faulted;
-        let accent = if !self.session.boot_ok || self.session.boot_stage == BootStage::Faulted {
+        let snap = &self.worker.snap;
+        let booted = snap.boot_stage >= BootStage::KernelReady
+            && snap.boot_stage != BootStage::Faulted;
+        let accent = if !snap.boot_ok || snap.boot_stage == BootStage::Faulted {
             Color32::from_rgb(248, 113, 113)
-        } else if self.session.loop_pc.is_some() {
+        } else if snap.loop_pc.is_some() {
             Color32::from_rgb(251, 191, 36)
-        } else if self.session.stop_reason.is_some() {
+        } else if snap.stop_reason.is_some() {
             Color32::from_rgb(248, 113, 113)
-        } else if booted || self.session.running {
+        } else if booted || snap.running {
             Color32::from_rgb(52, 211, 153)
         } else {
             Color32::from_rgb(96, 165, 250)
         };
 
-        let force_hud = !self.session.boot_ok || self.session.boot_stage == BootStage::Faulted;
+        let force_hud = !snap.boot_ok || snap.boot_stage == BootStage::Faulted;
         if !self.show_hud_overlay && !force_hud {
             return;
         }
@@ -441,41 +452,41 @@ impl KronoEmuApp {
         }
 
         // Top bootloader badge
-        let slot_label = match self.session.staged_slot {
+        let slot_label = match snap.staged_slot {
             Some(Slot::A) => "Slot A",
             Some(Slot::B) => "Slot B",
             None => "Rejected",
         };
-        let badge_text = if self.session.boot_ok {
-            format!("0x{:08x} · CRC OK · {}", self.session.ota.magic, slot_label)
+        let badge_text = if snap.boot_ok {
+            format!("0x{:08x} · CRC OK · {}", snap.ota_magic, slot_label)
         } else {
-            format!("0x{:08x} · BOOT FAIL", self.session.ota.magic)
+            format!("0x{:08x} · BOOT FAIL", snap.ota_magic)
         };
         p.text(
             Pos2::new(center.x, center.y - 98.0),
             Align2::CENTER_CENTER,
             badge_text,
             FontId::monospace(10.5),
-            if self.session.boot_ok {
+            if snap.boot_ok {
                 Color32::from_rgb(52, 211, 153)
             } else {
                 Color32::from_rgb(248, 113, 113)
             },
         );
 
-        let headline = if !self.session.boot_ok {
+        let headline = if !snap.boot_ok {
             "BOOT REJECTED"
-        } else if self.session.loop_pc.is_some() {
+        } else if snap.loop_pc.is_some() {
             "POLL STALL"
-        } else if self.session.stop_reason.is_some() {
+        } else if snap.stop_reason.is_some() {
             "CPU HALTED"
-        } else if self.session.boot_stage == BootStage::DisplayReady {
+        } else if snap.boot_stage == BootStage::DisplayReady {
             "DISPLAY READY"
         } else if booted {
             "OS BOOTED"
-        } else if self.session.running {
+        } else if snap.running {
             "BOOTING..."
-        } else if self.session.total_steps == 0 {
+        } else if snap.total_steps == 0 {
             "READY TO BOOT"
         } else {
             "PAUSED"
@@ -488,7 +499,7 @@ impl KronoEmuApp {
             accent,
         );
 
-        let subtitle = if self.session.boot_stage == BootStage::DisplayReady {
+        let subtitle = if snap.boot_stage == BootStage::DisplayReady {
             if self.fb_texture.is_some() {
                 "LVGL PSRAM Framebuffer"
             } else {
@@ -507,9 +518,8 @@ impl KronoEmuApp {
             Color32::from_rgb(148, 163, 184),
         );
 
-        let regs = self.session.regs();
-        let sp = regs[13];
-        let pc = self.session.pc as u32;
+        let sp = snap.regs[13];
+        let pc = snap.pc as u32;
         p.text(
             Pos2::new(center.x, center.y + 12.0),
             Align2::CENTER_CENTER,
@@ -525,19 +535,18 @@ impl KronoEmuApp {
             Color32::from_rgb(148, 163, 184),
         );
 
-        let mmio_ops = self.session.total_mmio_ops();
         p.text(
             Pos2::new(center.x, center.y + 68.0),
             Align2::CENTER_CENTER,
             format!(
                 "STEPS {}  ·  MMIO {}  ·  WFI {}",
-                self.session.total_steps, mmio_ops, self.session.idle_wfi_hits
+                snap.total_steps, snap.total_mmio_ops, snap.idle_wfi_hits
             ),
             FontId::monospace(10.5),
             Color32::from_rgb(125, 211, 252),
         );
 
-        if let Some(reason) = &self.session.stop_reason {
+        if let Some(reason) = &snap.stop_reason {
             let short = if reason.len() > 38 {
                 format!("{}…", &reason[..37])
             } else {
@@ -556,9 +565,7 @@ impl KronoEmuApp {
                 Align2::CENTER_CENTER,
                 format!(
                     "HW {} (0x{:04x}) · {} B",
-                    self.session.ota.dev_id,
-                    self.session.ota.dev_id,
-                    self.session.ota.raw.len()
+                    snap.ota_dev_id, snap.ota_dev_id, snap.ota_len
                 ),
                 FontId::monospace(10.0),
                 Color32::from_rgb(100, 116, 139),
