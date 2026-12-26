@@ -13,7 +13,7 @@ mod ui;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use gfx::{blit_slide_horizontal, Tween};
+use gfx::{blit_slide_parallax, Tween};
 use gps::feed_gps_byte;
 use hal::{
     bt_mailbox_present, cst816t_read_touch, gpio_clear_tp_irq, hx3918_read_hr_spo2,
@@ -96,6 +96,7 @@ pub unsafe extern "C" fn Reset_Handler() {
     let init_t = read_rtc_time();
     let mut state = OsState {
         screen: SCREEN_WATCH,
+        face: 0,
         brightness: 80,
         brightness_tween: Tween::new(80),
         motor_on: false,
@@ -115,6 +116,9 @@ pub unsafe extern "C" fn Reset_Handler() {
         slide_tween: Tween::new(0),
         dragging: false,
         drag_offset_x: 0,
+        scrubbing_bl: false,
+        pressed_zone: 0,
+        bg_baked_mask: 0,
         dirty: true,
     };
 
@@ -208,28 +212,28 @@ pub unsafe extern "C" fn Reset_Handler() {
                 } else {
                     state.screen - 1
                 };
-                render_screen_id(PSRAM_BACK_ADDR as u32, target_s, &state);
+                render_screen_id(PSRAM_BACK_ADDR as u32, target_s, &mut state);
                 let sx = if state.drag_offset_x < 0 {
                     FB_WIDTH as i32 + state.drag_offset_x
                 } else {
                     -(FB_WIDTH as i32) + state.drag_offset_x
                 };
-                blit_slide_horizontal(
+                blit_slide_parallax(
                     PSRAM_FB_ADDR as *mut u16,
                     PSRAM_PREV_ADDR as *const u16,
                     PSRAM_BACK_ADDR as *const u16,
                     sx,
                 );
             } else if !state.slide_tween.done() {
-                render_screen(PSRAM_BACK_ADDR as u32, &state);
-                blit_slide_horizontal(
+                render_screen(PSRAM_BACK_ADDR as u32, &mut state);
+                blit_slide_parallax(
                     PSRAM_FB_ADDR as *mut u16,
                     PSRAM_PREV_ADDR as *const u16,
                     PSRAM_BACK_ADDR as *const u16,
                     state.slide_tween.value(),
                 );
             } else {
-                render_screen(PSRAM_BACK_ADDR as u32, &state);
+                render_screen(PSRAM_BACK_ADDR as u32, &mut state);
                 present_backbuffer();
             }
             state.dirty = false;

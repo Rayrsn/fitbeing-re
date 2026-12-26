@@ -1,7 +1,10 @@
-//! Shared OS state, screen IDs, palette & transition helpers.
+//! Shared OS state, screen & watchface IDs, and transition helpers.
 
-use crate::gfx::Tween;
-use crate::hal::{dac_play_beep, FB_HEIGHT, FB_WIDTH, PSRAM_BACK_ADDR, PSRAM_FB_ADDR, PSRAM_PREV_ADDR, sdma2_copy};
+use crate::gfx::{copy_fb_fast, Tween};
+use crate::hal::{
+    dac_play_beep, sdma2_copy, FB_HEIGHT, FB_WIDTH, PSRAM_BACK_ADDR, PSRAM_FB_ADDR,
+    PSRAM_PREV_ADDR,
+};
 
 pub const SCREEN_WATCH: u8 = 0;
 pub const SCREEN_HEALTH: u8 = 1;
@@ -9,9 +12,15 @@ pub const SCREEN_STOPWATCH: u8 = 2;
 pub const SCREEN_SETTINGS: u8 = 3;
 pub const SCREEN_COUNT: u8 = 4;
 
+pub const FACE_SOLAR: u8 = 0;
+pub const FACE_CHRONO: u8 = 1;
+pub const FACE_RINGS: u8 = 2;
+pub const FACE_COUNT: u8 = 3;
+
 #[derive(Clone, Copy)]
 pub struct OsState {
     pub screen: u8,
+    pub face: u8,
     pub brightness: u8,
     pub brightness_tween: Tween,
     pub motor_on: bool,
@@ -31,16 +40,14 @@ pub struct OsState {
     pub slide_tween: Tween,
     pub dragging: bool,
     pub drag_offset_x: i32,
+    pub scrubbing_bl: bool,
+    pub pressed_zone: u8, // 0 = none, 1..=8 active highlight during touch-down
+    pub bg_baked_mask: u8, // bitmask for cached PSRAM radial OLED backgrounds
     pub dirty: bool,
 }
 
 pub unsafe fn snapshot_prev_frame() {
-    let src = PSRAM_FB_ADDR as *const u32;
-    let dst = PSRAM_PREV_ADDR as *mut u32;
-    let words = (FB_WIDTH * FB_HEIGHT) / 2;
-    for i in 0..words {
-        dst.add(i).write_volatile(src.add(i).read_volatile());
-    }
+    copy_fb_fast(PSRAM_PREV_ADDR as *mut u16, PSRAM_FB_ADDR as *const u16);
 }
 
 pub unsafe fn present_backbuffer() {
@@ -66,6 +73,8 @@ pub unsafe fn switch_screen(state: &mut OsState, target: u8, from_right: bool) {
     state.screen = target;
     state.dragging = false;
     state.drag_offset_x = 0;
+    state.scrubbing_bl = false;
+    state.pressed_zone = 0;
     let start_x = if from_right { FB_WIDTH as i32 } else { -(FB_WIDTH as i32) };
     state.slide_tween.snap(start_x);
     state.slide_tween.start_to(0, 220);

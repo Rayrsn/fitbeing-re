@@ -1,13 +1,13 @@
-# `krono-os` v0.4.0
+# `krono-os` v0.7.0
 
-Clean-room `#![no_std]` Rust watch OS targeting the **Zeblaze Btalk 3 GPS (`ATS3085S`)** memory map inside `krono-emu`. Uses **zero assets from real firmware dumps** (original `5×7` bitmap font, single-pass SDF anti-aliased graphics, Q12 animation engine, and direct MMIO drivers).
+Clean-room `#![no_std]` Rust watch OS targeting the **Zeblaze Btalk 3 GPS (`ATS3085S`)** memory map inside `krono-emu`. Designed with a **watchOS / Wear OS-inspired aesthetic** using **Inter v4.1 (SIL OFL 1.1)** anti-aliased typography, OLED radial ambient glows, frosted glass surfaces, 16 clean-room A4 vector icons, and **zero assets from real firmware dumps**.
 
 ## Quick Start (One Command)
 ```bash
 # Launch interactive desktop GUI
 ./scripts/run_os.sh
 
-# Run full automated regression gate (build -> pack -> verify -> WFI soak -> touch/button/crown EmuWorker tests)
+# Run full automated regression gate (build -> pack -> verify -> WFI soak -> 3-face + EmuWorker tests)
 ./scripts/run_os.sh --test
 
 # Headless smoke test + capture 466x466 PNG
@@ -20,16 +20,15 @@ Clean-room `#![no_std]` Rust watch OS targeting the **Zeblaze Btalk 3 GPS (`ATS3
 ./scripts/run_os.sh --recomp
 ```
 
-## What's Included in v0.4.0
-- **Interactive Input (Unified `Gpio_Handler` on `IRQ 36` & `IRQ 37`)**:
-  - **Touchscreen (`CST816T` over `I2C_0` + `GPIOB` pin 31)**: clean tap-on-release and **live horizontal drag-following** between screens (`|dx| >= 55` completes slide, `< 55` snaps back).
-  - **Crown Button (`GPIOA` pin 10)**: Watchface → Sensors; any other screen → Home (Watchface).
-  - **Side Button (`GPIOA` pin 11)**: jumps straight to Stopwatch (or toggles `START`/`PAUSE` when already on Stopwatch).
-  - **Crown Scroll (`GPIOB` pin 29)**: cycles screens smoothly with animated slide (or adjusts brightness in Settings).
-- **`src/anim.rs`**: Q12 (`0..=4096`) fixed-point easing (`ease_out_cubic`, `ease_in_out_quad`, `ease_out_back`), `Tween` (`value` + `value_spring`), chord-span single-pass **anti-aliased `draw_arc_deg_aa`** with rounded endcaps, and `u32`-aligned horizontal slide compositor (`blit_slide_horizontal`).
-- **`src/hal.rs`**: clean-room drivers for `RTC`, `PMUADC` battery %, `I2C_0` `CST816T`, `I2C_1` `HX3918` HR/SpO2 & `LIS2DH12`, `UART_1` GNSS `$GPGGA`, `GPIO` buttons/touch/crown, `PWM` backlight/motor, **`DAC_0` UI click chirp**, virtual BT mailbox status, `WDT`, `DE_FILL`, `SDMA2`, and SDF anti-aliased primitives (`fill_circle_aa`, `fill_round_rect_aa`, `draw_ring_aa`).
-- **`src/ui.rs` & `src/main.rs`**: 4 anti-aliased animated screens:
-  1. **Watchface**: AA emerald seconds progress arc + track, inset cyan `PMUADC` battery arc, cardinal dots, live `HH:MM:SS` / `YYYY-MM-DD`, BT/T/B/BAT pill, `SETTINGS`.
-  2. **Sensors**: AA `SpO2` progress ring, glowing pulsing heart dot, live `HR` bpm, `SpO2 %`, and `$GPGGA` GPS fix status.
-  3. **Stopwatch**: `MM:SS.D` driven by `TIMER0` with AA sweeping arc, `START`/`PAUSE`, `RESET`.
-  4. **Settings**: spring-tweened brightness slider with white circular thumb (`PWM0`), `VIB ON/OFF` (`PWM1`), **`SND ON/OFF`** (`DAC_0`), `BACK`.
+## What's New in v0.7.0
+- **Inter v4.1 Typography (`src/gfx/font_aa.rs`, `scripts/gen_font_atlas.py`)**: 6 packed A4 anti-aliased weights/sizes (`84 px Light`, `52 px SemiBold`, `40 px Medium`, `26 px SemiBold`, `19 px Medium`, `14 px Medium`) with tabular numerals — only `62.6 KiB` (`< 3%` of XIP flash).
+- **OLED Glass Surface System (`src/gfx/surface.rs`)**: PSRAM-cached radial ambient glows (`0x3818_0000`), vertical-gradient frosted glass cards/circles with 1 px specular rims, multi-stop gradient progress arcs, precision 60-tick analog dial & AA hands, and **parallax horizontal transitions** (`blit_slide_parallax`).
+- **16 Clean-Room A4 Vector Icons (`src/gfx/icons.rs`, `scripts/gen_icons.py`)**: Heart, Droplet, GPS arrow, Bluetooth, Bolt, Sun, Sound, Vibrate, Gear, Play, Pause, Reset, Face, Chevrons (`3.6 KiB`).
+- **3 Selectable Watchfaces** (tap top-center pill or `Face` tile in Control Center):
+  1. **Solar Minimal**: huge Inter Light `84 px` tabular clock, gradient seconds arc, and 3 circular glass complications (Battery ring, Heart Rate, Settings gear).
+  2. **Chronograph**: 60-tick precision analog bezel, tapered AA hands with soft drop shadow, coral sweeping second hand, frosted date window.
+  3. **Activity Rings**: triple nested gradient rings (HR / SpO2 / Battery) framing digital time.
+- **Health (`Sensors`)**: warm crimson ambient glow, pulsing Bezier heart, `72` `BPM`, frosted `SpO2` & `GPS` glass cards, `Stopwatch >` pill.
+- **Stopwatch**: 60-tick precision ring, gradient progress arc, tabular `00:00.0`, glossy circular Play/Pause & Reset buttons.
+- **Control Center (`Settings`)**: full-width **scrubbable glass brightness slider** with Sun icon (drag live 20–100%), **2×2 glossy squircle quick toggles** (`Vibrate`, `Sound`, `Bluetooth`, `Solar`/`Chrono`/`Rings`), tactile press highlights, and `Done` pill.
+- **Interactive Input**: unified `Gpio_Handler` on `IRQ 36` & `IRQ 37` handling touch, live drag-following, crown button, side button, and crown scroll.

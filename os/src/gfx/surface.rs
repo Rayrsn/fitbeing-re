@@ -457,7 +457,7 @@ pub unsafe fn draw_dial_ticks_aa(
         let y0 = cy + ((r_in * c) >> 12);
         let x1 = cx + ((r_outer * s) >> 12);
         let y1 = cy + ((r_outer * c) >> 12);
-        let thick = if is_cardinal { 4 } else if is_major { 3 } else { 1 };
+        let thick = if is_cardinal { 4 } else if is_major { 3 } else { 2 };
         draw_line_aa(fb, x0, y0, x1, y1, thick, if is_major { major_col } else { minor_col });
     }
 }

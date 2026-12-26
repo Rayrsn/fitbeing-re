@@ -244,13 +244,13 @@ fn worker_custom_os_touch_buttons_and_crown() {
     assert_eq!(w.snap.boot_stage, BootStage::DisplayReady);
     assert!(w.snap.stop_reason.is_none(), "halted at boot: {:?}", w.snap.stop_reason);
 
-    // 1. Exact watch_bezel.rs click sequence on SETTINGS (233, 362): false -> true -> false.
-    w.send(EmuCmd::Touch { x: 233, y: 362, pressed: false });
-    w.send(EmuCmd::Touch { x: 233, y: 362, pressed: true });
+    // 1. Exact watch_bezel.rs click sequence on Settings gear complication (318, 342): false -> true -> false.
+    w.send(EmuCmd::Touch { x: 318, y: 342, pressed: false });
+    w.send(EmuCmd::Touch { x: 318, y: 342, pressed: true });
     thread::sleep(Duration::from_millis(80));
-    w.send(EmuCmd::Touch { x: 233, y: 362, pressed: false });
+    w.send(EmuCmd::Touch { x: 318, y: 342, pressed: false });
     let (settings_fb, diff_settings) = wait_fb_diff(&mut w, &watch_fb, 5_000, 15_000);
-    assert!(diff_settings >= 5_000, "EmuWorker tap on SETTINGS failed (diff={diff_settings})");
+    assert!(diff_settings >= 5_000, "EmuWorker tap on Settings gear failed (diff={diff_settings})");
     assert!(w.snap.stop_reason.is_none());
 
     // 2. CrownButton returns Home from Settings.

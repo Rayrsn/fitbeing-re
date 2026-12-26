@@ -12,23 +12,78 @@ fn custom_os_survives_wfi_idle_and_handles_touch_irq() {
         );
         return;
     }
+    let fb_diff = |a: &[u8], b: &[u8]| -> usize {
+        a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x != y).count()
+    };
+    let wait_settled = |s: &mut EmulatorSession, baseline: &[u8], min_diff: usize| -> Vec<u8> {
+        let mut last = baseline.to_vec();
+        for _ in 0..400 {
+            let _ = s.step_n(500_000);
+            if let Some(fb) = s.read_framebuffer_rgba(466, 466) {
+                let d = fb_diff(baseline, &fb);
+                last = fb;
+                if d >= min_diff {
+                    // Wait until SDMA2 finishes presenting the settled frame
+                    let seq_now = s.fb_info().1;
+                    for _ in 0..200 {
+                        let _ = s.step_n(500_000);
+                        if s.fb_info().1 > seq_now {
+                            for _ in 0..10 {
+                                let _ = s.step_n(200_000);
+                            }
+                            break;
+                        }
+                    }
+                    if let Some(final_fb) = s.read_framebuffer_rgba(466, 466) {
+                        return final_fb;
+                    }
+                    return last;
+                }
+            }
+        }
+        last
+    };
+    let tap = |s: &mut EmulatorSession, x: u16, y: u16| {
+        let w_before = s.idle_wfi_hits;
+        s.trigger_touch_irq(x, y, true);
+        for _ in 0..80 {
+            let _ = s.step_n(250_000);
+            if s.idle_wfi_hits >= w_before + 2 {
+                break;
+            }
+        }
+        let w_mid = s.idle_wfi_hits;
+        s.trigger_touch_irq(x, y, false);
+        for _ in 0..80 {
+            let _ = s.step_n(250_000);
+            if s.idle_wfi_hits >= w_mid + 2 {
+                break;
+            }
+        }
+    };
+    let save_png = |rgba: &[u8], path: &str| {
+        let _ = image::RgbaImage::from_raw(466, 466, rgba.to_vec())
+            .unwrap()
+            .save(path);
+    };
+
     let ota = OtaImage::from_file(ota_path).expect("load krono_os.ota");
     let mut s = EmulatorSession::new_with_nor(ota, None).expect("session");
     s.running = true;
-    // Boot until watchface renders and enters calm WFI idle.
-    for _ in 0..80 {
-        let _ = s.step_n(200_000);
+    for _ in 0..120 {
+        let _ = s.step_n(250_000);
         if s.boot_stage == BootStage::DisplayReady && s.idle_wfi_hits >= 2 {
             break;
         }
     }
     assert_eq!(s.stop_reason, None, "unexpected halt during boot: {:?}", s.stop_reason);
     assert_eq!(s.boot_stage, BootStage::DisplayReady);
-    let fb_watch = s.read_framebuffer_rgba(466, 466).expect("watchface fb");
+    let fb_solar = s.read_framebuffer_rgba(466, 466).expect("solar watchface fb");
+    save_png(&fb_solar, "/tmp/opencode/krono_os_v070_solar.png");
 
     // Run well past the old 5,008-hit false-positive MMIO polling threshold!
     let w0 = s.idle_wfi_hits;
-    for _ in 0..800 {
+    for _ in 0..1500 {
         let _ = s.step_n(60_000);
         assert_eq!(s.stop_reason, None, "false-positive halt @ wfi={}: {:?}", s.idle_wfi_hits, s.stop_reason);
         if s.idle_wfi_hits >= w0 + 700 {
@@ -37,84 +92,47 @@ fn custom_os_survives_wfi_idle_and_handles_touch_irq() {
     }
     assert!(s.idle_wfi_hits >= w0 + 700);
 
-    // Tap the SETTINGS button @ (233, 362) through real GPIOB31 + I2C0 CST816T IRQ (press + release).
-    let seq_before = s.fb_info().1;
-    s.trigger_touch_irq(233, 362, true);
-    for _ in 0..8 {
-        let _ = s.step_n(120_000);
-    }
-    s.trigger_touch_irq(233, 362, false);
-    // Pump until the full 220ms eased horizontal slide transition finishes & presents via SDMA2.
-    for _ in 0..320 {
-        let _ = s.step_n(500_000);
-        if s.fb_info().1 > seq_before {
-            break;
-        }
-    }
-    assert_eq!(s.stop_reason, None);
-    assert!(s.fb_info().1 > seq_before, "expected SETTINGS tap to trigger redraw");
-    let fb_settings = s.read_framebuffer_rgba(466, 466).expect("settings fb");
-    let img = image::RgbaImage::from_raw(466, 466, fb_settings.clone()).unwrap();
-    let _ = img.save("/tmp/opencode/krono_os_v040_settings.png");
-    let diff = fb_watch
-        .chunks_exact(4)
-        .zip(fb_settings.chunks_exact(4))
-        .filter(|(a, b)| a != b)
-        .count();
-    assert!(diff > 5_000, "expected Settings screen redraw, got diff={diff}");
+    // Cycle to Chronograph watchface (tap top center pill @ (233, 88))
+    tap(&mut s, 233, 88);
+    let fb_chrono = wait_settled(&mut s, &fb_solar, 10_000);
+    assert!(fb_diff(&fb_solar, &fb_chrono) > 10_000, "expected Chronograph face switch");
+    save_png(&fb_chrono, "/tmp/opencode/krono_os_v070_chrono.png");
 
-    // Verify DAC_0 click chirp was emitted when tapping SETTINGS.
+    // Cycle to Activity Rings watchface
+    tap(&mut s, 233, 88);
+    let fb_rings = wait_settled(&mut s, &fb_chrono, 10_000);
+    assert!(fb_diff(&fb_chrono, &fb_rings) > 10_000, "expected Activity Rings face switch");
+    save_png(&fb_rings, "/tmp/opencode/krono_os_v070_rings.png");
+
+    // Cycle back to Solar Minimal
+    tap(&mut s, 233, 88);
+    let fb_solar2 = wait_settled(&mut s, &fb_rings, 10_000);
+    assert!(fb_diff(&fb_rings, &fb_solar2) > 10_000, "rings->solar diff={}", fb_diff(&fb_rings, &fb_solar2));
+
+    // Tap the Settings gear complication @ (318, 342) -> Control Center
+    tap(&mut s, 318, 342);
+    let fb_ctrl = wait_settled(&mut s, &fb_solar2, 10_000);
+    assert_eq!(s.stop_reason, None);
+    assert!(fb_diff(&fb_solar2, &fb_ctrl) > 10_000, "expected Control Center screen");
+    save_png(&fb_ctrl, "/tmp/opencode/krono_os_v070_control.png");
     assert!(s.dac_pcm_buffered() > 0, "expected DAC_0 UI click audio on tap");
 
-    // Verify Crown button returns Home from Settings.
-    let seq_home = s.fb_info().1;
+    // Verify Crown button returns Home from Control Center.
     assert!(s.press_crown_button(false));
-    for _ in 0..320 {
-        let _ = s.step_n(500_000);
-        if s.fb_info().1 > seq_home {
-            break;
-        }
-    }
-    assert_eq!(s.stop_reason, None);
-    assert!(s.fb_info().1 > seq_home, "expected CrownButton to return home");
+    let fb_home = wait_settled(&mut s, &fb_ctrl, 10_000);
+    assert!(fb_diff(&fb_ctrl, &fb_home) > 10_000, "expected CrownButton to return home");
 
     // Verify Side button jumps directly to Stopwatch.
-    let seq_sw = s.fb_info().1;
     assert!(s.press_side_button());
-    for _ in 0..320 {
-        let _ = s.step_n(500_000);
-        if s.fb_info().1 > seq_sw {
-            break;
-        }
-    }
-    assert_eq!(s.stop_reason, None);
-    assert!(s.fb_info().1 > seq_sw, "expected SideButton to open Stopwatch");
-    let fb_sw = s.read_framebuffer_rgba(466, 466).expect("stopwatch fb");
-    let _ = image::RgbaImage::from_raw(466, 466, fb_sw)
-        .unwrap()
-        .save("/tmp/opencode/krono_os_v040_stopwatch.png");
+    let fb_sw = wait_settled(&mut s, &fb_home, 10_000);
+    assert!(fb_diff(&fb_home, &fb_sw) > 10_000, "expected SideButton to open Stopwatch");
+    save_png(&fb_sw, "/tmp/opencode/krono_os_v070_stopwatch.png");
 
-    // Verify Crown button -> Sensors from Watchface (after going home first).
-    let seq_h2 = s.fb_info().1;
+    // Verify Crown button returns Home, then opens Health / Sensors.
     assert!(s.press_crown_button(false));
-    for _ in 0..320 {
-        let _ = s.step_n(500_000);
-        if s.fb_info().1 > seq_h2 {
-            break;
-        }
-    }
-    let seq_sens = s.fb_info().1;
+    let fb_home2 = wait_settled(&mut s, &fb_sw, 10_000);
     assert!(s.press_crown_button(true));
-    for _ in 0..320 {
-        let _ = s.step_n(500_000);
-        if s.fb_info().1 > seq_sens {
-            break;
-        }
-    }
-    assert_eq!(s.stop_reason, None);
-    assert!(s.fb_info().1 > seq_sens, "expected CrownButton from Watchface to open Sensors");
-    let fb_sens = s.read_framebuffer_rgba(466, 466).expect("sensors fb");
-    let _ = image::RgbaImage::from_raw(466, 466, fb_sens)
-        .unwrap()
-        .save("/tmp/opencode/krono_os_v040_sensors.png");
+    let fb_health = wait_settled(&mut s, &fb_home2, 10_000);
+    assert!(fb_diff(&fb_home2, &fb_health) > 10_000, "expected CrownButton to open Health");
+    save_png(&fb_health, "/tmp/opencode/krono_os_v070_health.png");
 }
