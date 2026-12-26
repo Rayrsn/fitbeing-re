@@ -51,6 +51,11 @@ const VG_STATE_DST_SIZE: u16 = 0x0a12; // packed: (height << 16) | width
 const VG_STATE_CLEAR_COLOR: u16 = 0x0a13;
 const VG_STATE_PATH_ADDR: u16 = 0x0a14;
 const VG_STATE_PATH_BYTES: u16 = 0x0a15;
+// Optional 3x2 affine transform matrix stored as FP32 bits: [m00, m01, m02, m10, m11, m12].
+const VG_STATE_MAT_00: u16 = 0x0a16;
+const VG_STATE_MAT_12: u16 = 0x0a1b;
+// Nonzero enables 4x vertical-supersampled scanline anti-aliasing on vector path fills.
+const VG_STATE_AA_ENABLE: u16 = 0x0a1c;
 
 // Vivante VGLite path opcodes (`vg_lite_path_t`, FP32 coordinate variant).
 const VLC_OP_END: u8 = 0x00;
@@ -151,7 +156,30 @@ fn exec_cmdbuf_recursive(
                     if path_addr != 0 && path_bytes > 0 {
                         let plen = (path_bytes as usize).min(64 * 1024);
                         if let Some(praw) = bus.mem_read_vec(path_addr as u64, plen) {
-                            sum.pixels_written += exec_path_fill_rgb565(bus, dst, stride, w, h, color, &praw);
+                            let has_mat = (VG_STATE_MAT_00..=VG_STATE_MAT_12)
+                                .any(|k| sum.state_regs.contains_key(&k));
+                            let mat = if has_mat {
+                                let rf = |k: u16, def: f32| -> f32 {
+                                    sum.state_regs
+                                        .get(&k)
+                                        .map(|&bits| f32::from_bits(bits))
+                                        .unwrap_or(def)
+                                };
+                                Some([
+                                    rf(0x0a16, 1.0),
+                                    rf(0x0a17, 0.0),
+                                    rf(0x0a18, 0.0),
+                                    rf(0x0a19, 0.0),
+                                    rf(0x0a1a, 1.0),
+                                    rf(0x0a1b, 0.0),
+                                ])
+                            } else {
+                                None
+                            };
+                            let aa = sum.state_regs.get(&VG_STATE_AA_ENABLE).copied().unwrap_or(0) != 0;
+                            sum.pixels_written += exec_path_fill_transformed_rgb565(
+                                bus, dst, stride, w, h, color, &praw, mat, aa,
+                            );
                         }
                     } else {
                         sum.pixels_written += exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
@@ -436,9 +464,21 @@ pub(super) fn decode_vglite_path_fp32(raw: &[u8]) -> Vec<Vec<(f32, f32)>> {
     subpaths
 }
 
+/// Applies a 2D affine matrix `[m00, m01, m02, m10, m11, m12]` to every vertex.
+pub(super) fn apply_affine_transform(subpaths: &mut [Vec<(f32, f32)>], mat: [f32; 6]) {
+    let [m00, m01, m02, m10, m11, m12] = mat;
+    for poly in subpaths.iter_mut() {
+        for (x, y) in poly.iter_mut() {
+            let nx = m00 * *x + m01 * *y + m02;
+            let ny = m10 * *x + m11 * *y + m12;
+            *x = nx;
+            *y = ny;
+        }
+    }
+}
+
 /// Even-odd scanline polygon rasterizer (with optional alpha-over blending) for decoded FP32
 /// `VGLite` paths into an RGB565 destination buffer over `SharedBus`.
-/// Note: anti-aliasing, affine transforms, gradients, and textured blits are not yet implemented.
 pub(super) fn exec_path_fill_rgb565(
     bus: &SharedBus,
     dst_addr: u32,
@@ -448,6 +488,23 @@ pub(super) fn exec_path_fill_rgb565(
     color_argb: u32,
     path_raw: &[u8],
 ) -> usize {
+    exec_path_fill_transformed_rgb565(bus, dst_addr, dst_stride, w, h, color_argb, path_raw, None, false)
+}
+
+/// Even-odd scanline polygon rasterizer supporting optional 2D affine transform and 4x vertical
+/// supersampled anti-aliasing (`cov / 4` blended over RGB565).
+/// Note: gradients and textured source-buffer blits are not yet implemented.
+pub(super) fn exec_path_fill_transformed_rgb565(
+    bus: &SharedBus,
+    dst_addr: u32,
+    dst_stride: u32,
+    w: u32,
+    h: u32,
+    color_argb: u32,
+    path_raw: &[u8],
+    mat: Option<[f32; 6]>,
+    aa: bool,
+) -> usize {
     let width = (w as usize).min(466);
     let height = (h as usize).min(466);
     let stride = dst_stride as usize;
@@ -455,16 +512,16 @@ pub(super) fn exec_path_fill_rgb565(
     if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 || alpha == 0 {
         return 0;
     }
-    let subpaths = decode_vglite_path_fp32(path_raw);
+    let mut subpaths = decode_vglite_path_fp32(path_raw);
     if subpaths.is_empty() {
         return 0;
     }
-    let solid_px_le = blend_argb_over_rgb565(0, color_argb).to_le_bytes();
+    if let Some(m) = mat {
+        apply_affine_transform(&mut subpaths, m);
+    }
     let mut xs: Vec<f32> = Vec::new();
-    let mut written = 0usize;
-    for y in 0..height {
-        let py = y as f32 + 0.5;
-        xs.clear();
+    let collect_xs = |py: f32, out: &mut Vec<f32>| {
+        out.clear();
         for poly in &subpaths {
             let n = poly.len();
             for i in 0..n {
@@ -472,14 +529,65 @@ pub(super) fn exec_path_fill_rgb565(
                 let (x1, y1) = poly[(i + 1) % n];
                 if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
                     let t = (py - y0) / (y1 - y0);
-                    xs.push(x0 + t * (x1 - x0));
+                    out.push(x0 + t * (x1 - x0));
                 }
             }
         }
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    };
+
+    let mut written = 0usize;
+    if aa {
+        const SUB_Y: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+        let rgb = color_argb & 0x00ff_ffff;
+        let mut cov = vec![0u8; width];
+        for y in 0..height {
+            cov.fill(0);
+            let mut any = false;
+            for &sy in &SUB_Y {
+                collect_xs(y as f32 + sy, &mut xs);
+                if xs.len() < 2 {
+                    continue;
+                }
+                for pair in xs.chunks_exact(2) {
+                    let x_start = (pair[0] - 0.5).ceil().max(0.0) as usize;
+                    let x_end = (pair[1] - 0.5).floor().min((width - 1) as f32) as usize;
+                    if x_start <= x_end && x_start < width {
+                        any = true;
+                        for slot in &mut cov[x_start..=x_end] {
+                            *slot = slot.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            if !any {
+                continue;
+            }
+            let addr = dst_addr as u64 + (y * stride) as u64;
+            if let Some(mut row) = bus.mem_read_vec(addr, width * 2) {
+                for (x, &c) in cov.iter().enumerate() {
+                    if c == 0 {
+                        continue;
+                    }
+                    let eff_a = (alpha * (c as u32) + 2) / 4;
+                    let o = x * 2;
+                    let dst = u16::from_le_bytes([row[o], row[o + 1]]);
+                    let out = blend_argb_over_rgb565(dst, (eff_a << 24) | rgb);
+                    row[o..o + 2].copy_from_slice(&out.to_le_bytes());
+                    written += 1;
+                }
+                let _ = bus.mem_write(addr, &row);
+            }
+        }
+        return written;
+    }
+
+    let solid_px_le = blend_argb_over_rgb565(0, color_argb).to_le_bytes();
+    for y in 0..height {
+        collect_xs(y as f32 + 0.5, &mut xs);
         if xs.len() < 2 {
             continue;
         }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         for pair in xs.chunks_exact(2) {
             let x_start = (pair[0] - 0.5).ceil().max(0.0) as usize;
             let x_end = (pair[1] - 0.5).floor().min((width - 1) as f32) as usize;
@@ -750,5 +858,73 @@ mod tests {
         assert!((14..=17).contains(&r), "expected ~half red, got r={r}");
         assert_eq!(g, 0);
         assert!((14..=17).contains(&b), "expected ~half blue, got b={b}");
+    }
+
+    #[test]
+    fn affine_transform_translates_and_scales_path() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_2000u32; // 8x8 RGB565 (stride 16)
+        // Unit 2x2 square at (0,0), scaled 2x and translated by (+2, +2) -> [2..6) x [2..6).
+        let mut path = Vec::new();
+        let pt = |v: &mut Vec<u8>, op: u8, x: f32, y: f32| {
+            v.extend_from_slice(&(op as u32).to_le_bytes());
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+        };
+        pt(&mut path, VLC_OP_MOVE, 0.0, 0.0);
+        pt(&mut path, VLC_OP_LINE, 2.0, 0.0);
+        pt(&mut path, VLC_OP_LINE, 2.0, 2.0);
+        pt(&mut path, VLC_OP_LINE, 0.0, 2.0);
+        path.extend_from_slice(&(VLC_OP_CLOSE as u32).to_le_bytes());
+        path.extend_from_slice(&(VLC_OP_END as u32).to_le_bytes());
+        let px_n = exec_path_fill_transformed_rgb565(
+            &bus, fb, 16, 8, 8, 0xffff_0000, &path,
+            Some([2.0, 0.0, 2.0, 0.0, 2.0, 2.0]), false,
+        );
+        assert_eq!(px_n, 16);
+        let mut out = [0u8; 128];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let px = |x: usize, y: usize| -> u16 {
+            let o = y * 16 + x * 2;
+            u16::from_le_bytes([out[o], out[o + 1]])
+        };
+        assert_eq!(px(1, 1), 0x0000);
+        assert_eq!(px(2, 2), 0xf800);
+        assert_eq!(px(5, 5), 0xf800);
+        assert_eq!(px(6, 6), 0x0000);
+    }
+
+    #[test]
+    fn aa_path_fill_produces_intermediate_edge_coverage() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_2000u32; // 8x8 RGB565 (stride 16)
+        // Diagonal triangle whose top row crosses only ~2 of 4 vertical sub-scanlines at x=1.
+        let mut path = Vec::new();
+        let pt = |v: &mut Vec<u8>, op: u8, x: f32, y: f32| {
+            v.extend_from_slice(&(op as u32).to_le_bytes());
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+        };
+        pt(&mut path, VLC_OP_MOVE, 0.0, 0.5);
+        pt(&mut path, VLC_OP_LINE, 8.0, 0.5);
+        pt(&mut path, VLC_OP_LINE, 8.0, 4.0);
+        pt(&mut path, VLC_OP_LINE, 0.0, 4.0);
+        path.extend_from_slice(&(VLC_OP_CLOSE as u32).to_le_bytes());
+        path.extend_from_slice(&(VLC_OP_END as u32).to_le_bytes());
+        let px_n = exec_path_fill_transformed_rgb565(
+            &bus, fb, 16, 8, 8, 0xffff_0000, &path, None, true,
+        );
+        assert!(px_n > 24);
+        let mut out = [0u8; 128];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let px = |x: usize, y: usize| -> u16 {
+            let o = y * 16 + x * 2;
+            u16::from_le_bytes([out[o], out[o + 1]])
+        };
+        // Row 0 hits only 2/4 sub-scanlines (0.625, 0.875) -> ~50% red!
+        let edge_r = (px(4, 0) >> 11) & 0x1f;
+        let body_r = (px(4, 2) >> 11) & 0x1f;
+        assert!(edge_r > 0 && edge_r < body_r, "expected partial AA edge coverage: edge_r={edge_r} body_r={body_r}");
+        assert_eq!(body_r, 31);
     }
 }
