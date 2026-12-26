@@ -896,4 +896,73 @@ mod tests {
         assert_eq!(u16::from_le_bytes([out_b0[0], out_b0[1]]), 0x0000);
         assert_eq!(u16::from_le_bytes([out_b0[2], out_b0[3]]), 0x07e0);
     }
+
+    #[test]
+    fn rom_70b0_argb6666_matches_real_silicon_maskrom() {
+        let rom_path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../captures/maskrom_64k.bin"
+        ));
+        if !rom_path.is_file() {
+            return;
+        }
+        let real_rom = std::fs::read(rom_path).expect("read maskrom_64k.bin");
+        assert_eq!(real_rom.len(), 65_536);
+
+        let mut uc = Unicorn::new(unicorn_engine::unicorn_const::Arch::ARM, unicorn_engine::unicorn_const::Mode::THUMB | unicorn_engine::unicorn_const::Mode::MCLASS).unwrap();
+        uc.mem_map(0x0000_0000, 0x1_0000, Prot::ALL).unwrap();
+        uc.mem_write(0x0000_0000, &real_rom).unwrap();
+        uc.mem_map(0x2ff0_0000, 0x1_0000, Prot::ALL).unwrap();
+
+        let sp = 0x2ff0_f000u32;
+        let dst_si = 0x2ff0_0100u32;
+        let dst_rs = 0x2ff0_0200u32;
+        let src = 0x2ff0_0300u32;
+        let sentinel = 0x0000_fffeu32;
+        uc.mem_write(sp as u64, &8u32.to_le_bytes()).unwrap(); // w = 8
+        uc.mem_write((sp + 4) as u64, &1u32.to_le_bytes()).unwrap(); // h = 1
+
+        let alphas: [u32; 8] = [0, 1, 15, 31, 32, 48, 62, 63];
+        let src_colors: [(u32, u32, u32); 8] = [
+            (0x3f, 0x00, 0x00), (0x00, 0x3f, 0x00), (0x00, 0x00, 0x3f), (0x3f, 0x3f, 0x3f),
+            (0x25, 0x1a, 0x0d), (0x12, 0x2b, 0x34), (0x39, 0x07, 0x2e), (0x1f, 0x1f, 0x1f),
+        ];
+        let mut s_bytes = Vec::with_capacity(24);
+        for (&a, &(r, g, b)) in alphas.iter().zip(src_colors.iter()) {
+            let p = (a << 18) | (r << 12) | (g << 6) | b;
+            s_bytes.extend_from_slice(&p.to_le_bytes()[..3]);
+        }
+        uc.mem_write(src as u64, &s_bytes).unwrap();
+
+        for &bg in &[0x0000u16, 0xffff, 0xf800, 0x07e0, 0x001f, 0x5aa5] {
+            let mut bg_row = Vec::with_capacity(16);
+            for _ in 0..8 {
+                bg_row.extend_from_slice(&bg.to_le_bytes());
+            }
+            uc.mem_write(dst_si as u64, &bg_row).unwrap();
+            uc.mem_write(dst_rs as u64, &bg_row).unwrap();
+
+            // Run REAL ATS3085S silicon routine at 0x70b0 -> 0x7b41 in Unicorn!
+            let entry = u32::from_le_bytes(real_rom[0x70b0..0x70b4].try_into().unwrap());
+            uc.reg_write(RegisterARM::R0, dst_si as u64).unwrap();
+            uc.reg_write(RegisterARM::R1, src as u64).unwrap();
+            uc.reg_write(RegisterARM::R2, 16).unwrap();
+            uc.reg_write(RegisterARM::R3, 24).unwrap();
+            uc.reg_write(RegisterARM::SP, sp as u64).unwrap();
+            uc.reg_write(RegisterARM::LR, (sentinel | 1) as u64).unwrap();
+            uc.emu_start(entry as u64, sentinel as u64, 0, 100_000).unwrap();
+
+            // Run our Rust stub!
+            uc.reg_write(RegisterARM::R0, dst_rs as u64).unwrap();
+            uc.reg_write(RegisterARM::R1, src as u64).unwrap();
+            uc.reg_write(RegisterARM::R2, 16).unwrap();
+            uc.reg_write(RegisterARM::R3, 24).unwrap();
+            uc.reg_write(RegisterARM::SP, sp as u64).unwrap();
+            handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xb0);
+
+            let si_out = uc.mem_read_as_vec(dst_si as u64, 16).unwrap();
+            let rs_out = uc.mem_read_as_vec(dst_rs as u64, 16).unwrap();
+            assert_eq!(rs_out, si_out, "mismatch vs real silicon 0x70b0 for bg=0x{bg:04x}");
+        }
+    }
 }
