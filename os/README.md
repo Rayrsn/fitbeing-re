@@ -19,3 +19,18 @@ arm-none-eabi-objcopy -O binary target/thumbv7em-none-eabihf/release/krono-os kr
 
 ## Without ARM cross-toolchain
 Use `python3 scripts/build_demo_os.py` to generate a real Thumb-2 demo OS `.bin` directly and test the full `pack-ota → verify → boot --dump-fb` loop in `krono-emu`.
+
+## Debugging, Audio & Persistent Flash Flags
+```bash
+# Persist NOR writes across reboots
+../emu/target/release/krono-emu boot krono_os.ota --nor custom_16m.img
+
+# Attach GDB (arm-none-eabi-gdb / gdb-multiarch) over TCP RSP
+../emu/target/release/krono-emu boot krono_os.ota --gdb 12349
+
+# Export captured DAC_0 stereo PCM16 audio to RIFF/WAVE
+../emu/target/release/krono-emu boot krono_os.ota --audio-wav out.wav --audio-rate 16000
+
+# Start virtual Creek BLE bridge for tui/ or scripts/creek_ble.py
+../emu/target/release/krono-emu ble-serve --port 19999
+```
