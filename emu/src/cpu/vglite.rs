@@ -134,6 +134,40 @@ pub(super) fn inspect_vglite_submission(bus: &SharedBus, cmd_addr: u32, qwords: 
     Some(parse_vglite_cmdbuf(&raw, n))
 }
 
+/// Executes a minimal solid-color RGB565 rectangular fill described by shadowed VGLite
+/// `STATE` registers `(dst_addr, dst_stride, w, h, argb_color)` over `SharedBus`.
+pub(super) fn exec_solid_fill_rgb565(
+    bus: &SharedBus,
+    dst_addr: u32,
+    dst_stride: u32,
+    w: u32,
+    h: u32,
+    color_argb: u32,
+) -> usize {
+    let width = (w as usize).min(466);
+    let height = (h as usize).min(466);
+    let stride = dst_stride as usize;
+    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 {
+        return 0;
+    }
+    let r = ((color_argb >> 16) & 0xff) >> 3;
+    let g = ((color_argb >> 8) & 0xff) >> 2;
+    let b = (color_argb & 0xff) >> 3;
+    let px = ((r << 11) | (g << 5) | b) as u16;
+    let mut row = vec![0u8; width * 2];
+    for c in row.chunks_exact_mut(2) {
+        c.copy_from_slice(&px.to_le_bytes());
+    }
+    let mut written = 0usize;
+    for y in 0..height {
+        let addr = dst_addr as u64 + (y * stride) as u64;
+        if bus.mem_write(addr, &row) {
+            written += width;
+        }
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +204,18 @@ mod tests {
         assert_eq!(sum.parsed[1], VgCmd::Draw { count: 4 });
         assert_eq!(sum.parsed[2], VgCmd::Event { event_id: 2 });
         assert_eq!(sum.parsed[3], VgCmd::End);
+    }
+
+    #[test]
+    fn exec_solid_fill_rgb565_writes_expected_pixels_to_shared_bus() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let fb = 0x3800_1000u32;
+        let px_count = exec_solid_fill_rgb565(&bus, fb, 8, 4, 2, 0xffff_0000);
+        assert_eq!(px_count, 8);
+        let mut out = [0u8; 16];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        for chunk in out.chunks_exact(2) {
+            assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), 0xf800);
+        }
     }
 }
