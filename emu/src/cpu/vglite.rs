@@ -60,6 +60,14 @@ const VG_STATE_AA_ENABLE: u16 = 0x0a1c;
 const VG_STATE_SRC_ADDR: u16 = 0x0a1d;
 const VG_STATE_SRC_STRIDE: u16 = 0x0a1e;
 const VG_STATE_SRC_FMT: u16 = 0x0a1f;
+// Optional gradient descriptors: MODE 1=linear (P0..P3 = x0,y0,x1,y1), 2=radial (P0..P2 = cx,cy,r).
+const VG_STATE_GRAD_MODE: u16 = 0x0a20;
+const VG_STATE_GRAD_P0: u16 = 0x0a21;
+const VG_STATE_GRAD_P1: u16 = 0x0a22;
+const VG_STATE_GRAD_P2: u16 = 0x0a23;
+const VG_STATE_GRAD_P3: u16 = 0x0a24;
+const VG_STATE_GRAD_COLOR0: u16 = 0x0a25;
+const VG_STATE_GRAD_COLOR1: u16 = 0x0a26;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VgSrcFormat {
@@ -202,6 +210,27 @@ fn exec_cmdbuf_recursive(
                         };
                         sum.pixels_written +=
                             exec_blit_rgb565(bus, src_addr, src_stride, fmt, dst, stride, 0, 0, w, h);
+                    } else if let Some(&gmode) = sum.state_regs.get(&VG_STATE_GRAD_MODE) {
+                        let rf = |k: u16| -> f32 {
+                            sum.state_regs.get(&k).map(|&b| f32::from_bits(b)).unwrap_or(0.0)
+                        };
+                        let c0 = sum.state_regs.get(&VG_STATE_GRAD_COLOR0).copied().unwrap_or(color);
+                        let c1 = sum.state_regs.get(&VG_STATE_GRAD_COLOR1).copied().unwrap_or(color);
+                        if gmode == 1 {
+                            sum.pixels_written += exec_linear_gradient_rgb565(
+                                bus, dst, stride, w, h,
+                                rf(VG_STATE_GRAD_P0), rf(VG_STATE_GRAD_P1),
+                                rf(VG_STATE_GRAD_P2), rf(VG_STATE_GRAD_P3),
+                                c0, c1,
+                            );
+                        } else if gmode == 2 {
+                            sum.pixels_written += exec_radial_gradient_rgb565(
+                                bus, dst, stride, w, h,
+                                rf(VG_STATE_GRAD_P0), rf(VG_STATE_GRAD_P1),
+                                rf(VG_STATE_GRAD_P2),
+                                c0, c1,
+                            );
+                        }
                     } else {
                         sum.pixels_written += exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
                     }
@@ -1180,5 +1209,49 @@ mod tests {
         let mid = px(6, 4); // d=2.0 -> t=0.5
         let (mr, mb) = ((mid >> 11) & 0x1f, mid & 0x1f);
         assert!((14..=17).contains(&mr) && (14..=17).contains(&mb), "mid=0x{mid:04x}");
+    }
+
+    #[test]
+    fn execute_vglite_submission_draws_linear_and_radial_gradients() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let cmd_addr = 0x3800_0400u32;
+        let fb_lin = 0x3800_2000u32; // 8x1 RGB565
+        let fb_rad = 0x3800_2100u32; // 5x5 RGB565
+        let mut cmd = Vec::new();
+        let push_qw = |v: &mut Vec<u8>, w0: u32, w1: u32| {
+            v.extend_from_slice(&w0.to_le_bytes());
+            v.extend_from_slice(&w1.to_le_bytes());
+        };
+        // Linear gradient: fb_lin, stride=16, 8x1, mode=1, (0.5,0.5)->(7.5,0.5), red->blue
+        push_qw(&mut cmd, (0x01 << 27) | (3 << 16) | VG_STATE_DST_ADDR as u32, fb_lin);
+        push_qw(&mut cmd, 16, (1 << 16) | 8);
+        push_qw(&mut cmd, (0x01 << 27) | (7 << 16) | VG_STATE_GRAD_MODE as u32, 1);
+        push_qw(&mut cmd, 0.5f32.to_bits(), 0.5f32.to_bits());
+        push_qw(&mut cmd, 7.5f32.to_bits(), 0.5f32.to_bits());
+        push_qw(&mut cmd, 0xffff_0000, 0xff00_00ff);
+        push_qw(&mut cmd, (0x05 << 27) | 1, 0);
+        // Radial gradient: fb_rad, stride=10, 5x5, mode=2, (2.5,2.5,r=2.0), green->red
+        push_qw(&mut cmd, (0x01 << 27) | (3 << 16) | VG_STATE_DST_ADDR as u32, fb_rad);
+        push_qw(&mut cmd, 10, (5 << 16) | 5);
+        push_qw(&mut cmd, (0x01 << 27) | (7 << 16) | VG_STATE_GRAD_MODE as u32, 2);
+        push_qw(&mut cmd, 2.5f32.to_bits(), 2.5f32.to_bits());
+        push_qw(&mut cmd, 2.0f32.to_bits(), 0);
+        push_qw(&mut cmd, 0xff00_ff00, 0xffff_0000);
+        push_qw(&mut cmd, (0x05 << 27) | 1, 0);
+        push_qw(&mut cmd, 0x00, 0);
+        assert!(bus.mem_write(cmd_addr as u64, &cmd));
+
+        let sum = execute_vglite_submission(&bus, cmd_addr, (cmd.len() / 8) as u32).expect("exec");
+        assert!(sum.ended);
+        assert_eq!(sum.draws, 2);
+        assert_eq!(sum.pixels_written, 8 + 25);
+        let mut lin = [0u8; 16];
+        let mut rad = [0u8; 50];
+        assert!(bus.mem_read(fb_lin as u64, &mut lin));
+        assert!(bus.mem_read(fb_rad as u64, &mut rad));
+        assert_eq!(u16::from_le_bytes([lin[0], lin[1]]), 0xf800);
+        assert_eq!(u16::from_le_bytes([lin[14], lin[15]]), 0x001f);
+        assert_eq!(u16::from_le_bytes([rad[24], rad[25]]), 0x07e0); // center (2,2) = green
+        assert_eq!(u16::from_le_bytes([rad[0], rad[1]]), 0xf800);   // corner (0,0) = red
     }
 }
