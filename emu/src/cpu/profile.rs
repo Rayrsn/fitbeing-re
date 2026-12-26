@@ -71,6 +71,13 @@ pub(crate) struct FirmwareProfile {
     /// Firmware unaligned `memcpy` hot loop (`0x1009_1a64` on v1.0.6, returns `dst + len` in `r0`):
     /// accelerated by native `mem_read`/`mem_write` (non-overlapping ranges).
     pub sw_memcpy_addr: Option<u64>,
+    /// Lifted pure-Rust LVGL style lookup routines (v1.0.6 static recompilation PoC):
+    /// `lv_obj_get_style_prop` (`0x100f_3174`), `lv_style_get_prop` (`0x100e_f732`),
+    /// `lv_style_get_prop_flags` (`0x1006_5614`), `lv_style_prop_get_default` (`0x100d_c3b0`).
+    pub lv_obj_get_style_prop_addr: Option<u64>,
+    pub lv_style_get_prop_addr: Option<u64>,
+    pub lv_style_get_prop_flags_addr: Option<u64>,
+    pub lv_style_prop_get_default_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -483,6 +490,42 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let lv_obj_get_style_prop_addr = find_unique(
+            xip,
+            &[
+                0x2d, 0xe9, 0xf0, 0x4f, 0x85, 0xb0, 0x0f, 0x46, 0x05, 0x46, 0x10, 0x46, 0x01,
+                0x21, 0x14, 0x46, 0x6c, 0xf7, 0x87, 0xf8, 0x02, 0x90, 0xcd, 0xe9,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let lv_style_get_prop_addr = find_unique(
+            xip,
+            &[
+                0xf8, 0xb5, 0x14, 0x46, 0x02, 0x46, 0xc0, 0x79, 0x4f, 0xf6, 0xff, 0x75, 0x93,
+                0x88, 0xab, 0x42, 0x0c, 0xd0, 0xe8, 0xb3, 0x01, 0x28, 0x16, 0xd1,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let lv_style_get_prop_flags_addr = find_unique(
+            xip,
+            &[
+                0x4f, 0xf6, 0xff, 0x71, 0x88, 0x42, 0x04, 0xbf, 0x1f, 0x20, 0x70, 0x47, 0x08,
+                0xb9, 0x00, 0x20, 0x70, 0x47, 0x70, 0x28, 0x01, 0xd8, 0x09, 0x49,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let lv_style_prop_get_default_addr = find_unique(
+            xip,
+            &[
+                0xa0, 0xf1, 0x30, 0x01, 0x27, 0x29, 0x17, 0xd8, 0xdf, 0xe8, 0x01, 0xf0, 0x14,
+                0x2d, 0x14, 0x35, 0x14, 0x14, 0x14, 0x2d, 0x14, 0x14, 0x14, 0x14,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -512,6 +555,10 @@ impl FirmwareProfile {
             gui_thread_check_addr,
             sw_lz4_addr,
             sw_memcpy_addr,
+            lv_obj_get_style_prop_addr,
+            lv_style_get_prop_addr,
+            lv_style_get_prop_flags_addr,
+            lv_style_prop_get_default_addr,
         }
     }
 }

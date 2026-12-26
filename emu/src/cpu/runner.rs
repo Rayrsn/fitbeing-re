@@ -1,3 +1,4 @@
+use super::bus::SharedBus;
 use super::display::decode_rgb565_to_rgba;
 use super::engines::{BtEngine, GpuEngine};
 use super::exc::{enter_exception, handle_exc_return};
@@ -17,6 +18,7 @@ fn execute_oneshot(
     nor: Rc<RefCell<Option<NorFlashImage>>>,
     gpu: Rc<RefCell<GpuEngine>>,
     bt: Rc<RefCell<BtEngine>>,
+    bus: SharedBus,
     start_pc: u64,
     end_pc: u64,
     hard_fault_pc: Option<u64>,
@@ -31,6 +33,7 @@ fn execute_oneshot(
         hard_fault_pc,
         skip_oobe,
         profile,
+        recomp_enabled: true,
         ..Default::default()
     }));
     attach_code_hook(
@@ -40,6 +43,7 @@ fn execute_oneshot(
         nor,
         Rc::clone(&gpu),
         bt,
+        bus,
     )?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
@@ -258,7 +262,7 @@ pub fn run_boot_with_options(
     skip_oobe: bool,
     rtc_override: Option<chrono::NaiveDateTime>,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
-    let (mut uc, mmio, nor, gpu, bt, _bus) = setup_unicorn(ota)?;
+    let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn(ota)?;
     mmio.borrow_mut().rtc_override = rtc_override;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
@@ -270,11 +274,11 @@ pub fn run_boot_with_options(
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    execute_oneshot(uc, mmio, nor, gpu, bt, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)
+    execute_oneshot(uc, mmio, nor, gpu, bt, bus, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)
 }
 
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
-    let (mut uc, mmio, nor, gpu, bt, _bus) = setup_unicorn(ota)?;
+    let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, 0x2ff7_8000)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
     uc.reg_write(RegisterARM::LR, RETURN_SENTINEL | 1)
@@ -288,7 +292,7 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    Ok(execute_oneshot(uc, mmio, nor, gpu, bt, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile)?.0)
+    Ok(execute_oneshot(uc, mmio, nor, gpu, bt, bus, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile)?.0)
 }
 
 pub fn print_report(report: &RunReport) {

@@ -4,6 +4,7 @@ mod engines;
 mod exc;
 mod hooks;
 mod profile;
+mod recomp;
 mod runner;
 
 pub use runner::{print_report, run_boot_with_fb, run_function};
@@ -112,6 +113,7 @@ pub(super) struct HookState {
     pub(super) last_boot_tick_step: usize,
     pub(super) profile: FirmwareProfile,
     pub(super) pending_exception: Option<u32>,
+    pub(super) recomp_enabled: bool,
 }
 
 
@@ -412,6 +414,7 @@ impl EmulatorSession {
         let hook_state = Rc::new(RefCell::new(HookState {
             hard_fault_pc: Some(hf),
             profile,
+            recomp_enabled: true,
             ..Default::default()
         }));
         attach_code_hook(
@@ -421,6 +424,7 @@ impl EmulatorSession {
             Rc::clone(&nor),
             Rc::clone(&gpu_engine),
             Rc::clone(&bt_engine),
+            shared_bus.clone(),
         )?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 

@@ -1,6 +1,8 @@
+use super::bus::SharedBus;
 use super::display::dma_to_cpu_addr;
 use super::engines::{BtEngine, GpuEngine};
 use super::exc::in_it_block;
+use super::recomp;
 use super::{HookState, CPU_SPIN_THRESHOLD, MMIO_POLL_THRESHOLD};
 use crate::flash::NorFlashImage;
 use crate::mmio::MmioState;
@@ -20,6 +22,7 @@ pub(super) fn attach_code_hook(
     nor: Rc<RefCell<Option<NorFlashImage>>>,
     gpu: Rc<RefCell<GpuEngine>>,
     bt: Rc<RefCell<BtEngine>>,
+    bus: SharedBus,
 ) -> Result<()> {
     let profile = state.borrow().profile;
     let hard_fault_pc = state.borrow().hard_fault_pc;
@@ -111,6 +114,78 @@ pub(super) fn attach_code_hook(
             }
         })
         .map_err(|e| anyhow!("add_code_hook(sw_memcpy) failed: {e:?}"))?;
+    }
+    // Pure-Rust statically recompiled hot LVGL style lookup routines (zero-copy over SharedBus).
+    // Note: keep all four behind `state.recomp_enabled` for differential verification against Unicorn.
+    if let (Some(addr), Some(_), Some(_), Some(_)) = (
+        profile.lv_obj_get_style_prop_addr,
+        profile.lv_style_get_prop_addr,
+        profile.lv_style_get_prop_flags_addr,
+        profile.lv_style_prop_get_default_addr,
+    ) {
+        let bus_ref = bus.clone();
+        let st_ref = Rc::clone(&state);
+        uc.add_code_hook(addr, addr, move |uc, _addr, _size| {
+            if !st_ref.borrow().recomp_enabled {
+                return;
+            }
+            let obj = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+            let part = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
+            let prop = uc.reg_read(RegisterARM::R2).unwrap_or(0) as u32;
+            if let Some(val) = recomp::lv_obj_get_style_prop(&bus_ref, obj, part, prop) {
+                let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+                let _ = uc.reg_write(RegisterARM::R0, val as u64);
+                let _ = uc.reg_write(RegisterARM::PC, lr);
+            }
+        })
+        .map_err(|e| anyhow!("add_code_hook(lv_obj_get_style_prop) failed: {e:?}"))?;
+    }
+    if let (Some(addr), Some(_)) = (profile.lv_style_get_prop_addr, profile.lv_style_prop_get_default_addr) {
+        let bus_ref = bus.clone();
+        let st_ref = Rc::clone(&state);
+        uc.add_code_hook(addr, addr, move |uc, _addr, _size| {
+            if !st_ref.borrow().recomp_enabled {
+                return;
+            }
+            let style = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+            let prop = uc.reg_read(RegisterARM::R1).unwrap_or(0) as u32;
+            let out_ptr = uc.reg_read(RegisterARM::R2).unwrap_or(0) as u32;
+            if let Some((res, _)) = recomp::lv_style_get_prop(&bus_ref, style, prop, Some(out_ptr)) {
+                let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+                let _ = uc.reg_write(RegisterARM::R0, res as u64);
+                let _ = uc.reg_write(RegisterARM::PC, lr);
+            }
+        })
+        .map_err(|e| anyhow!("add_code_hook(lv_style_get_prop) failed: {e:?}"))?;
+    }
+    if let Some(addr) = profile.lv_style_get_prop_flags_addr {
+        let bus_ref = bus.clone();
+        let st_ref = Rc::clone(&state);
+        uc.add_code_hook(addr, addr, move |uc, _addr, _size| {
+            if !st_ref.borrow().recomp_enabled {
+                return;
+            }
+            let prop = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+            if let Some(flags) = recomp::lv_style_get_prop_flags(&bus_ref, prop) {
+                let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+                let _ = uc.reg_write(RegisterARM::R0, flags as u64);
+                let _ = uc.reg_write(RegisterARM::PC, lr);
+            }
+        })
+        .map_err(|e| anyhow!("add_code_hook(lv_style_get_prop_flags) failed: {e:?}"))?;
+    }
+    if let Some(addr) = profile.lv_style_prop_get_default_addr {
+        let st_ref = Rc::clone(&state);
+        uc.add_code_hook(addr, addr, move |uc, _addr, _size| {
+            if !st_ref.borrow().recomp_enabled {
+                return;
+            }
+            let prop = uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+            let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+            let _ = uc.reg_write(RegisterARM::R0, recomp::lv_style_prop_get_default(prop) as u64);
+            let _ = uc.reg_write(RegisterARM::PC, lr);
+        })
+        .map_err(|e| anyhow!("add_code_hook(lv_style_prop_get_default) failed: {e:?}"))?;
     }
     if let Some(addr) = profile.bt_ipc_sem_wait {
         let st_ref = Rc::clone(&state);

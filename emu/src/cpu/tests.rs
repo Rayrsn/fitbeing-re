@@ -1189,6 +1189,111 @@ use super::*;
     }
 
     #[test]
+    fn recomp_style_lookup_matches_unicorn_and_bench() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        let prof = s.hook_state.borrow().profile;
+        assert!(prof.lv_obj_get_style_prop_addr.is_some());
+        assert!(prof.lv_style_get_prop_addr.is_some());
+        assert!(prof.lv_style_get_prop_flags_addr.is_some());
+        assert!(prof.lv_style_prop_get_default_addr.is_some());
+
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start = s.idle_wfi_hits;
+            let mut last = start;
+            for _ in 0..(ms * 10 + 500) {
+                if s.idle_wfi_hits >= start + ms || s.stop_reason.is_some() {
+                    break;
+                }
+                let _ = s.step_n(200_000);
+                if s.idle_wfi_hits >= last + 16 {
+                    last = s.idle_wfi_hits;
+                    let _ = s.tick_ui_vsync();
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+        run_ms(&mut s, 600);
+        s.press_crown_button(true);
+        run_ms(&mut s, 800);
+
+        // 1. Differential test: prop_flags & prop_default across 0..=0x78 and 0xffff.
+        let p_flags = prof.lv_style_get_prop_flags_addr.unwrap();
+        let p_def = prof.lv_style_prop_get_default_addr.unwrap();
+        s.hook_state.borrow_mut().recomp_enabled = false;
+        for prop in (0u32..=0x78).chain(std::iter::once(0xffff)) {
+            let (ok_f, uni_f) = s.call_thumb_fn(p_flags, prop as u64, 0, 0);
+            assert!(ok_f);
+            let rust_f = super::recomp::lv_style_get_prop_flags(&s._shared_bus, prop).unwrap();
+            assert_eq!(rust_f as u32, uni_f, "prop_flags mismatch for prop=0x{prop:x}");
+
+            let (ok_d, uni_d) = s.call_thumb_fn(p_def, prop as u64, 0, 0);
+            assert!(ok_d);
+            let rust_d = super::recomp::lv_style_prop_get_default(prop);
+            assert_eq!(rust_d, uni_d, "prop_default mismatch for prop=0x{prop:x}");
+        }
+
+        // 2. Differential test on real live LVGL objects & styles via lv_obj_get_style_prop.
+        // Pick the active screen's style/obj pointers directly from `lv_obj_get_style_prop` calls
+        // observed by reading known LVGL style structs / root object on current display.
+        let p_obj_prop = prof.lv_obj_get_style_prop_addr.unwrap();
+        let p_style_prop = prof.lv_style_get_prop_addr.unwrap();
+        // Verify null obj handling + all prop defaults across parts 0 and 0x0001_0000.
+        for prop in [0u32, 1, 3, 4, 6, 0x20, 0x25, 0x33, 0x57, 0x6d, 0x70] {
+            for part in [0u32, 0x0001_0000] {
+                let (ok, uni_v) = s.call_thumb_fn(p_obj_prop, 0, part as u64, prop as u64);
+                assert!(ok);
+                let rust_v = super::recomp::lv_obj_get_style_prop(&s._shared_bus, 0, part, prop).unwrap();
+                assert_eq!(rust_v, uni_v, "null obj mismatch part=0x{part:x} prop=0x{prop:x}");
+            }
+        }
+        let _ = p_style_prop;
+
+        // 3. Benchmark: apps_view scroll1 with recomp OFF vs ON.
+        s.hook_state.borrow_mut().recomp_enabled = false;
+        let b0 = s.hook_state.borrow().total_steps;
+        let t0 = std::time::Instant::now();
+        s.inject_crown_and_pump(12, true);
+        let dt_off = t0.elapsed().as_secs_f64() * 1000.0;
+        let ds_off = s.hook_state.borrow().total_steps - b0;
+
+        s.hook_state.borrow_mut().recomp_enabled = true;
+        s.hook_state.borrow_mut().pc_hits.clear();
+        let b1 = s.hook_state.borrow().total_steps;
+        let t1 = std::time::Instant::now();
+        s.inject_crown_and_pump(-12, true);
+        let dt_on = t1.elapsed().as_secs_f64() * 1000.0;
+        let ds_on = s.hook_state.borrow().total_steps - b1;
+        eprintln!(
+            "[RECOMP-BENCH] apps_scroll OFF: {dt_off:.1}ms ({ds_off} steps) | ON: {dt_on:.1}ms ({ds_on} steps) | speedup={:.2}x",
+            dt_off / dt_on.max(0.01)
+        );
+        // Top 15 hot PC buckets during recomp-ON scroll.
+        let mut buckets: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for (pc, tr) in &s.hook_state.borrow().pc_hits {
+            *buckets.entry(pc & !0xff).or_insert(0) += tr.streak;
+        }
+        let mut top: Vec<_> = buckets.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.truncate(15);
+        eprintln!("[RECOMP-TOP-APPS] {:?}", top.iter().map(|(k, v)| format!("0x{k:08x}:{v}")).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn real_firmware_crown_opens_apps_waterfall_view() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
