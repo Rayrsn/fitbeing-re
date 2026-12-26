@@ -9,6 +9,7 @@ pub const FB_STRIDE_BYTES: usize = FB_WIDTH * 2;
 pub const PSRAM_FB_ADDR: usize = 0x3800_0000;
 pub const PSRAM_BACK_ADDR: usize = 0x3808_0000;
 pub const PSRAM_PREV_ADDR: usize = 0x3810_0000;
+pub const PSRAM_BG_CACHE_ADDR: usize = 0x3818_0000; // 4 x 0x0008_0000 slots in 8 MiB PSRAM
 pub const SRAM_SCRATCH_ROW: usize = 0x2ff0_4000;
 
 /// Actions SDMA channel 2 (`dma2d_lite_acts` @ `0x4007_8200`).
