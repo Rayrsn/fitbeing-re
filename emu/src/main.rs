@@ -56,6 +56,41 @@ enum Commands {
         #[arg(long, default_value_t = 10_000)]
         max_steps: usize,
     },
+    /// Inspect all 16 MiB SPI NOR flash partitions from a dumped `captures/` dir or flat `.img`
+    FlashInspect {
+        /// Optional path to a flat 16 MiB NOR image (defaults to assembling `captures/`)
+        image: Option<PathBuf>,
+        /// Optional path to an OTA image to overlay onto `fw0_sys`
+        #[arg(long)]
+        ota: Option<PathBuf>,
+        /// Path to captures directory containing `part_*.bin` dumps
+        #[arg(long, default_value = "captures")]
+        captures: PathBuf,
+    },
+    /// Pack a raw Cortex-M4F XIP binary (vector table at +0x0200) into an Actions `.ota` image
+    PackOta {
+        /// Input raw XIP binary
+        input: PathBuf,
+        /// Output `.ota` file
+        output: PathBuf,
+        /// Entry name in the outer OTA header
+        #[arg(long, default_value = "zephyr.bin")]
+        name: String,
+        /// Hardware device ID (4058 = Zeblaze Btalk 3 GPS)
+        #[arg(long, default_value_t = ota::EXPECTED_DEV_ID)]
+        dev_id: u32,
+    },
+    /// Assemble a full 16 MiB SPI NOR flash image from `captures/` and an optional `.ota` overlay
+    PackNor {
+        /// Output 16 MiB `.img` file
+        output: PathBuf,
+        /// Optional `.ota` image to overlay into `fw0_sys` (`0x0002_4000`)
+        #[arg(long)]
+        ota: Option<PathBuf>,
+        /// Captures directory containing `part_*.bin` dumps
+        #[arg(long, default_value = "captures")]
+        captures: PathBuf,
+    },
     /// Launch the native desktop GUI showing the virtual watch booting
     Ui {
         /// Path to .ota firmware image
@@ -160,6 +195,117 @@ fn main() -> Result<()> {
             println!("  Target: 0x{addr_val:08x}, args={parsed_args:?}, max_steps={max_steps}");
             let report = cpu::run_function(&img, addr_val, &parsed_args, max_steps)?;
             cpu::print_report(&report);
+        }
+        Commands::FlashInspect { image, ota, captures } => {
+            let nor = if let Some(img_path) = image {
+                flash::NorFlashImage::from_image_file(&img_path)
+                    .ok_or_else(|| anyhow::anyhow!("failed to read NOR image {}", img_path.display()))?
+            } else if let Some(ota_path) = ota {
+                let ota_img = OtaImage::from_file(&ota_path)?;
+                flash::NorFlashImage::from_captures_dir(&captures, &ota_img)
+                    .ok_or_else(|| anyhow::anyhow!("missing captures/part_2_fw0_para.bin in {}", captures.display()))?
+            } else {
+                // Load raw captures directly without modifying fw0_sys.
+                let para = std::fs::read(captures.join("part_2_fw0_para.bin"))?;
+                let mut data = vec![0xffu8; flash::NOR_FLASH_SIZE];
+                data[0x1000..0x1000 + para.len().min(0x1000)].copy_from_slice(&para[..para.len().min(0x1000)]);
+                let mut loaded = Vec::new();
+                for (name, off, fname) in [
+                    ("fw0_para", 0x0000_1000u32, "part_2_fw0_para.bin"),
+                    ("fw0_rec", 0x0000_4000, "part_3_fw0_rec.bin"),
+                    ("fw0_sys", 0x0002_4000, "part_4_fw0_sys.bin"),
+                    ("fw0_sdfs", 0x0023_4000, "part_5_fw0_sdfs.bin"),
+                    ("nvram_fa1", 0x0023_e000, "part_6_nvram_fa1.bin"),
+                    ("nvram_fa2", 0x0023_f000, "part_7_nvram_fa2.bin"),
+                    ("nvram_us", 0x0024_1000, "part_8_nvram_us.bin"),
+                    ("sdfs_k", 0x0024_3000, "part_20_sdfs_k.bin"),
+                    ("res_a", 0x002c_3000, "part_10_res_a.bin"),
+                    ("res_ext", 0x0055_0000, "part_11_res_ext.bin"),
+                    ("font", 0x0058_0000, "part_12_font.bin"),
+                    ("udisk", 0x0084_0000, "part_40_udisk.bin"),
+                    ("user", 0x00b4_0000, "part_42_user.bin"),
+                ] {
+                    if let Ok(b) = std::fs::read(captures.join(fname)) {
+                        let s = off as usize;
+                        let e = (s + b.len()).min(data.len());
+                        data[s..e].copy_from_slice(&b[..e - s]);
+                        loaded.push((name, off, e - s));
+                    }
+                }
+                flash::NorFlashImage { data, loaded_parts: loaded }
+            };
+            let entries = nor.parse_acpt_table();
+            println!("=== krono-emu 16 MiB SPI NOR Partition Map ({} ACPT entries) ===", entries.len());
+            println!("  {:>2}  {:<10} {:>10} {:>10} {:>8} {:>6}  {}", "#", "Name", "Offset", "End", "Size", "Used%", "CRC-32");
+            let mut cursor = 0u32;
+            let mut gap_count = 0usize;
+            for (i, e) in entries.iter().enumerate() {
+                if e.offset > cursor {
+                    println!("      [GAP]      0x{:08x} 0x{:08x} {:>7}K", cursor, e.offset, (e.offset - cursor) / 1024);
+                    gap_count += 1;
+                }
+                let s = e.offset as usize;
+                let end = (s + e.size as usize).min(nor.data.len());
+                let slice = &nor.data[s..end];
+                let used = slice.iter().filter(|&&b| b != 0xff).count();
+                let pct = if slice.is_empty() { 0.0 } else { used as f64 / slice.len() as f64 * 100.0 };
+                let crc = crc32fast::hash(slice);
+                println!(
+                    "  {:>2}  {:<10} 0x{:08x} 0x{:08x} {:>7}K {:>5.1}%  0x{:08x}",
+                    i, e.name, e.offset, e.offset + e.size, e.size / 1024, pct, crc
+                );
+                cursor = cursor.max(e.offset + e.size);
+            }
+            println!("  Coverage: 0x00000000..0x{:08x} ({:.1} MiB, {} gaps)", cursor, cursor as f64 / (1024.0 * 1024.0), gap_count);
+        }
+        Commands::PackOta { input, output, name, dev_id } => {
+            let xip = std::fs::read(&input)?;
+            let ota_bytes = OtaImage::pack_xip(&xip, &name, dev_id)?;
+            let parsed = OtaImage::parse(ota_bytes.clone())?;
+            let (ok, checks) = parsed.verify();
+            if !ok {
+                let bad: Vec<_> = checks.into_iter().filter(|(_, p, _)| !p).map(|(n, _, d)| format!("{n}: {d}")).collect();
+                bail!("packed OTA failed self-verification: {}", bad.join("; "));
+            }
+            std::fs::write(&output, &ota_bytes)?;
+            println!("Packed {} ({} bytes, CRC-32=0x{:08x}, dev_id={dev_id}) -> {}", input.display(), ota_bytes.len(), parsed.header_crc, output.display());
+        }
+        Commands::PackNor { output, ota, captures } => {
+            let mut data = vec![0xffu8; flash::NOR_FLASH_SIZE];
+            let mut loaded = Vec::new();
+            for (name, off, fname) in [
+                ("fw0_para", 0x0000_1000u32, "part_2_fw0_para.bin"),
+                ("fw0_rec", 0x0000_4000, "part_3_fw0_rec.bin"),
+                ("fw0_sys", 0x0002_4000, "part_4_fw0_sys.bin"),
+                ("fw0_sdfs", 0x0023_4000, "part_5_fw0_sdfs.bin"),
+                ("nvram_fa1", 0x0023_e000, "part_6_nvram_fa1.bin"),
+                ("nvram_fa2", 0x0023_f000, "part_7_nvram_fa2.bin"),
+                ("nvram_us", 0x0024_1000, "part_8_nvram_us.bin"),
+                ("sdfs_k", 0x0024_3000, "part_20_sdfs_k.bin"),
+                ("res_a", 0x002c_3000, "part_10_res_a.bin"),
+                ("res_ext", 0x0055_0000, "part_11_res_ext.bin"),
+                ("font", 0x0058_0000, "part_12_font.bin"),
+                ("udisk", 0x0084_0000, "part_40_udisk.bin"),
+                ("user", 0x00b4_0000, "part_42_user.bin"),
+            ] {
+                if let Ok(b) = std::fs::read(captures.join(fname)) {
+                    let s = off as usize;
+                    let e = (s + b.len()).min(data.len());
+                    data[s..e].copy_from_slice(&b[..e - s]);
+                    loaded.push((name, off, e - s));
+                }
+            }
+            if let Some(ota_path) = ota {
+                let img = OtaImage::from_file(&ota_path)?;
+                let xip = img.zephyr_xip_bytes();
+                let s = flash::NOR_FW0_SYS_OFFSET as usize;
+                let e = (s + xip.len().min(0x0021_0000)).min(data.len());
+                data[s..e].copy_from_slice(&xip[..e - s]);
+                loaded.push(("fw0_sys(ota)", flash::NOR_FW0_SYS_OFFSET, e - s));
+            }
+            let nor = flash::NorFlashImage { data, loaded_parts: loaded };
+            nor.save_to_file(&output)?;
+            println!("Assembled 16 MiB NOR image ({} partitions) -> {}", nor.loaded_parts.len(), output.display());
         }
         Commands::Ui {
             ota: path,

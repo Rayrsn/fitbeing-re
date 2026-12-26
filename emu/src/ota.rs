@@ -155,6 +155,34 @@ impl OtaImage {
         &self.raw[ZEPHYR_XIP_FILE_OFFSET..]
     }
 
+    /// Packs a raw Actions XIP image (vector table at `+0x0200`) into a valid `.ota` container
+    /// with outer magic `0xdeeb_eefa`, inner Actions magic `0xa578_875a`, and IEEE CRC-32.
+    pub fn pack_xip(xip: &[u8], entry_name: &str, dev_id: u32) -> Result<Vec<u8>> {
+        if xip.len() < 0x240 {
+            bail!(
+                "XIP binary too small ({} bytes, need at least 0x240 with vector table at +0x200)",
+                xip.len()
+            );
+        }
+        let inner_len = 0x40 + xip.len(); // 0x2c..0x6c inner header + XIP payload
+        let total_len = ENTRY0_OFFSET + inner_len;
+        let mut raw = vec![0u8; total_len];
+        raw[0x00..0x04].copy_from_slice(&OTA_OUTER_MAGIC.to_le_bytes());
+        raw[0x08..0x0c].copy_from_slice(&(total_len as u32).to_le_bytes());
+        raw[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes()); // file_count
+        raw[0x10..0x14].copy_from_slice(&dev_id.to_le_bytes());
+        let name_b = entry_name.as_bytes();
+        let copy_n = name_b.len().min(15);
+        raw[0x14..0x14 + copy_n].copy_from_slice(&name_b[..copy_n]);
+        raw[0x24..0x28].copy_from_slice(&(ENTRY0_OFFSET as u32).to_le_bytes());
+        raw[0x28..0x2c].copy_from_slice(&(inner_len as u32).to_le_bytes());
+        raw[ENTRY0_OFFSET..ENTRY0_OFFSET + 4].copy_from_slice(&ACTIONS_INNER_MAGIC.to_le_bytes());
+        raw[ZEPHYR_XIP_FILE_OFFSET..].copy_from_slice(xip);
+        let crc = crc32fast::hash(&raw[ENTRY0_OFFSET..]);
+        raw[0x04..0x08].copy_from_slice(&crc.to_le_bytes());
+        Ok(raw)
+    }
+
     pub fn verify(&self) -> (bool, Vec<(&'static str, bool, String)>) {
         let mut checks = vec![
             (
@@ -186,5 +214,30 @@ impl OtaImage {
         checks.extend(self.vectors.validate());
         let all_ok = checks.iter().all(|(_, ok, _)| *ok);
         (all_ok, checks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_xip_round_trips_and_passes_verify() {
+        let mut xip = vec![0xffu8; 0x1000];
+        let vt = 0x200usize;
+        xip[vt..vt + 4].copy_from_slice(&0x2ff8_0000u32.to_le_bytes()); // SP
+        xip[vt + 4..vt + 8].copy_from_slice(&0x1000_0401u32.to_le_bytes()); // Reset
+        xip[vt + 8..vt + 12].copy_from_slice(&0x1000_0421u32.to_le_bytes()); // NMI
+        xip[vt + 12..vt + 16].copy_from_slice(&0x1000_0421u32.to_le_bytes()); // HardFault
+        xip[vt + 44..vt + 48].copy_from_slice(&0x1000_0421u32.to_le_bytes()); // SVCall
+        xip[vt + 56..vt + 60].copy_from_slice(&0x1000_0421u32.to_le_bytes()); // PendSV
+        xip[vt + 60..vt + 64].copy_from_slice(&0x1000_0421u32.to_le_bytes()); // SysTick
+
+        let ota_bytes = OtaImage::pack_xip(&xip, "custom_os.bin", EXPECTED_DEV_ID).expect("pack");
+        let parsed = OtaImage::parse(ota_bytes).expect("parse");
+        let (ok, checks) = parsed.verify();
+        assert!(ok, "packed OTA failed verify: {checks:?}");
+        assert_eq!(parsed.entry0_name, "custom_os.bin");
+        assert_eq!(parsed.zephyr_xip_bytes(), xip.as_slice());
     }
 }
