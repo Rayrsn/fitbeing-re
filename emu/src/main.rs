@@ -1,3 +1,4 @@
+mod ble_bridge;
 mod cpu;
 mod flash;
 mod gdb;

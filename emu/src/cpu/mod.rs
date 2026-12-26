@@ -7,9 +7,9 @@ mod profile;
 mod recomp;
 mod runner;
 
-pub use runner::{print_report, run_boot_with_fb, run_boot_with_nor_and_gdb, run_function};
+pub use runner::{print_report, run_boot_with_nor_and_gdb, run_function};
 #[cfg(test)]
-pub use runner::run_boot_with_options;
+pub use runner::{run_boot_with_fb, run_boot_with_options};
 
 use bus::SharedBus;
 use display::{composite_view_surfaces_rgba, decode_rgb565_to_rgba};
