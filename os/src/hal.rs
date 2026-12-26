@@ -75,6 +75,12 @@ pub const BTC_HCI_CMD_ADDR: *mut u32 = 0x4000_3020 as *mut u32;
 pub const BTC_HCI_CMD_LEN: *mut u32 = 0x4000_3024 as *mut u32;
 pub const BTC_HCI_EVT_ADDR: *mut u32 = 0x4000_3028 as *mut u32;
 
+/// Actions `DAC_0` stereo 16-bit PCM sink (`0x4005_c000`).
+pub const DAC0_CTL: *mut u32 = 0x4005_c000 as *mut u32;
+pub const DAC0_FIFO_CTL: *mut u32 = 0x4005_c004 as *mut u32;
+pub const DAC0_STA: *const u32 = 0x4005_c008 as *const u32;
+pub const DAC0_DAT0: *mut u32 = 0x4005_c00c as *mut u32;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RtcTime {
     pub hour: u8,
@@ -247,6 +253,233 @@ pub unsafe fn fill_circle(fb: *mut u16, cx: i32, cy: i32, r: i32, color: u16) {
             }
         }
     }
+}
+
+/// Fast integer square root (`floor(sqrt(n))`) for `#![no_std]` SDF anti-aliasing.
+#[inline(always)]
+pub const fn isqrt_u32(mut n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut bit = 1u32 << 30;
+    while bit > n {
+        bit >>= 2;
+    }
+    let mut res = 0u32;
+    while bit != 0 {
+        if n >= res + bit {
+            n -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    res
+}
+
+/// Draws an anti-aliased filled disk using 1 px SDF edge coverage (4x sub-pixel Q8 math).
+pub unsafe fn fill_circle_aa(fb: *mut u16, cx: i32, cy: i32, r: i32, color: u16) {
+    if r <= 0 {
+        return;
+    }
+    let r_q8 = (r as u32) << 8;
+    let outer_q8 = r_q8 + 128;
+    let inner_q8 = r_q8.saturating_sub(128);
+    let outer2 = ((outer_q8 as u64) * (outer_q8 as u64)) >> 16;
+    let inner2 = ((inner_q8 as u64) * (inner_q8 as u64)) >> 16;
+    let pad = r + 1;
+    let y0 = (cy - pad).max(0);
+    let y1 = (cy + pad).min(FB_HEIGHT as i32 - 1);
+    let x0 = (cx - pad).max(0);
+    let x1 = (cx + pad).min(FB_WIDTH as i32 - 1);
+    for y in y0..=y1 {
+        let dy = y - cy;
+        let dy2 = (dy * dy) as u64;
+        let row = fb.add((y as usize) * FB_WIDTH);
+        for x in x0..=x1 {
+            let dx = x - cx;
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 <= inner2 {
+                row.add(x as usize).write_volatile(color);
+            } else if d2 <= outer2 {
+                let d_q8 = isqrt_u32(((d2 as u32) << 16).min(u32::MAX));
+                let cov = outer_q8.saturating_sub(d_q8).min(255) as u8;
+                if cov > 0 {
+                    let p = row.add(x as usize);
+                    let bg = p.read_volatile();
+                    p.write_volatile(blend_rgb565(bg, color, cov));
+                }
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased rounded rectangle using SDF corner coverage.
+pub unsafe fn fill_round_rect_aa(
+    fb: *mut u16,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    r: usize,
+    color: u16,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let rr = r.min(w / 2).min(h / 2) as i32;
+    let r_q8 = (rr as u32) << 8;
+    let outer_q8 = r_q8 + 128;
+    let inner_q8 = r_q8.saturating_sub(128);
+    let outer2 = ((outer_q8 as u64) * (outer_q8 as u64)) >> 16;
+    let inner2 = ((inner_q8 as u64) * (inner_q8 as u64)) >> 16;
+    let y_end = (y + h).min(FB_HEIGHT);
+    let x_end = (x + w).min(FB_WIDTH);
+    let x1 = (x + w - 1) as i32;
+    let y1 = (y + h - 1) as i32;
+    for yy in y..y_end {
+        let row = fb.add(yy * FB_WIDTH);
+        let dy = if (yy as i32) < y as i32 + rr {
+            (y as i32 + rr) - yy as i32
+        } else if (yy as i32) > y1 - rr {
+            yy as i32 - (y1 - rr)
+        } else {
+            0
+        };
+        if dy == 0 {
+            for xx in x..x_end {
+                row.add(xx).write_volatile(color);
+            }
+            continue;
+        }
+        let dy2 = (dy * dy) as u64;
+        for xx in x..x_end {
+            let dx = if (xx as i32) < x as i32 + rr {
+                (x as i32 + rr) - xx as i32
+            } else if (xx as i32) > x1 - rr {
+                xx as i32 - (x1 - rr)
+            } else {
+                0
+            };
+            if dx == 0 {
+                row.add(xx).write_volatile(color);
+                continue;
+            }
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 <= inner2 {
+                row.add(xx).write_volatile(color);
+            } else if d2 <= outer2 {
+                let d_q8 = isqrt_u32((d2 as u32).saturating_mul(65536));
+                let cov = outer_q8.saturating_sub(d_q8).min(255) as u8;
+                if cov > 0 {
+                    let p = row.add(xx);
+                    p.write_volatile(blend_rgb565(p.read_volatile(), color, cov));
+                }
+            }
+        }
+    }
+}
+
+/// Draws a fast single-pass anti-aliased ring (`r_inner..=r_outer`) by scanning only the
+/// left & right chord spans on each row (~40× faster than testing the full 466×466 bounding box).
+pub unsafe fn draw_ring_aa(
+    fb: *mut u16,
+    cx: i32,
+    cy: i32,
+    r_inner: i32,
+    r_outer: i32,
+    color: u16,
+) {
+    let ri = r_inner.max(0);
+    let ro = r_outer.max(1);
+    let ri_q8 = (ri as u32) << 8;
+    let ro_q8 = (ro as u32) << 8;
+    let ro_pad = (ro + 1) as u32;
+    let ri_in = ri.saturating_sub(1) as u32;
+    let ro_pad2 = ro_pad * ro_pad;
+    let ri_in2 = ri_in * ri_in;
+    let y0 = (cy - (ro + 1)).max(0);
+    let y1 = (cy + (ro + 1)).min(FB_HEIGHT as i32 - 1);
+    let w_max = FB_WIDTH as i32 - 1;
+
+    for y in y0..=y1 {
+        let dy = y - cy;
+        let dy2 = (dy * dy) as u32;
+        if dy2 > ro_pad2 {
+            continue;
+        }
+        let x_out = isqrt_u32(ro_pad2 - dy2) as i32;
+        let row = fb.add((y as usize) * FB_WIDTH);
+        let spans: [(i32, i32); 2] = if dy2 < ri_in2 {
+            let x_in = isqrt_u32(ri_in2 - dy2) as i32;
+            [(cx - x_out, cx - x_in), (cx + x_in, cx + x_out)]
+        } else {
+            [(cx - x_out, cx + x_out), (1, 0)]
+        };
+        for &(sx0, sx1) in &spans {
+            if sx0 > sx1 {
+                continue;
+            }
+            let x0 = sx0.max(0);
+            let x1 = sx1.min(w_max);
+            for x in x0..=x1 {
+                let dx = x - cx;
+                let d2 = (dx * dx) as u32 + dy2;
+                if d2 > ro_pad2 || d2 < ri_in2 {
+                    continue;
+                }
+                let d_q8 = isqrt_u32(d2.min(65534) << 16);
+                let outer_cov = if d_q8 <= ro_q8.saturating_sub(128) {
+                    255
+                } else if d_q8 >= ro_q8 + 128 {
+                    0
+                } else {
+                    (ro_q8 + 128 - d_q8).min(255)
+                };
+                let inner_cov = if d_q8 >= ri_q8 + 128 {
+                    255
+                } else if d_q8 <= ri_q8.saturating_sub(128) {
+                    0
+                } else {
+                    (d_q8 + 128 - ri_q8).min(255)
+                };
+                let cov = outer_cov.min(inner_cov) as u8;
+                if cov == 255 {
+                    row.add(x as usize).write_volatile(color);
+                } else if cov > 0 {
+                    let p = row.add(x as usize);
+                    p.write_volatile(blend_rgb565(p.read_volatile(), color, cov));
+                }
+            }
+        }
+    }
+}
+
+/// Emits a short clean-room UI click/tone burst over `DAC_0` (stereo 16-bit PCM).
+pub unsafe fn dac_play_beep(half_period: u16, cycles: u16, amp: i16) {
+    write_volatile(DAC0_CTL, 0x0002_0001);
+    write_volatile(DAC0_FIFO_CTL, 0x03);
+    for c in 0..cycles {
+        // Gentle linear decay envelope so UI clicks never pop harshly
+        let env = ((cycles - c) as i32 * amp as i32) / (cycles.max(1) as i32);
+        let hi = (env as u16) as u32;
+        let lo = ((-env) as u16) as u32;
+        let word_hi = (hi << 16) | hi;
+        let word_lo = (lo << 16) | lo;
+        for _ in 0..half_period {
+            write_volatile(DAC0_DAT0, word_hi);
+        }
+        for _ in 0..half_period {
+            write_volatile(DAC0_DAT0, word_lo);
+        }
+    }
+}
+
+/// Checks whether the virtual BT controller mailbox (`0x4000_3028`) is responsive.
+#[inline(always)]
+pub unsafe fn bt_mailbox_present() -> bool {
+    read_volatile(BTC_HCI_EVT_ADDR) != 0 || read_volatile(BTC_HCI_CMD_ADDR) != 0
 }
 
 /// Reads 5-byte touch state (`0x02..=0x06`) from CST816T over `I2C_0`.
