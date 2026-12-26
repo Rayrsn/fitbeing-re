@@ -183,7 +183,6 @@ impl MmioState {
 
     /// Drains `dac_pcm_ring` into a standard 44-byte RIFF/WAVE 16-bit stereo PCM buffer
     /// (low 16 bits = left sample, high 16 bits = right sample).
-    #[allow(dead_code)]
     pub fn drain_dac_pcm_wav_bytes(&mut self, sample_rate: u32) -> Vec<u8> {
         let frames = self.dac_pcm_ring.len();
         let data_bytes = (frames * 4) as u32;

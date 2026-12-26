@@ -49,6 +49,12 @@ enum Commands {
         /// Optional local TCP port for GDB RSP debugging (`target remote 127.0.0.1:<port>`)
         #[arg(long)]
         gdb: Option<u16>,
+        /// Optional path to export captured `DAC_0` PCM16 audio as a stereo RIFF/WAVE file
+        #[arg(long)]
+        audio_wav: Option<PathBuf>,
+        /// Sample rate in Hz for `--audio-wav`
+        #[arg(long, default_value_t = 16_000)]
+        audio_rate: u32,
     },
     /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
     Call {
@@ -266,6 +272,8 @@ fn main() -> Result<()> {
             skip_oobe,
             nor,
             gdb,
+            audio_wav,
+            audio_rate,
         } => {
             let img = OtaImage::from_file(&path)?;
             let (ok, _) = img.verify();
@@ -277,7 +285,8 @@ fn main() -> Result<()> {
                 "  Handing off to Reset_Handler @ 0x{:08x} (SP=0x{:08x}, max_steps={max_steps}, skip_oobe={skip_oobe})",
                 img.vectors.reset_handler, img.vectors.initial_sp
             );
-            let (report, fb_rgba) = cpu::run_boot_with_nor_and_gdb(
+            let wav_opt = audio_wav.as_deref().map(|p| (p, audio_rate));
+            let (report, fb_rgba) = cpu::run_boot_with_options_full(
                 &img,
                 max_steps,
                 dump_fb.is_some(),
@@ -285,8 +294,16 @@ fn main() -> Result<()> {
                 None,
                 nor.as_deref(),
                 gdb,
+                wav_opt,
             )?;
             cpu::print_report(&report);
+            if let Some(wav_path) = audio_wav {
+                if wav_path.exists() {
+                    println!("  Saved DAC_0 audio WAV ({audio_rate} Hz): {}", wav_path.display());
+                } else {
+                    println!("  No DAC_0 PCM audio samples captured.");
+                }
+            }
             if let Some(out_path) = dump_fb {
                 if let Some(rgba) = fb_rgba {
                     let img_buf: image::RgbaImage = image::RgbaImage::from_raw(466, 466, rgba)

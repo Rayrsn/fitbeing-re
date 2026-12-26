@@ -8,7 +8,7 @@ mod recomp;
 mod runner;
 mod vglite;
 
-pub use runner::{print_report, run_boot_with_nor_and_gdb, run_function};
+pub use runner::{print_report, run_boot_with_options_full, run_function};
 #[cfg(test)]
 pub use runner::{run_boot_with_fb, run_boot_with_options};
 

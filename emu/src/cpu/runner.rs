@@ -334,8 +334,22 @@ pub fn run_boot_with_nor_and_gdb(
     nor_path: Option<&std::path::Path>,
     gdb_port: Option<u16>,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
+    run_boot_with_options_full(ota, max_steps, capture_fb, skip_oobe, rtc_override, nor_path, gdb_port, None)
+}
+
+pub fn run_boot_with_options_full(
+    ota: &OtaImage,
+    max_steps: usize,
+    capture_fb: bool,
+    skip_oobe: bool,
+    rtc_override: Option<chrono::NaiveDateTime>,
+    nor_path: Option<&std::path::Path>,
+    gdb_port: Option<u16>,
+    audio_wav: Option<(&std::path::Path, u32)>,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
     let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn_with_nor(ota, nor_path)?;
     let nor_persist = Rc::clone(&nor);
+    let mmio_audio = Rc::clone(&mmio);
     mmio.borrow_mut().rtc_override = rtc_override;
     uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
         .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
@@ -351,6 +365,13 @@ pub fn run_boot_with_nor_and_gdb(
     if let Some(path) = nor_path {
         if let Some(ref img) = *nor_persist.borrow() {
             img.save_to_file(path)?;
+        }
+    }
+    if let Some((wav_path, sample_rate)) = audio_wav {
+        let mut mm = mmio_audio.borrow_mut();
+        if !mm.dac_pcm_ring.is_empty() {
+            let wav = mm.drain_dac_pcm_wav_bytes(sample_rate);
+            std::fs::write(wav_path, wav)?;
         }
     }
     Ok(res)
