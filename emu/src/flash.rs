@@ -195,6 +195,42 @@ impl NorFlashImage {
 }
 
 #[derive(Debug, Clone)]
+pub struct SdfsEntry {
+    pub name: String,
+    pub offset: u32,
+    pub size: u32,
+    pub checksum: u32,
+}
+
+/// Parses an Actions `sdfs.bin` filesystem partition (e.g. `fw0_sdfs`, `sdfs_k`).
+pub fn parse_sdfs(data: &[u8]) -> Option<Vec<SdfsEntry>> {
+    if data.len() < 0x20 || &data[0..8] != b"sdfs.bin" {
+        return None;
+    }
+    let count = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    if count > 4096 || 0x20 + count * 0x20 > data.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 0x20 + i * 0x20;
+        let e = &data[off..off + 0x20];
+        let name_end = e[..12].iter().position(|&b| b == 0).unwrap_or(12);
+        let name = String::from_utf8_lossy(&e[..name_end]).into_owned();
+        let offset = u32::from_le_bytes(e[12..16].try_into().unwrap());
+        let size = u32::from_le_bytes(e[16..20].try_into().unwrap());
+        let checksum = u32::from_le_bytes(e[28..32].try_into().unwrap());
+        out.push(SdfsEntry {
+            name,
+            offset,
+            size,
+            checksum,
+        });
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
 pub struct AcptEntry {
     pub name: String,
     pub part_type: u8,
@@ -364,6 +400,39 @@ mod tests {
             assert_eq!(rent[5].offset, 0x0002_4000);
             assert_eq!(rent[15].name, "user");
             assert_eq!(rent[15].offset + rent[15].size, 0x0100_0000);
+        }
+    }
+
+    #[test]
+    fn parse_sdfs_reads_synthetic_and_real_dumps() {
+        let mut buf = vec![0u8; 0x100];
+        buf[0..8].copy_from_slice(b"sdfs.bin");
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x20..0x28].copy_from_slice(b"test.txt");
+        buf[0x2c..0x30].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x30..0x34].copy_from_slice(&5u32.to_le_bytes());
+        buf[0x3c..0x40].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        buf[0x40..0x45].copy_from_slice(b"hello");
+        let entries = parse_sdfs(&buf).expect("parse synthetic sdfs");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "test.txt");
+        assert_eq!(entries[0].offset, 0x40);
+        assert_eq!(entries[0].size, 5);
+        assert_eq!(entries[0].checksum, 0x1234_5678);
+
+        let fw_sdfs = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_5_fw0_sdfs.bin"));
+        if fw_sdfs.exists() {
+            let b = fs::read(fw_sdfs).unwrap();
+            let ents = parse_sdfs(&b).expect("parse real fw0_sdfs");
+            assert_eq!(ents.len(), 9);
+            assert!(ents.iter().any(|e| e.name == "bt_rf.bin"));
+        }
+        let sdfs_k = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_20_sdfs_k.bin"));
+        if sdfs_k.exists() {
+            let b = fs::read(sdfs_k).unwrap();
+            let ents = parse_sdfs(&b).expect("parse real sdfs_k");
+            assert_eq!(ents.len(), 20);
+            assert!(ents.iter().any(|e| e.name == "logo.res"));
         }
     }
 }

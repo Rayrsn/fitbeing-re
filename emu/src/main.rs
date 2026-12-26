@@ -130,6 +130,18 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// List files inside an Actions `sdfs.bin` partition dump (`fw0_sdfs`, `sdfs_k`, etc.)
+    SdfsLs {
+        /// Path to the SDFS partition binary
+        path: PathBuf,
+    },
+    /// Extract all files from an Actions `sdfs.bin` partition dump into a directory
+    SdfsExtract {
+        /// Path to the SDFS partition binary
+        path: PathBuf,
+        /// Output directory
+        out_dir: PathBuf,
+    },
     /// Launch the native desktop GUI showing the virtual watch booting
     Ui {
         /// Path to .ota firmware image
@@ -443,6 +455,32 @@ fn main() -> Result<()> {
                 crc32fast::hash(&nor.data[entry.offset as usize..(entry.offset + entry.size) as usize]),
                 dst.display()
             );
+        }
+        Commands::SdfsLs { path } => {
+            let data = std::fs::read(&path)?;
+            let entries = flash::parse_sdfs(&data)
+                .ok_or_else(|| anyhow::anyhow!("{} is not a valid Actions sdfs.bin image", path.display()))?;
+            println!("=== {} ({} files) ===", path.display(), entries.len());
+            println!("  {:>2}  {:<14} {:>10} {:>8}  {}", "#", "Name", "Offset", "Size", "Checksum");
+            for (i, e) in entries.iter().enumerate() {
+                println!("  {:>2}  {:<14} 0x{:08x} {:>8}  0x{:08x}", i, e.name, e.offset, e.size, e.checksum);
+            }
+        }
+        Commands::SdfsExtract { path, out_dir } => {
+            let data = std::fs::read(&path)?;
+            let entries = flash::parse_sdfs(&data)
+                .ok_or_else(|| anyhow::anyhow!("{} is not a valid Actions sdfs.bin image", path.display()))?;
+            std::fs::create_dir_all(&out_dir)?;
+            let mut extracted = 0usize;
+            for e in &entries {
+                let s = e.offset as usize;
+                let end = (s + e.size as usize).min(data.len());
+                if s <= end && !e.name.contains('/') && !e.name.contains("..") {
+                    std::fs::write(out_dir.join(&e.name), &data[s..end])?;
+                    extracted += 1;
+                }
+            }
+            println!("Extracted {extracted} files from {} -> {}", path.display(), out_dir.display());
         }
         Commands::Ui {
             ota: path,
