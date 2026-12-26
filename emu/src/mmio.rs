@@ -42,6 +42,8 @@ pub struct MmioState {
     pub touch_pressed: bool,
     pub sdma2_trigger: Option<(u32, u32, u32, u32)>,
     pub de_wb_trigger: Option<(u64, u32, u32, u32, u32, u32)>,
+    /// ATS3085S DE path/writeback fill trigger (`0x4006_c400` bit 31): `(dst, stride, size, rgb565)`.
+    pub de_fill_trigger: Option<(u64, u32, u32, u32)>,
     pub vtor: u64,
     pub nvic_iser0: u32,
     pub nvic_iser1: u32,
@@ -424,6 +426,19 @@ impl MmioState {
             self.vglite_submits += 1;
             let cur = self.regs.get(&0x4007_0010).copied().unwrap_or(0);
             self.regs.insert(0x4007_0010, cur | 0x01);
+        } else if addr == 0x4006_c400 && (value & 0x8000_0000) != 0 {
+            // Actions DE PATH_FILL / WB_FILL (cmd type 7, used when dst/stride isn't 4-byte aligned
+            // or width is odd — e.g. 429px/439px notification scroll bands and 400px card bodies).
+            let dst_addr = self.regs.get(&0x4006_c410).copied().unwrap_or(0);
+            let dst_stride = self.regs.get(&0x4006_c414).copied().unwrap_or(0) as u32;
+            let size = self.regs.get(&0x4006_c404).copied().unwrap_or(0) as u32;
+            let color = self.regs.get(&0x4006_c438).copied().unwrap_or(0) as u32;
+            if dst_addr != 0 && size != 0 {
+                self.de_fill_trigger = Some((dst_addr, dst_stride, size, color));
+            }
+            // Clear start bit (bit 31) and raise completion/status bit 7 (W1C via 0x80) + IRQ 49.
+            self.regs.insert(0x4006_c400, (value & !0x8000_0000) | 0x80);
+            self.de_irq_pending = true;
         } else if addr == 0x4006_c01c && (value & 1) != 0 {
             // Actions DE (0x4006_c000) enable/start writeback
             let wb_addr = self.regs.get(&0x4006_c31c).copied().unwrap_or(0);

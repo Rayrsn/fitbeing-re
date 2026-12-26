@@ -48,6 +48,16 @@ Full chronicle: [docs/STORY.md](../docs/STORY.md).
   - Writing formatted bytes into `ctx->cur` (detecting `snprintf_out` by opcode signature, preserving trailing newlines, and honoring zero-pad/width) immediately fixed **`sport_list_view`** labels (`Outdoor Running`, `Outdoor Walking`, `Trail Running`, `0 → 5,486` white pixels) and loaded the user's real active custom watchface **`Krono_PipBoy3000_01`** from dumped NOR flash (`01:25`, `SAT 26`, `100% HP`, sweeping green radar hand).
 - **Real App List via Crown (`open_app_list`, `0x100d_2100`):**
   - Calls `0x100b_ffe0` (`get_applist_mode()`) and `0x100c_efe6(vid, 0x101b_4c44)` with `vid = 0xd0` (`apps_waterfall_view`) when mode `0` or `0x86` (`apps_view`) otherwise — using the real presenter `0x101b_4c44` eliminated the earlier 592 B `ui_service` stack overflow! Verified rendering `Activity`, `Workout`, and `Workout Records` with Q12 squircle icons.
-- **Notification detail card & `SDMA2` hardening:**
-  - Reproduced Image 1's black middle band (`y=145..298`, 154 px between the two 48 px `#181818` rounded caps drawn row-by-row by `l2=0x3c3a_552c`, `def=0x00181818`); `MEM_WRITE`, `DE`, `SDMA2`, and `VGLite` traces showed zero writes of `#181818` to `y=145..298`.
-  - Fixed `execute_sdma2` to copy 2D rows bottom-to-top when `dst_cpu > src_cpu` (overlap-safe) and fill solid rectangles with the full 32-bit pattern at `0x4007_8d00` rather than only byte 0.
+- **Notification detail card & fast-scroll tearing — root cause: DE `PATH_FILL` (`0x4006_c400`):**
+  - Disassembling `de_fill` (`0x101f_683e`–`0x101f_68bc` in `v1.0.6`) showed two paths for `HAL_PIXEL_FORMAT_RGB565` (`0x20`): when `dst`, `stride`, and even `w >= 4` are 4-byte aligned it uses `DE_CTL` bit 5 (`color_fill`); otherwise (odd `w` like `429`/`439` px during notification scroll, or 2-byte-aligned card body addresses like `0x2ff9_adae`) it submits **`cmd->type = 7` (`PATH_FILL` / `WB_FILL`)** via:
+    - `0x4006_c410` = `dst_addr`
+    - `0x4006_c414` = `dst_stride` (bytes)
+    - `0x4006_c438` = RGB565 LE fill color (`0x0000` black clear, `0x18c3` `#181818` card body, `0x2061` dark-red alert card)
+    - `0x4006_c404` = `(h << 16) | w` (1-based exact pixel dimensions)
+    - `0x4006_c400` = `0x8003_0010` (bit 31 = START; status bit 7 = W1C `0x80`, raises DE IRQ 49)
+  - Emulating `0x4006_c400` (`execute_de_fill` in `emu/src/cpu/display.rs`, `de_fill_trigger` in `emu/src/mmio.rs`, flushed ahead of `de_wb_trigger` and `sdma2_trigger` with `de_irq_pending` prioritized over `sdma2_irq_pending` in `emu/src/cpu/hooks.rs`) simultaneously fixed:
+    1. **Notification detail card black middle band (`y=145..298`)** — now solidly filled `#181818` (`detail_band_gray = 31,685` px).
+    2. **Fast-scroll diagonal tearing & ghost cards** — previously `0x2ff8_8000` was never cleared between alternating `429 px` (`st=858`) and `439 px` (`st=878`) scroll bands, causing `-10 px/row` diagonal streaks and overlapping stale cards; now `gutter_nonblack = 0` and both scroll frames are pixel-clean.
+    3. **Workout pill card backgrounds** in `sport_list_view` (`03_red_btn_workouts.png`).
+  - Added regression test `real_firmware_de_fill_renders_notification_cards_without_tearing` (**36/36 tests passing**, 2 ignored).
+  - Also fixed `execute_sdma2` to copy 2D rows bottom-to-top when `dst_cpu > src_cpu` (overlap-safe) and fill solid rectangles with the full 32-bit pattern at `0x4007_8d00` rather than only byte 0.

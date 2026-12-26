@@ -56,6 +56,30 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
     }
 }
 
+pub(super) fn execute_de_fill(
+    uc: &mut Unicorn<()>,
+    dst_addr: u64,
+    dst_stride: u32,
+    size: u32,
+    color: u32,
+) {
+    let w = (size & 0xffff) as usize;
+    let h = ((size >> 16) & 0xffff) as usize;
+    let stride = if dst_stride == 0 { w * 2 } else { dst_stride as usize };
+    if dst_addr == 0 || w == 0 || h == 0 || w > 466 || h > 466 {
+        return;
+    }
+    let px = (color as u16).to_le_bytes();
+    let mut row = vec![0u8; w * 2];
+    for c in row.chunks_exact_mut(2) {
+        c.copy_from_slice(&px);
+    }
+    let dst = dma_to_cpu_addr(dst_addr as u32);
+    for y in 0..h {
+        let _ = uc.mem_write(dst + (y * stride) as u64, &row);
+    }
+}
+
 pub(super) fn composite_de_frame(
     uc: &mut Unicorn<()>,
     mm: &MmioState,

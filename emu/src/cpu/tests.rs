@@ -984,6 +984,111 @@ use super::*;
     }
 
     #[test]
+    fn real_firmware_de_fill_renders_notification_cards_without_tearing() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start = s.idle_wfi_hits;
+            let mut last = start;
+            for _ in 0..(ms * 10 + 500) {
+                if s.idle_wfi_hits >= start + ms || s.stop_reason.is_some() {
+                    break;
+                }
+                let _ = s.step_n(200_000);
+                if s.idle_wfi_hits >= last + 16 {
+                    last = s.idle_wfi_hits;
+                    let _ = s.tick_ui_vsync();
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+        run_ms(&mut s, 600);
+        // Open notification shade (view 67).
+        s.inject_touch_and_pump(233, 15, false);
+        s.inject_touch_and_pump(233, 15, true);
+        for y in (40u16..=400).step_by(40) {
+            run_ms(&mut s, 20);
+            s.inject_touch_and_pump(233, y, true);
+        }
+        s.inject_touch_and_pump(233, 400, false);
+        run_ms(&mut s, 500);
+
+        // Drag notification list down and back up (triggers 429px/439px DE PATH_FILL 0x4006_c400).
+        s.inject_touch_and_pump(233, 180, false);
+        s.inject_touch_and_pump(233, 180, true);
+        for step in 0..8u16 {
+            run_ms(&mut s, 20);
+            s.inject_touch_and_pump(233, 180 + step * 18, true);
+        }
+        for step in 0..10u16 {
+            run_ms(&mut s, 20);
+            s.inject_touch_and_pump(233, 324u16.saturating_sub(step * 18), true);
+        }
+        let rgba = s.read_framebuffer_rgba(466, 466).expect("notif fb");
+        // Verify the central card area contains solid #181818-ish card body pixels (filled via 0x4006_c400),
+        // rather than black bands or torn diagonal streaks.
+        let card_gray = (180..290)
+            .flat_map(|y| (80..360).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                (14..40).contains(&r) && (14..40).contains(&g) && (14..40).contains(&b)
+            })
+            .count();
+        assert!(
+            card_gray > 12_000,
+            "expected solid filled notification card body (0x4006_c400), got {card_gray} px"
+        );
+        // Verify the left gutter outside the card stays cleanly cleared black (no 429/439px bleed).
+        let gutter_nonblack = (180..290)
+            .flat_map(|y| (4..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                rgba[i] > 16 || rgba[i + 1] > 16 || rgba[i + 2] > 16
+            })
+            .count();
+        assert_eq!(
+            gutter_nonblack, 0,
+            "expected cleanly cleared left gutter outside notification card, got {gutter_nonblack} stale px"
+        );
+        // Release drag, settle, and tap the WhatsApp card to open message_info_view (Image 1 fix).
+        s.inject_touch_and_pump(233, 144, false);
+        run_ms(&mut s, 300);
+        s.inject_touch_and_pump(233, 140, false);
+        s.inject_touch_and_pump(233, 140, true);
+        run_ms(&mut s, 30);
+        s.inject_touch_and_pump(233, 140, false);
+        run_ms(&mut s, 400);
+        let detail = s.read_framebuffer_rgba(466, 466).expect("detail fb");
+        let detail_band_gray = (150..290)
+            .flat_map(|y| (100..360).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                let (r, g, b) = (detail[i], detail[i + 1], detail[i + 2]);
+                (14..40).contains(&r) && (14..40).contains(&g) && (14..40).contains(&b)
+            })
+            .count();
+        assert!(
+            detail_band_gray > 20_000,
+            "expected filled detail card middle band (y=150..290), got {detail_band_gray} px"
+        );
+    }
+
+    #[test]
     fn real_firmware_crown_opens_apps_waterfall_view() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),

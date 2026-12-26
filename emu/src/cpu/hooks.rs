@@ -1,4 +1,4 @@
-use super::display::{composite_de_frame, dma_to_cpu_addr, execute_sdma2};
+use super::display::{composite_de_frame, dma_to_cpu_addr, execute_de_fill, execute_sdma2};
 use super::exc::in_it_block;
 use super::{HookState, CPU_SPIN_THRESHOLD, MMIO_POLL_THRESHOLD};
 use crate::flash::NorFlashImage;
@@ -190,11 +190,45 @@ pub(super) fn attach_code_hook(
                 return;
             }
         }
+        if !st.in_handler && !in_it_block(uc) && mmio.borrow().de_irq_pending {
+            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
+            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
+            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
+            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                let (fill_trig, wb_trig) = {
+                    let mut mm = mmio.borrow_mut();
+                    mm.de_irq_pending = false;
+                    (mm.de_fill_trigger.take(), mm.de_wb_trigger.take())
+                };
+                if let Some((dst_addr, dst_stride, size, color)) = fill_trig {
+                    execute_de_fill(uc, dst_addr, dst_stride, size, color);
+                }
+                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = wb_trig {
+                    let mm = mmio.borrow();
+                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
+                }
+                st.pending_exception = Some(65); // IRQ 49 (de_acts)
+                let _ = uc.emu_stop();
+                return;
+            }
+        }
         if !st.in_handler && !in_it_block(uc) && mmio.borrow().sdma2_irq_pending {
             let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
             let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
             let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
             if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
+                // Flush any queued DE fill/writeback before SDMA2 reads the same SRAM band.
+                let (fill_trig, de_trig) = {
+                    let mut mm = mmio.borrow_mut();
+                    (mm.de_fill_trigger.take(), mm.de_wb_trigger.take())
+                };
+                if let Some((dst_addr, dst_stride, size, color)) = fill_trig {
+                    execute_de_fill(uc, dst_addr, dst_stride, size, color);
+                }
+                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = de_trig {
+                    let mm = mmio.borrow();
+                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
+                }
                 let trig = {
                     let mut mm = mmio.borrow_mut();
                     mm.sdma2_irq_pending = false;
@@ -233,25 +267,6 @@ pub(super) fn attach_code_hook(
                     }
                 }
                 st.pending_exception = Some(55); // IRQ 39 (dma2d_lite_acts / SDMA ch2)
-                let _ = uc.emu_stop();
-                return;
-            }
-        }
-        if !st.in_handler && !in_it_block(uc) && mmio.borrow().de_irq_pending {
-            let ctrl = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0);
-            let primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
-            let basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
-            if (ctrl & 2) != 0 && primask == 0 && basepri == 0 {
-                let trig = {
-                    let mut mm = mmio.borrow_mut();
-                    mm.de_irq_pending = false;
-                    mm.de_wb_trigger.take()
-                };
-                if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) = trig {
-                    let mm = mmio.borrow();
-                    composite_de_frame(uc, &mm, wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl);
-                }
-                st.pending_exception = Some(65); // IRQ 49 (de_acts)
                 let _ = uc.emu_stop();
                 return;
             }
