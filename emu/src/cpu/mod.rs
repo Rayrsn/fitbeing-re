@@ -971,8 +971,11 @@ impl EmulatorSession {
                 let primask = self.uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0);
                 let basepri = self.uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0);
                 let timer_enabled = (self.mmio.borrow().nvic_iser0 & (1 << 2)) != 0;
-                if was_wfi && !in_handler && timer_enabled {
+                let gpio_irq_pending = self.mmio.borrow().gpio_irq_pending;
+                if was_wfi && !in_handler && (timer_enabled || gpio_irq_pending) {
+                    let is_custom_os = self.hook_state.borrow().profile.sw_memcpy_addr.is_none();
                     let display_ready = self.boot_stage == BootStage::DisplayReady
+                        || (is_custom_os && self.mmio.borrow().psram_fb_addr.is_some())
                         || self
                             .hook_state
                             .borrow()
@@ -980,7 +983,11 @@ impl EmulatorSession {
                             .iter()
                             .any(|l| l.contains("[GPU] power on"));
                     if display_ready {
+                        if is_custom_os && self.boot_stage != BootStage::DisplayReady {
+                            self.boot_stage = BootStage::DisplayReady;
+                        }
                         self.idle_wfi_hits += 1;
+                        self.hook_state.borrow_mut().pc_hits.clear();
                         let fire_te = self.idle_wfi_hits % 16 == 0
                             && (self.mmio.borrow().nvic_iser1 & (1 << (43 - 32))) != 0;
                         let vtor = {
@@ -2166,6 +2173,10 @@ impl EmulatorSession {
     }
 
     /// Total estimated instructions executed including synchronous `call_thumb_fn` calls.
+    pub fn is_custom_os(&self) -> bool {
+        self.hook_state.borrow().profile.sw_memcpy_addr.is_none()
+    }
+
     pub fn hook_total_steps(&self) -> usize {
         self.hook_state.borrow().total_steps
     }

@@ -443,9 +443,12 @@ fn worker_loop(
 
         let (_fb_addr, fb_frame) = session.fb_info();
         let did_work = if session.running && session.stop_reason.is_none() {
-            if session.boot_stage != BootStage::DisplayReady
-                || (prefer_real_fb && fb_frame < 8 && session.total_steps < 200_000_000)
-            {
+            let need_boot_burst = session.boot_stage != BootStage::DisplayReady
+                || (!session.is_custom_os()
+                    && prefer_real_fb
+                    && fb_frame < 8
+                    && session.total_steps < 200_000_000);
+            if need_boot_burst {
                 let burst_start = Instant::now();
                 while burst_start.elapsed() < Duration::from_millis(25)
                     && session.stop_reason.is_none()

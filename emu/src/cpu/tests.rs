@@ -2329,3 +2329,56 @@ use super::*;
             assert!(s.stop_reason.is_none(), "faulted after pump at iter {i}: {:?}", s.stop_reason);
         }
     }
+
+    #[test]
+    fn custom_os_survives_wfi_idle_and_handles_touch_irq() {
+        let ota_path = Path::new("/tmp/opencode/krono_os.ota");
+        if !ota_path.is_file() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load krono_os.ota");
+        let mut s = EmulatorSession::new_with_nor(ota, None).expect("session");
+        s.running = true;
+        // Boot until watchface renders and enters calm WFI idle.
+        for _ in 0..80 {
+            let _ = s.step_n(200_000);
+            if s.boot_stage == BootStage::DisplayReady && s.idle_wfi_hits >= 2 {
+                break;
+            }
+        }
+        assert_eq!(s.stop_reason, None, "unexpected halt during boot: {:?}", s.stop_reason);
+        assert_eq!(s.boot_stage, BootStage::DisplayReady);
+        let fb_watch = s.read_framebuffer_rgba(466, 466).expect("watchface fb");
+
+        // Run well past the old 5,008-hit false-positive MMIO polling threshold!
+        let w0 = s.idle_wfi_hits;
+        for _ in 0..800 {
+            let _ = s.step_n(60_000);
+            assert_eq!(s.stop_reason, None, "false-positive halt @ wfi={}: {:?}", s.idle_wfi_hits, s.stop_reason);
+            if s.idle_wfi_hits >= w0 + 700 {
+                break;
+            }
+        }
+        assert!(s.idle_wfi_hits >= w0 + 700);
+
+        // Tap the SETTINGS button @ (233, 376) through real GPIOB31 + I2C0 CST816T IRQ.
+        let seq_before = s.fb_info().1;
+        s.trigger_touch_irq(233, 376, true);
+        for _ in 0..40 {
+            let _ = s.step_n(250_000);
+            if s.fb_info().1 > seq_before {
+                break;
+            }
+        }
+        assert_eq!(s.stop_reason, None);
+        assert!(s.fb_info().1 > seq_before, "expected SETTINGS tap to trigger redraw");
+        let fb_settings = s.read_framebuffer_rgba(466, 466).expect("settings fb");
+        let img = image::RgbaImage::from_raw(466, 466, fb_settings.clone()).unwrap();
+        let _ = img.save("/tmp/opencode/krono_os_settings.png");
+        let diff = fb_watch
+            .chunks_exact(4)
+            .zip(fb_settings.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff > 5_000, "expected Settings screen redraw, got diff={diff}");
+    }
