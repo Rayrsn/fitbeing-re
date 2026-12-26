@@ -101,6 +101,17 @@ impl NorFlashImage {
         }
     }
 
+    /// NOR-accurate write: bits can only transition `1 -> 0` (must `erase` to restore `1`s).
+    pub fn program_nor(&mut self, addr: u32, bytes: &[u8]) {
+        let start = addr as usize;
+        if start < self.data.len() {
+            let copy_len = bytes.len().min(self.data.len() - start);
+            for (dst, &src) in self.data[start..start + copy_len].iter_mut().zip(&bytes[..copy_len]) {
+                *dst &= src;
+            }
+        }
+    }
+
     pub fn erase(&mut self, addr: u32, len: usize) {
         let start = addr as usize;
         if start < self.data.len() {
@@ -108,6 +119,91 @@ impl NorFlashImage {
             self.data[start..end].fill(0xff);
         }
     }
+
+    /// Loads a flat 16 MiB (or smaller) SPI NOR image file from disk.
+    pub fn from_image_file(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        let mut data = vec![0xffu8; NOR_FLASH_SIZE];
+        let copy_len = bytes.len().min(NOR_FLASH_SIZE);
+        data[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        Some(Self {
+            data,
+            loaded_parts: vec![("image", 0, copy_len)],
+        })
+    }
+
+    /// Persists the full SPI NOR buffer to disk.
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, &self.data)
+    }
+
+    /// Parses the Actions `ACPT` partition table stored at `fw0_para` (`0x0000_1000`).
+    ///
+    /// Header (16 bytes): `magic="ACPT"`, `version: u16`, `table_size: u16`,
+    /// `count: u16`, `entry_size: u16` (0x18 = 24 bytes), `reserved: u32`.
+    /// Entry (24 bytes): `name[8], type: u8, file_id: u8, mirror_id: u8, flag: u8,
+    /// offset: u32, size: u32, entry_offs: u32`.
+    pub fn parse_acpt_table(&self) -> Vec<AcptEntry> {
+        let base = NOR_FW0_PARA_OFFSET as usize;
+        if base + 0x10 > self.data.len() || &self.data[base..base + 4] != b"ACPT" {
+            return Vec::new();
+        }
+        let count = u16::from_le_bytes(self.data[base + 8..base + 10].try_into().unwrap()) as usize;
+        let entry_sz = u16::from_le_bytes(self.data[base + 10..base + 12].try_into().unwrap()) as usize;
+        let stride = if entry_sz >= 24 && entry_sz <= 64 { entry_sz } else { 0x18 };
+        let max_entries = if count == 0 { 24 } else { count.min(48) };
+        let mut out = Vec::new();
+        for i in 0..max_entries {
+            let off = base + 0x10 + i * stride;
+            if off + 24 > self.data.len() {
+                break;
+            }
+            let e = &self.data[off..off + 24];
+            if e[..4] == [0; 4] || e[..4] == [0xff; 4] {
+                break;
+            }
+            let name_end = e[..8].iter().position(|&b| b == 0).unwrap_or(8);
+            let name = String::from_utf8_lossy(&e[..name_end]).into_owned();
+            let part_type = e[8];
+            let file_id = e[9];
+            let mirror_id = e[10];
+            let flag = e[11];
+            let offset = u32::from_le_bytes(e[12..16].try_into().unwrap());
+            let size = u32::from_le_bytes(e[16..20].try_into().unwrap());
+            let entry_offs = u32::from_le_bytes(e[20..24].try_into().unwrap());
+            if size == 0 && offset == 0 {
+                continue;
+            }
+            out.push(AcptEntry {
+                name,
+                part_type,
+                file_id,
+                mirror_id,
+                flag,
+                offset,
+                size,
+                entry_offs,
+            });
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AcptEntry {
+    pub name: String,
+    pub part_type: u8,
+    pub file_id: u8,
+    pub mirror_id: u8,
+    pub flag: u8,
+    pub offset: u32,
+    pub size: u32,
+    pub entry_offs: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,5 +291,79 @@ impl VirtualFlash {
         part.crc32 = crc32fast::hash(xip);
         self.active_slot = target_slot;
         Ok(target_slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nor_program_is_one_to_zero_and_erase_restores_ff() {
+        let mut img = NorFlashImage {
+            data: vec![0xffu8; 0x2000],
+            loaded_parts: Vec::new(),
+        };
+        img.program_nor(0x100, &[0b1111_0000, 0b1010_1010]);
+        assert_eq!(&img.data[0x100..0x102], &[0b1111_0000, 0b1010_1010]);
+        img.program_nor(0x100, &[0b0101_1111, 0b1100_1100]);
+        assert_eq!(&img.data[0x100..0x102], &[0b0101_0000, 0b1000_1000]);
+        img.erase(0x000, 0x1000);
+        assert_eq!(&img.data[0x100..0x102], &[0xff, 0xff]);
+    }
+
+    #[test]
+    fn nor_save_and_reload_persists_bytes() {
+        let path = PathBuf::from("/tmp/opencode/test_nor_persist.img");
+        let mut img = NorFlashImage {
+            data: vec![0xffu8; 0x4000],
+            loaded_parts: Vec::new(),
+        };
+        img.program_nor(0x2000, b"KRONO-OS");
+        img.save_to_file(&path).expect("save nor image");
+        let loaded = NorFlashImage::from_image_file(&path).expect("reload nor image");
+        assert_eq!(&loaded.data[0x2000..0x2008], b"KRONO-OS");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_acpt_table_reads_synthetic_and_real_dump() {
+        let mut data = vec![0xffu8; NOR_FLASH_SIZE];
+        let base = NOR_FW0_PARA_OFFSET as usize;
+        data[base..base + 4].copy_from_slice(b"ACPT");
+        data[base + 8..base + 10].copy_from_slice(&2u16.to_le_bytes());
+        data[base + 10..base + 12].copy_from_slice(&0x18u16.to_le_bytes());
+        let write_ent = |buf: &mut [u8], idx: usize, name: &[u8], off: u32, sz: u32| {
+            let s = base + 0x10 + idx * 0x18;
+            buf[s..s + 8].fill(0);
+            buf[s..s + name.len()].copy_from_slice(name);
+            buf[s + 12..s + 16].copy_from_slice(&off.to_le_bytes());
+            buf[s + 16..s + 20].copy_from_slice(&sz.to_le_bytes());
+            buf[s + 20..s + 24].copy_from_slice(&off.to_le_bytes());
+        };
+        write_ent(&mut data, 0, b"fw0_sys", 0x0002_4000, 0x0021_0000);
+        write_ent(&mut data, 1, b"nvram_us", 0x0024_1000, 0x0000_2000);
+        let img = NorFlashImage { data, loaded_parts: Vec::new() };
+        let entries = img.parse_acpt_table();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "fw0_sys");
+        assert_eq!(entries[0].offset, 0x0002_4000);
+        assert_eq!(entries[1].name, "nvram_us");
+        assert_eq!(entries[1].size, 0x2000);
+
+        let real_para = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_2_fw0_para.bin"));
+        if real_para.exists() {
+            let bytes = fs::read(real_para).unwrap();
+            let mut rdata = vec![0xffu8; NOR_FLASH_SIZE];
+            rdata[base..base + bytes.len()].copy_from_slice(&bytes);
+            let rimg = NorFlashImage { data: rdata, loaded_parts: Vec::new() };
+            let rent = rimg.parse_acpt_table();
+            assert_eq!(rent.len(), 16);
+            assert_eq!(rent[0].name, "fw0_boot");
+            assert_eq!(rent[5].name, "fw0_sys");
+            assert_eq!(rent[5].offset, 0x0002_4000);
+            assert_eq!(rent[15].name, "user");
+            assert_eq!(rent[15].offset + rent[15].size, 0x0100_0000);
+        }
     }
 }

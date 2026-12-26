@@ -429,9 +429,14 @@ pub(in crate::cpu) fn setup_unicorn(
             shared_bus.psram.as_mut_ptr() as *mut std::ffi::c_void,
         )
         .map_err(|e| anyhow!("mem_map_ptr PSRAM failed: {e:?}"))?;
+        uc.mem_map_ptr(
+            PSRAM_UNCACHED_BASE,
+            PSRAM_UNCACHED_SIZE,
+            Prot::ALL,
+            shared_bus.psram.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+        .map_err(|e| anyhow!("mem_map_ptr uncached PSRAM alias failed: {e:?}"))?;
     }
-    uc.mem_map(PSRAM_UNCACHED_BASE, PSRAM_UNCACHED_SIZE, Prot::ALL)
-        .map_err(|e| anyhow!("mem_map uncached PSRAM failed: {e:?}"))?;
     uc.mem_map(0x3100_0000, 64 * 1024, Prot::ALL)
         .map_err(|e| anyhow!("mem_map trace SRAM failed: {e:?}"))?;
 
@@ -476,11 +481,23 @@ pub(in crate::cpu) fn setup_unicorn(
     .map_err(|e| anyhow!("mmio_map SCS failed: {e:?}"))?;
 
     if let Some(ref img) = *nor.borrow() {
-        // Map full 16 MiB SPI NOR XIP window at 0x1200_0000..0x1300_0000 (slot=7 mapping).
-        uc.mem_map(NOR_XIP_BASE, NOR_XIP_SIZE, Prot::READ | Prot::WRITE)
-            .map_err(|e| anyhow!("mem_map NOR XIP failed: {e:?}"))?;
-        uc.mem_write(NOR_XIP_BASE, &img.data)
-            .map_err(|e| anyhow!("mem_write NOR XIP failed: {e:?}"))?;
+        // Map coherent zero-copy 16 MiB SPI NOR XIP window at 0x1200_0000..0x1300_0000 (slot=7 mapping).
+        if let Some(ref nor_mem) = shared_bus.nor {
+            unsafe {
+                uc.mem_map_ptr(
+                    NOR_XIP_BASE,
+                    NOR_XIP_SIZE,
+                    Prot::READ | Prot::WRITE,
+                    nor_mem.as_mut_ptr() as *mut std::ffi::c_void,
+                )
+                .map_err(|e| anyhow!("mem_map_ptr NOR XIP failed: {e:?}"))?;
+            }
+        } else {
+            uc.mem_map(NOR_XIP_BASE, NOR_XIP_SIZE, Prot::READ | Prot::WRITE)
+                .map_err(|e| anyhow!("mem_map NOR XIP failed: {e:?}"))?;
+            uc.mem_write(NOR_XIP_BASE, &img.data)
+                .map_err(|e| anyhow!("mem_write NOR XIP failed: {e:?}"))?;
+        }
         // Mirror fw0_sdfs (NOR 0x0023_4000, size 0xa000) into XIP slot 0x1021_0000
         // (right after the 0x21_0000 fw0_sys partition) so bt_drv finds bttbl.bin/bt_pth.bin/bt_rf.bin.
         let sdfs_src = 0x0023_4000usize;
@@ -597,11 +614,7 @@ impl EmulatorSession {
             reset, ota.vectors.initial_sp
         ));
 
-        let (nor_ptr, nor_len) = shared_bus
-            .nor_ro
-            .as_ref()
-            .map(|n| (n.as_ptr(), n.len()))
-            .unwrap_or((std::ptr::null(), 0));
+        let (nor_ptr, nor_len) = (shared_bus.nor_ptr(), shared_bus.nor_len());
         let aot_cpu = crate::recomp::cpu::CpuState {
             r: [0; 16],
             n: 0, z: 0, c: 0, v: 0,

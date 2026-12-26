@@ -5,6 +5,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 pub(super) const SRAM_SIZE: usize = 2 * 1024 * 1024;
+pub(super) const PSRAM_UNCACHED_BASE: u64 = 0x3400_0000;
 pub(super) const PSRAM_BASE: u64 = 0x3800_0000;
 pub(super) const PSRAM_SIZE: usize = 8 * 1024 * 1024;
 pub(super) const NOR_XIP_BASE: u64 = 0x1200_0000;
@@ -70,15 +71,15 @@ impl Drop for AlignedMem {
 
 /// Shared physical memory bus of the emulated ATS3085S SoC:
 /// - `sram` (2 MiB @ `0x2ff0_0000`) — host-backed in Unicorn via `mem_map_ptr`
-/// - `psram` (8 MiB @ `0x3800_0000`) — host-backed in Unicorn via `mem_map_ptr`
+/// - `psram` (8 MiB @ `0x3800_0000`, aliased coherently at `0x3400_0000`) — via `mem_map_ptr`
 /// - `flash_ro` (read-only snapshot of Flash XIP @ `0x1000_0000`)
-/// - `nor_ro` (optional read-only snapshot of 16 MiB SPI NOR XIP @ `0x1200_0000`)
+/// - `nor` (optional coherent 16 MiB SPI NOR XIP @ `0x1200_0000` — via `mem_map_ptr`)
 #[derive(Clone)]
 pub(super) struct SharedBus {
     pub(super) sram: Arc<AlignedMem>,
     pub(super) psram: Arc<AlignedMem>,
     pub(super) flash_ro: Arc<Vec<u8>>,
-    pub(super) nor_ro: Option<Arc<Vec<u8>>>,
+    pub(super) nor: Option<Arc<AlignedMem>>,
 }
 
 impl SharedBus {
@@ -87,11 +88,20 @@ impl SharedBus {
         if flash.len() > FLASH_SIZE {
             flash.truncate(FLASH_SIZE);
         }
+        let nor = if let Some(bytes) = nor_data {
+            let mem = AlignedMem::new_zeroed(bytes.len().max(4096))?;
+            unsafe {
+                let _ = mem.write_range(0, &bytes);
+            }
+            Some(Arc::new(mem))
+        } else {
+            None
+        };
         Ok(Self {
             sram: Arc::new(AlignedMem::new_zeroed(SRAM_SIZE)?),
             psram: Arc::new(AlignedMem::new_zeroed(PSRAM_SIZE)?),
             flash_ro: Arc::new(flash),
-            nor_ro: nor_data.map(Arc::new),
+            nor,
         })
     }
 
@@ -106,6 +116,9 @@ impl SharedBus {
         if addr >= PSRAM_BASE && addr < PSRAM_BASE + PSRAM_SIZE as u64 {
             return unsafe { self.psram.read_range((addr - PSRAM_BASE) as usize, dst) };
         }
+        if addr >= PSRAM_UNCACHED_BASE && addr < PSRAM_UNCACHED_BASE + PSRAM_SIZE as u64 {
+            return unsafe { self.psram.read_range((addr - PSRAM_UNCACHED_BASE) as usize, dst) };
+        }
         if addr >= FLASH_BASE && addr < FLASH_BASE + self.flash_ro.len() as u64 {
             let off = (addr - FLASH_BASE) as usize;
             if let Some(end) = off.checked_add(dst.len()) {
@@ -116,16 +129,9 @@ impl SharedBus {
             }
             return false;
         }
-        if let Some(ref nor) = self.nor_ro {
-            if addr >= NOR_XIP_BASE && addr < NOR_XIP_BASE + nor.len() as u64 {
-                let off = (addr - NOR_XIP_BASE) as usize;
-                if let Some(end) = off.checked_add(dst.len()) {
-                    if end <= nor.len() {
-                        dst.copy_from_slice(&nor[off..end]);
-                        return true;
-                    }
-                }
-                return false;
+        if let Some(ref nor) = self.nor {
+            if addr >= NOR_XIP_BASE && addr < NOR_XIP_BASE + nor.len as u64 {
+                return unsafe { nor.read_range((addr - NOR_XIP_BASE) as usize, dst) };
             }
         }
         false
@@ -148,6 +154,27 @@ impl SharedBus {
         if addr >= PSRAM_BASE && addr < PSRAM_BASE + PSRAM_SIZE as u64 {
             return unsafe { self.psram.write_range((addr - PSRAM_BASE) as usize, src) };
         }
+        if addr >= PSRAM_UNCACHED_BASE && addr < PSRAM_UNCACHED_BASE + PSRAM_SIZE as u64 {
+            return unsafe { self.psram.write_range((addr - PSRAM_UNCACHED_BASE) as usize, src) };
+        }
+        if let Some(ref nor) = self.nor {
+            if addr >= NOR_XIP_BASE && addr < NOR_XIP_BASE + nor.len as u64 {
+                return unsafe { nor.write_range((addr - NOR_XIP_BASE) as usize, src) };
+            }
+        }
         false
+    }
+
+    #[inline]
+    pub(super) fn nor_len(&self) -> usize {
+        self.nor.as_ref().map(|n| n.len).unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn nor_ptr(&self) -> *const u8 {
+        self.nor
+            .as_ref()
+            .map(|n| n.as_mut_ptr() as *const u8)
+            .unwrap_or(std::ptr::null())
     }
 }

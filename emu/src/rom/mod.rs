@@ -504,14 +504,19 @@ pub fn handle_spinor_stub(
             None
         }
         0x18 => {
-            // p_spinor_api->write(sni, addr, src, len) — in-memory overlay only
+            // p_spinor_api->write(sni, addr, src, len) — NOR-accurate 1->0 programming,
+            // synced directly to the zero-copy XIP window at 0x1200_0000.
             if let Some(img) = nor {
                 let len = (r3 as usize).min(MAX_MEMSET_LEN);
                 if len > 0 && r2 != 0 {
                     if let Ok(buf) = uc.mem_read_as_vec(r2 as u64, len) {
-                        img.write(r1, &buf);
-                        if (r1 as usize) + buf.len() <= img.data.len() {
-                            let _ = uc.mem_write(0x1200_0000 + r1 as u64, &buf);
+                        img.program_nor(r1, &buf);
+                        if (r1 as usize) < img.data.len() {
+                            let end = ((r1 as usize) + buf.len()).min(img.data.len());
+                            let _ = uc.mem_write(
+                                0x1200_0000 + r1 as u64,
+                                &img.data[r1 as usize..end],
+                            );
                         }
                     }
                 }
@@ -531,6 +536,16 @@ pub fn handle_spinor_stub(
             }
             let _ = uc.reg_write(RegisterARM::R0, 0);
             Some(format!("[ROM-SPINOR] erase(off=0x{r1:08x}, len=0x{r2:x}) -> 0"))
+        }
+        0x20 => {
+            // p_spinor_api->read_unique_id / write_enable
+            let _ = uc.reg_write(RegisterARM::R0, 0);
+            None
+        }
+        0x24 => {
+            // p_spinor_api->flash_size() -> 16 MiB
+            let _ = uc.reg_write(RegisterARM::R0, crate::flash::NOR_FLASH_SIZE as u64);
+            None
         }
         0x2c => {
             let _ = uc.reg_write(RegisterARM::R0, 0);
