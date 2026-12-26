@@ -42,6 +42,7 @@ pub(super) struct UiSnapshot {
     pub skip_oobe: bool,
     pub emu_fps: f32,
     pub emu_mips: f32,
+    pub topmost_view_id: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -194,6 +195,7 @@ fn build_snapshot(
         skip_oobe,
         emu_fps,
         emu_mips,
+        topmost_view_id: session.topmost_view_id(),
     }
 }
 
@@ -348,18 +350,8 @@ fn worker_loop(
                     let _ = session.step_n(250_000);
                 }
             } else {
-                if session.is_idle_wfi() {
-                    let _ = session.step_n(60_000);
-                } else {
-                    let st_t0 = Instant::now();
-                    while st_t0.elapsed() < Duration::from_millis(12)
-                        && !session.is_idle_wfi()
-                        && session.stop_reason.is_none()
-                    {
-                        let _ = session.step_n(120_000);
-                    }
-                }
-
+                // Drain queued input BEFORE calling step_n(60_000) so idle_wfi doesn't get woken
+                // by a background timer right before handling the user's button/touch/crown event!
                 if prefer_real_fb && session.is_idle_wfi() {
                     if let Some((tx, ty, pressed)) = pending_touches.pop_front() {
                         let _ = session.inject_touch_and_pump(tx, ty, pressed);
@@ -368,7 +360,11 @@ fn worker_loop(
                     } else if let Some(ev) = pending_keys.pop_front() {
                         match ev {
                             1 => {
-                                let open = !crown_app_list_open;
+                                let open = match session.topmost_view_id() {
+                                    Some(59) => true,
+                                    Some(_) => false,
+                                    None => !crown_app_list_open,
+                                };
                                 if session.press_crown_button(open) {
                                     crown_app_list_open = open;
                                 }
@@ -386,6 +382,18 @@ fn worker_loop(
                         let _ = session.inject_crown_and_pump(diff, pressed);
                         vsync_until = Some(Instant::now() + Duration::from_millis(1500));
                         force_snap = true;
+                    }
+                }
+
+                if session.is_idle_wfi() {
+                    let _ = session.step_n(60_000);
+                } else {
+                    let st_t0 = Instant::now();
+                    while st_t0.elapsed() < Duration::from_millis(12)
+                        && !session.is_idle_wfi()
+                        && session.stop_reason.is_none()
+                    {
+                        let _ = session.step_n(120_000);
                     }
                 }
 
@@ -555,44 +563,17 @@ mod tests {
         let home_initial = wait_for(&mut w, 1_500)
             .or(last_settled_fb)
             .expect("initial watchface");
+        let _ = &home_initial;
         eprintln!(
-            "[WORKER-BENCH] boot={boot_s:.2}s watchface: mips={:.1} fb/s={:.1} steps={} wfi={}",
-            w.snap.emu_mips, w.snap.emu_fps, w.snap.total_steps, w.snap.idle_wfi_hits
+            "[WORKER-BENCH] boot={boot_s:.2}s watchface: top_vid={:?} mips={:.1} fb/s={:.1} steps={} wfi={}",
+            w.snap.topmost_view_id, w.snap.emu_mips, w.snap.emu_fps, w.snap.total_steps, w.snap.idle_wfi_hits
         );
+        assert_eq!(w.snap.topmost_view_id, Some(59));
 
-        // 1. Notifications (view 67) swipe down straight from watchface (gui_notif.script coords).
-        let mut notif_open = home_initial.clone();
-        w.send(EmuCmd::Touch { x: 233, y: 35, pressed: true });
-        for i in 1..=12u16 {
-            if let Some(fb) = wait_for(&mut w, 30) {
-                notif_open = fb;
-            }
-            w.send(EmuCmd::Touch { x: 233, y: 35 + (410 - 35) * i / 12, pressed: true });
-        }
-        w.send(EmuCmd::Touch { x: 233, y: 410, pressed: false });
-        if let Some(fb) = wait_for(&mut w, 2_000) {
-            notif_open = fb;
-        }
-        let notif_diff = home_initial
-            .chunks_exact(4)
-            .zip(notif_open.chunks_exact(4))
-            .filter(|(a, b)| {
-                (a[0] as i32 - b[0] as i32).abs()
-                    + (a[1] as i32 - b[1] as i32).abs()
-                    + (a[2] as i32 - b[2] as i32).abs()
-                    > 30
-            })
-            .count();
-        eprintln!(
-            "[WORKER-BENCH] notif_open: diff={notif_diff} mips={:.1} fb/s={:.1}",
-            w.snap.emu_mips, w.snap.emu_fps
-        );
-        assert!(notif_diff > 20_000, "worker swipe should open notifications, got {notif_diff}");
-
-        // 2. Crown button -> apps_view, then crown scroll 3x (pressed: true, diff: 12).
+        // 1. Crown button -> apps_view (134), then crown scroll 3x (pressed: true, diff: 12).
         w.send(EmuCmd::CrownButton);
         let app_before = wait_for(&mut w, 2_500).expect("apps_view frame");
-        let app_seq_before = w.snap.fb_seq;
+        assert_eq!(w.snap.topmost_view_id, Some(134), "expected apps_view 134");
         let mut app_after = app_before.clone();
         for _ in 0..3 {
             w.send(EmuCmd::Crown { diff: 12, pressed: true });
@@ -618,15 +599,16 @@ mod tests {
             .filter(|p| p[1] > 140 && p[0] < 120 && p[2] < 120)
             .count();
         eprintln!(
-            "[WORKER-BENCH] apps_view: diff={app_diff} green_px={app_green} fb_seq={}->{} mips={:.1} fb/s={:.1}",
-            app_seq_before, w.snap.fb_seq, w.snap.emu_mips, w.snap.emu_fps
+            "[WORKER-BENCH] apps_view: top_vid={:?} diff={app_diff} green_px={app_green} mips={:.1} fb/s={:.1}",
+            w.snap.topmost_view_id, w.snap.emu_mips, w.snap.emu_fps
         );
         assert!(app_diff > 10_000, "worker crown scroll should move apps_view, got {app_diff}");
         assert!(app_green > 8_000, "worker apps_view icons should survive scroll, got {app_green}");
 
-        // 3. Side button -> sport_list_view, then crown scroll 3x.
+        // 2. Side button -> sport_list_view (88), then crown scroll 3x.
         w.send(EmuCmd::SideButton);
         let sport_before = wait_for(&mut w, 2_500).expect("sport_list frame");
+        assert_eq!(w.snap.topmost_view_id, Some(88), "expected sport_list_view 88");
         let mut sport_after = sport_before.clone();
         for _ in 0..3 {
             w.send(EmuCmd::Crown { diff: 12, pressed: true });
@@ -648,10 +630,81 @@ mod tests {
             })
             .count();
         eprintln!(
-            "[WORKER-BENCH] sport_list_view: diff={sport_diff} mips={:.1} fb/s={:.1}",
-            w.snap.emu_mips, w.snap.emu_fps
+            "[WORKER-BENCH] sport_list_view: top_vid={:?} diff={sport_diff} mips={:.1} fb/s={:.1}",
+            w.snap.topmost_view_id, w.snap.emu_mips, w.snap.emu_fps
         );
         assert!(sport_diff > 10_000, "worker crown scroll should move sport_list_view, got {sport_diff}");
+
+        // 3. Crown button from sport_list_view -> wait for real return to watchface view 59!
+        //    (go_home tears down sport_list_view and rebuilds the 3-view launcher carousel ~6.6s).
+        w.send(EmuCmd::CrownButton);
+        let mut home = sport_after.clone();
+        let t_home = Instant::now();
+        while t_home.elapsed() < Duration::from_secs(15) {
+            if let Some(fb) = w.poll_snapshot() {
+                home = fb;
+            }
+            if w.snap.topmost_view_id == Some(59) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = wait_for(&mut w, 500).map(|fb| home = fb);
+        eprintln!(
+            "[WORKER-BENCH] after CrownButton(home): top_vid={:?} elapsed={:.2}s mips={:.1} fb/s={:.1}",
+            w.snap.topmost_view_id, t_home.elapsed().as_secs_f32(), w.snap.emu_mips, w.snap.emu_fps
+        );
+        assert_eq!(w.snap.topmost_view_id, Some(59), "expected CrownButton from sport_list_view to return to view 59");
+
+        // 4. Swipe down -> notifications (67), then swipe up -> close back to view 59!
+        let mut notif_open = home.clone();
+        w.send(EmuCmd::Touch { x: 233, y: 35, pressed: true });
+        for i in 1..=12u16 {
+            if let Some(fb) = wait_for(&mut w, 30) {
+                notif_open = fb;
+            }
+            w.send(EmuCmd::Touch { x: 233, y: 35 + (410 - 35) * i / 12, pressed: true });
+        }
+        w.send(EmuCmd::Touch { x: 233, y: 410, pressed: false });
+        if let Some(fb) = wait_for(&mut w, 2_000) {
+            notif_open = fb;
+        }
+        let notif_diff = home
+            .chunks_exact(4)
+            .zip(notif_open.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 30
+            })
+            .count();
+        eprintln!(
+            "[WORKER-BENCH] notif_open: top_vid={:?} diff={notif_diff} mips={:.1} fb/s={:.1}",
+            w.snap.topmost_view_id, w.snap.emu_mips, w.snap.emu_fps
+        );
+        assert_eq!(w.snap.topmost_view_id, Some(67), "expected view 67 notifications topmost");
+        assert!(notif_diff > 20_000, "worker swipe should open notifications, got {notif_diff}");
+
+        w.send(EmuCmd::Touch { x: 233, y: 400, pressed: true });
+        for i in 1..=12u16 {
+            let _ = wait_for(&mut w, 30);
+            w.send(EmuCmd::Touch { x: 233, y: 400 - (400 - 80) * i / 12, pressed: true });
+        }
+        w.send(EmuCmd::Touch { x: 233, y: 80, pressed: false });
+        let t_close = Instant::now();
+        while t_close.elapsed() < Duration::from_secs(5) {
+            let _ = w.poll_snapshot();
+            if w.snap.topmost_view_id == Some(59) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        eprintln!(
+            "[WORKER-BENCH] notif_closed: top_vid={:?} elapsed={:.2}s mips={:.1} fb/s={:.1}",
+            w.snap.topmost_view_id, t_close.elapsed().as_secs_f32(), w.snap.emu_mips, w.snap.emu_fps
+        );
+        assert_eq!(w.snap.topmost_view_id, Some(59), "expected swipe-up to close notifications back to view 59");
         assert!(w.snap.stop_reason.is_none());
     }
 }
