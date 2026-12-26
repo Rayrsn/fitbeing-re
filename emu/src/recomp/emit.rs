@@ -239,6 +239,7 @@ pub struct CpuState {
     pub host_ctx: *mut core::ffi::c_void,
     pub mmio_read: Option<extern "C" fn(*mut core::ffi::c_void, u32, u32, usize, *mut u32) -> u32>,
     pub mmio_write: Option<extern "C" fn(*mut core::ffi::c_void, u32, u32, usize, u32) -> u32>,
+    pub s: [u32; 32],
 }
 
 #[inline(always)]
@@ -382,6 +383,11 @@ fn wr_slow(cpu: &mut CpuState, a: u32, len: usize, v: u32) -> bool {
 #[inline(always)] fn wr8(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 1) { unsafe { *p = v as u8; } true } else { wr_slow(cpu, a, 1, v) } }
 #[inline(always)] fn wr16(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 2) { unsafe { (p as *mut u16).write_unaligned((v as u16).to_le()); } true } else { wr_slow(cpu, a, 2, v) } }
 #[inline(always)] fn wr32(cpu: &mut CpuState, a: u32, v: u32) -> bool { if let Some(p) = resolve_rw(cpu, a, 4) { unsafe { (p as *mut u32).write_unaligned(v.to_le()); } true } else { wr_slow(cpu, a, 4, v) } }
+
+#[no_mangle]
+pub extern "C" fn krono_recomp_abi_size() -> usize {
+    core::mem::size_of::<CpuState>()
+}
 
 #[no_mangle]
 pub extern "C" fn krono_recomp_run(cpu: &mut CpuState) -> u32 {
@@ -970,8 +976,37 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
                 let _ = writeln!(out, "{pfx}cpu.primask = {v};");
             }
         }
-        InsnKind::Vpush { .. } | InsnKind::Vpop { .. } => {
-            let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;");
+        InsnKind::Vpush { first_reg, words, double } => {
+            let s_base = if double { (first_reg as usize) * 2 } else { first_reg as usize };
+            let n = words as usize;
+            if n == 0 || s_base + n > 32 {
+                let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;");
+            } else {
+                let bytes = (n * 4) as u32;
+                let _ = writeln!(out, "{pfx}let _vsp = cpu.r[13].wrapping_sub({bytes});");
+                for i in 0..n {
+                    let sr = s_base + i;
+                    let off = (i * 4) as u32;
+                    let _ = writeln!(out, "{pfx}if !wr32(cpu, _vsp.wrapping_add({off}), cpu.s[{sr}]) {bail};");
+                }
+                let _ = writeln!(out, "{pfx}cpu.r[13] = _vsp;");
+            }
+        }
+        InsnKind::Vpop { first_reg, words, double } => {
+            let s_base = if double { (first_reg as usize) * 2 } else { first_reg as usize };
+            let n = words as usize;
+            if n == 0 || s_base + n > 32 {
+                let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;");
+            } else {
+                let bytes = (n * 4) as u32;
+                let _ = writeln!(out, "{pfx}let _vsp = cpu.r[13];");
+                for i in 0..n {
+                    let sr = s_base + i;
+                    let off = (i * 4) as u32;
+                    let _ = writeln!(out, "{pfx}let Some(_vv) = rd32(cpu, _vsp.wrapping_add({off})) else {bail}; cpu.s[{sr}] = _vv;");
+                }
+                let _ = writeln!(out, "{pfx}cpu.r[13] = _vsp.wrapping_add({bytes});");
+            }
         }
     }
 }

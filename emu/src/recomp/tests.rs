@@ -243,6 +243,7 @@ fn recomp_aot_lifts_real_v106_functions_matches_unicorn_and_benchmarks() {
         host_ctx: std::ptr::null_mut(),
         mmio_read: None,
         mmio_write: None,
+        s: [0; 32],
     };
 
     // Differentially test lv_style_get_prop_flags, lv_style_prop_get_default, and 0x1005_8d9c across 0..=0x78 + 0xffff!
@@ -344,4 +345,62 @@ fn recomp_aot_lifts_real_v106_functions_matches_unicorn_and_benchmarks() {
         d_uni * 1000.0,
         d_uni / d_rust.max(1e-9),
     );
+}
+
+#[test]
+fn vpush_vpop_emit_and_round_trip_d8() {
+    let code: [u8; 10] = [
+        0x2d, 0xed, 0x02, 0x8b, // vpush {d8}  -> pushes S16, S17 (8 bytes)
+        0xbd, 0xec, 0x02, 0x8b, // vpop  {d8}  -> pops S16, S17 (8 bytes)
+        0x70, 0x47,             // bx lr
+    ];
+    let base = FLASH_BASE;
+    let sentinel = 0x1fff_f000u32;
+    let hooks = std::collections::BTreeSet::new();
+    let engine = crate::recomp::runtime::AotEngine::build_multi_cached(
+        &[(base, base + code.len() as u32, &code)],
+        &[base],
+        &hooks,
+        sentinel,
+        "vpush_vpop_d8_test",
+        None,
+    )
+    .expect("compile vpush/vpop snippet");
+
+    let mut sram = vec![0u8; 0x2000];
+    let mut psram = vec![0u8; 0x1000];
+    let sp_init = SRAM_BASE + 0x1000;
+    let mut cpu = CpuState {
+        r: [0; 16],
+        n: 0, z: 0, c: 0, v: 0,
+        primask: 0, basepri: 0, control: 0,
+        msp: sp_init, psp: sp_init,
+        it_state: 0,
+        steps: 0, budget: 100, exit_reason: 0, fault_addr: 0,
+        sram: sram.as_mut_ptr(),
+        psram: psram.as_mut_ptr(),
+        flash: code.as_ptr(),
+        flash_len: code.len(),
+        nor: std::ptr::null(),
+        nor_len: 0,
+        host_ctx: std::ptr::null_mut(),
+        mmio_read: None,
+        mmio_write: None,
+        s: [0; 32],
+    };
+    cpu.r[13] = sp_init;
+    cpu.r[14] = sentinel | 1;
+    cpu.r[15] = base;
+    cpu.s[16] = 0x1122_3344;
+    cpu.s[17] = 0x5566_7788;
+
+    let (rc, ran) = engine.run_raw(&mut cpu, 100);
+    assert_eq!(rc, EXIT_RETURN);
+    assert_eq!(ran, 3);
+    assert_eq!(cpu.r[13], sp_init);
+    assert_eq!(cpu.s[16], 0x1122_3344);
+    assert_eq!(cpu.s[17], 0x5566_7788);
+    // Verify little-endian stack frame written by vpush {d8}: S16 at [sp-8], S17 at [sp-4].
+    assert_eq!(u32::from_le_bytes(sram[0x0ff8..0x0ffc].try_into().unwrap()), 0x1122_3344);
+    assert_eq!(u32::from_le_bytes(sram[0x0ffc..0x1000].try_into().unwrap()), 0x5566_7788);
 }

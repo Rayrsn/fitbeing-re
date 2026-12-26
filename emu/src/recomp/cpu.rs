@@ -50,6 +50,8 @@ pub struct CpuState {
     pub mmio_read: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32, usize, *mut u32) -> u32>,
     /// Returns 1 if `[addr..addr+size]` was handled as MMIO/SCS, 0 otherwise.
     pub mmio_write: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32, usize, u32) -> u32>,
+    /// VFP single-precision register bank (`S0..S31`; `D<k>` = `(S<2k+1> << 32) | S<2k>`).
+    pub s: [u32; 32],
 }
 
 impl CpuState {
@@ -386,6 +388,7 @@ mod tests {
             host_ctx: std::ptr::null_mut(),
             mmio_read: None,
             mmio_write: None,
+            s: [0; 32],
         };
         cpu.r[0] = 0xaaaa_1111;
         cpu.r[1] = 0xbbbb_2222;

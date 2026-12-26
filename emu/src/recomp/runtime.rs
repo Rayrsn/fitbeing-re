@@ -36,6 +36,17 @@ const REGS: [RegisterARM; 15] = [
     RegisterARM::LR,
 ];
 
+const S_REGS: [RegisterARM; 32] = [
+    RegisterARM::S0, RegisterARM::S1, RegisterARM::S2, RegisterARM::S3,
+    RegisterARM::S4, RegisterARM::S5, RegisterARM::S6, RegisterARM::S7,
+    RegisterARM::S8, RegisterARM::S9, RegisterARM::S10, RegisterARM::S11,
+    RegisterARM::S12, RegisterARM::S13, RegisterARM::S14, RegisterARM::S15,
+    RegisterARM::S16, RegisterARM::S17, RegisterARM::S18, RegisterARM::S19,
+    RegisterARM::S20, RegisterARM::S21, RegisterARM::S22, RegisterARM::S23,
+    RegisterARM::S24, RegisterARM::S25, RegisterARM::S26, RegisterARM::S27,
+    RegisterARM::S28, RegisterARM::S29, RegisterARM::S30, RegisterARM::S31,
+];
+
 pub struct AotEngine {
     handle: *mut c_void,
     run_fn: extern "C" fn(&mut CpuState) -> u32,
@@ -170,6 +181,16 @@ impl AotEngine {
         if handle.is_null() {
             return None;
         }
+        let abi_sym = unsafe { dlsym(handle, b"krono_recomp_abi_size\0".as_ptr() as *const c_char) };
+        if abi_sym.is_null() {
+            unsafe { dlclose(handle) };
+            return None;
+        }
+        let abi_fn: extern "C" fn() -> usize = unsafe { std::mem::transmute(abi_sym) };
+        if abi_fn() != std::mem::size_of::<CpuState>() {
+            unsafe { dlclose(handle) };
+            return None;
+        }
         let sym = unsafe { dlsym(handle, b"krono_recomp_run\0".as_ptr() as *const c_char) };
         if sym.is_null() {
             unsafe { dlclose(handle) };
@@ -188,6 +209,16 @@ impl AotEngine {
         let c_path = CString::new(so_path.to_str()?).ok()?;
         let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
         if handle.is_null() {
+            return None;
+        }
+        let abi_sym = unsafe { dlsym(handle, b"krono_recomp_abi_size\0".as_ptr() as *const c_char) };
+        if abi_sym.is_null() {
+            unsafe { dlclose(handle) };
+            return None;
+        }
+        let abi_fn: extern "C" fn() -> usize = unsafe { std::mem::transmute(abi_sym) };
+        if abi_fn() != std::mem::size_of::<CpuState>() {
+            unsafe { dlclose(handle) };
             return None;
         }
         let sym = unsafe { dlsym(handle, b"krono_recomp_run\0".as_ptr() as *const c_char) };
@@ -209,6 +240,9 @@ impl AotEngine {
         for (i, &reg) in REGS.iter().enumerate() {
             cpu.r[i] = uc.reg_read(reg).unwrap_or(0) as u32;
         }
+        for (i, &reg) in S_REGS.iter().enumerate() {
+            cpu.s[i] = uc.reg_read(reg).unwrap_or(0) as u32;
+        }
         cpu.r[15] = (start_pc as u32) & !1;
         let cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0) as u32;
         cpu.set_apsr(cpsr);
@@ -227,6 +261,9 @@ impl AotEngine {
         let _ = uc.reg_write(RegisterARM::PSP, cpu.psp as u64);
         for (i, &reg) in REGS.iter().enumerate() {
             let _ = uc.reg_write(reg, cpu.r[i] as u64);
+        }
+        for (i, &reg) in S_REGS.iter().enumerate() {
+            let _ = uc.reg_write(reg, cpu.s[i] as u64);
         }
         let _ = uc.reg_write(RegisterARM::PC, (cpu.r[15] | 1) as u64);
         let cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0) as u32;
@@ -260,6 +297,9 @@ impl AotEngine {
         for (i, &reg) in REGS.iter().enumerate() {
             cpu.r[i] = uc.reg_read(reg).unwrap_or(0) as u32;
         }
+        for (i, &reg) in S_REGS.iter().enumerate() {
+            cpu.s[i] = uc.reg_read(reg).unwrap_or(0) as u32;
+        }
         cpu.r[15] = (start_pc as u32) & !1;
         let cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0) as u32;
         cpu.set_apsr(cpsr);
@@ -280,6 +320,9 @@ impl AotEngine {
 
         for (i, &reg) in REGS.iter().enumerate() {
             let _ = uc.reg_write(reg, cpu.r[i] as u64);
+        }
+        for (i, &reg) in S_REGS.iter().enumerate() {
+            let _ = uc.reg_write(reg, cpu.s[i] as u64);
         }
         let _ = uc.reg_write(RegisterARM::PC, (cpu.r[15] | 1) as u64);
         let new_cpsr = (cpsr & 0x0fff_ffff) | cpu.apsr();

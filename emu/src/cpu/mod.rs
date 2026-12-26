@@ -682,6 +682,7 @@ impl EmulatorSession {
             host_ctx: std::ptr::null_mut(),
             mmio_read: Some(aot_mmio_read),
             mmio_write: Some(aot_mmio_write),
+            s: [0; 32],
         };
         Ok(Self {
             ota,
