@@ -12,6 +12,11 @@ ENTRY(Reset_Handler)
 
 SECTIONS
 {
+  .header ORIGIN(HDR) :
+  {
+    KEEP(*(.header));
+  } > HDR
+
   .vector_table ORIGIN(FLASH) :
   {
     KEEP(*(.vector_table.reset_vector));

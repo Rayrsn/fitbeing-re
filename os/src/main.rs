@@ -10,13 +10,24 @@ extern "C" {
     static _stack_top: u8;
 }
 
+#[link_section = ".header"]
+#[no_mangle]
+pub static __HDR_PAD: [u8; 0x200] = [0; 0x200];
+
+#[repr(C)]
+pub struct ResetVector {
+    pub initial_sp: *const u8,
+    pub reset_handler: unsafe extern "C" fn(),
+}
+
+unsafe impl Sync for ResetVector {}
+
 #[link_section = ".vector_table.reset_vector"]
 #[no_mangle]
-pub static __RESET_VECTOR: [unsafe extern "C" fn(); 2] = [
-    // Initial SP occupies word 0 via linker symbol cast.
-    unsafe { core::mem::transmute(&_stack_top as *const u8) },
-    Reset_Handler,
-];
+pub static __RESET_VECTOR: ResetVector = ResetVector {
+    initial_sp: unsafe { &_stack_top },
+    reset_handler: Reset_Handler,
+};
 
 #[link_section = ".vector_table.exceptions"]
 #[no_mangle]

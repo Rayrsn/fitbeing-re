@@ -8,14 +8,15 @@ rustup target add thumbv7em-none-eabihf
 cd os && cargo build --release
 ```
 
-Then convert to a raw XIP binary (with 0x200-byte header pad), pack into `.ota`, verify, AOT-compile, and boot in `krono-emu`:
+Then convert to a raw XIP binary (`.header` already includes the `0x200`-byte Actions pad), pack into `.ota`, verify, AOT-compile, and boot in `krono-emu`:
 ```bash
-arm-none-eabi-objcopy -O binary target/thumbv7em-none-eabihf/release/krono-os krono_os.bin
+llvm-objcopy -O binary target/thumbv7em-none-eabihf/release/krono-os krono_os.bin
 ../emu/target/release/krono-emu pack-ota krono_os.bin krono_os.ota --name krono_os.bin
 ../emu/target/release/krono-emu verify krono_os.ota
 ../emu/target/release/krono-emu recomp krono_os.ota --name libkrono_aot_custom
 ../emu/target/release/krono-emu boot krono_os.ota --dump-fb out.png
 ```
+*(Uses `llvm-objcopy`, already provided by LLVM — `arm-none-eabi-objcopy` also works if installed.)*
 
 ## Without ARM cross-toolchain
 Use `python3 scripts/build_demo_os.py` to generate a real Thumb-2 demo OS `.bin` directly and test the full `pack-ota → verify → boot --dump-fb` loop in `krono-emu`.
