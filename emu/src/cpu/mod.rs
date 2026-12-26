@@ -1288,6 +1288,41 @@ impl EmulatorSession {
                     let mut rc;
                     let mut total_ran = 0usize;
                     let mut in_handler_aot = false;
+                    let take_irq_rust = |cpu: &mut crate::recomp::cpu::CpuState,
+                                         mmio: &Rc<RefCell<MmioState>>,
+                                         gpu: &Rc<RefCell<GpuEngine>>|
+                     -> bool {
+                        if cpu.primask != 0 || cpu.basepri != 0 || (cpu.control & 2) == 0 {
+                            return false;
+                        }
+                        let exc_num = {
+                            let mut mm = mmio.borrow_mut();
+                            if mm.pendsv_pending {
+                                mm.pendsv_pending = false;
+                                Some(14)
+                            } else if mm.de_irq_pending {
+                                drop(mm);
+                                gpu.borrow().wait_idle();
+                                mmio.borrow_mut().de_irq_pending = false;
+                                Some(65)
+                            } else if mm.sdma2_irq_pending {
+                                drop(mm);
+                                gpu.borrow().wait_idle();
+                                mmio.borrow_mut().sdma2_irq_pending = false;
+                                Some(55)
+                            } else if mm.lcdc_irq_pending {
+                                mm.lcdc_irq_pending = false;
+                                Some(59)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(exc) = exc_num {
+                            let vtor = mmio.borrow().vtor as u32;
+                            return cpu.enter_exception_rust(vtor, exc).is_ok();
+                        }
+                        false
+                    };
                     let p = self.hook_state.borrow().profile;
                     let in_thumb = self.hook_state.borrow().in_thumb_call;
                     let sim_pair = self.hook_state.borrow().simulated_pair;
@@ -1305,19 +1340,12 @@ impl EmulatorSession {
                             break;
                         }
                         if rc == crate::recomp::cpu::EXIT_BUDGET {
-                            if self.mmio.borrow().pendsv_pending
-                                && !in_handler_aot
-                                && self.aot_cpu.primask == 0
-                                && self.aot_cpu.basepri == 0
-                                && (self.aot_cpu.control & 2) != 0
+                            if !in_handler_aot
+                                && take_irq_rust(&mut self.aot_cpu, &self.mmio, &self.gpu_engine)
                             {
-                                let vtor = self.mmio.borrow().vtor as u32;
-                                self.mmio.borrow_mut().pendsv_pending = false;
-                                if self.aot_cpu.enter_exception_rust(vtor, 14).is_ok() {
-                                    in_handler_aot = true;
-                                    exc_iters += 1;
-                                    continue;
-                                }
+                                in_handler_aot = true;
+                                exc_iters += 1;
+                                continue;
                             }
                             if self.mmio.borrow().any_irq_pending()
                                 || self
@@ -1343,16 +1371,11 @@ impl EmulatorSession {
                                     && self.aot_cpu.primask == 0
                                     && self.aot_cpu.basepri == 0
                                 {
-                                    if self.mmio.borrow().pendsv_pending
-                                        && (self.aot_cpu.control & 2) != 0
+                                    if take_irq_rust(&mut self.aot_cpu, &self.mmio, &self.gpu_engine)
                                     {
-                                        let vtor = self.mmio.borrow().vtor as u32;
-                                        self.mmio.borrow_mut().pendsv_pending = false;
-                                        if self.aot_cpu.enter_exception_rust(vtor, 14).is_ok() {
-                                            in_handler_aot = true;
-                                            exc_iters += 1;
-                                            continue;
-                                        }
+                                        in_handler_aot = true;
+                                        exc_iters += 1;
+                                        continue;
                                     }
                                     if self.mmio.borrow().any_irq_pending()
                                         || self
@@ -1377,6 +1400,12 @@ impl EmulatorSession {
                                     if (ret_pc & !1) == (RETURN_SENTINEL as u32 & !1) {
                                         rc = crate::recomp::cpu::EXIT_RETURN;
                                         break;
+                                    }
+                                    if take_irq_rust(&mut self.aot_cpu, &self.mmio, &self.gpu_engine)
+                                    {
+                                        in_handler_aot = true;
+                                        exc_iters += 1;
+                                        continue;
                                     }
                                     if self.aot_cpu.primask == 0
                                         && self.aot_cpu.basepri == 0
