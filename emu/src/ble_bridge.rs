@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
 pub const CTRL_FIRST: u8 = 0xc1;
 pub const CTRL_MID: u8 = 0xc2;
 pub const CTRL_FINAL: u8 = 0xc3;
@@ -134,6 +137,82 @@ pub fn handle_virtual_ble_cmd(req: &CreekFrame) -> Vec<Vec<u8>> {
     }
 }
 
+/// Serves Creek BLE frames over a byte stream using `[u16_le_len][frame_bytes]` framing per
+/// ATT packet so host tools (`tui/`, `scripts/creek_ble.py`) can talk to `krono-emu` over TCP.
+pub fn serve_ble_stream<S: Read + Write>(stream: &mut S) -> std::io::Result<usize> {
+    let mut handled = 0usize;
+    let mut inflight: Vec<Vec<u8>> = Vec::new();
+    let mut len_buf = [0u8; 2];
+    loop {
+        match stream.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(handled),
+            Err(e) => return Err(e),
+        }
+        let pkt_len = u16::from_le_bytes(len_buf) as usize;
+        if pkt_len == 0 || pkt_len > 2048 {
+            return Ok(handled);
+        }
+        let mut pkt = vec![0u8; pkt_len];
+        stream.read_exact(&mut pkt)?;
+        let ctrl = pkt[0];
+        if ctrl == CTRL_FIRST {
+            inflight.clear();
+            let total = if pkt.len() >= 8 {
+                u16::from_le_bytes([pkt[6], pkt[7]]) as usize
+            } else {
+                pkt.len()
+            };
+            inflight.push(pkt);
+            let cur_bytes: usize = inflight[0].len()
+                + inflight[1..].iter().map(|f| f.len().saturating_sub(2)).sum::<usize>();
+            if cur_bytes >= total {
+                if let Ok(req) = decode_frame(&inflight) {
+                    for frag in handle_virtual_ble_cmd(&req) {
+                        stream.write_all(&(frag.len() as u16).to_le_bytes())?;
+                        stream.write_all(&frag)?;
+                    }
+                    stream.flush()?;
+                    handled += 1;
+                }
+                inflight.clear();
+            }
+        } else if ctrl == CTRL_MID || ctrl == CTRL_FINAL {
+            inflight.push(pkt);
+            if ctrl == CTRL_FINAL {
+                if let Ok(req) = decode_frame(&inflight) {
+                    for frag in handle_virtual_ble_cmd(&req) {
+                        stream.write_all(&(frag.len() as u16).to_le_bytes())?;
+                        stream.write_all(&frag)?;
+                    }
+                    stream.flush()?;
+                    handled += 1;
+                }
+                inflight.clear();
+            }
+        }
+    }
+}
+
+/// Binds `127.0.0.1:<port>` and serves virtual Creek BLE clients sequentially.
+pub fn run_ble_tcp_server(port: u16, max_clients: Option<usize>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    println!("=== krono-emu Virtual Creek BLE Server listening on 127.0.0.1:{port} ===");
+    let mut served = 0usize;
+    for incoming in listener.incoming() {
+        let mut stream = incoming?;
+        let n = serve_ble_stream(&mut stream).unwrap_or(0);
+        println!("  [BLE] Client disconnected ({n} frames handled)");
+        served += 1;
+        if let Some(max) = max_clients {
+            if served >= max {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +257,31 @@ mod tests {
         };
         let unkn = decode_frame(&handle_virtual_ble_cmd(&unkn_req)).unwrap();
         assert_eq!(unkn.status, 1);
+    }
+
+    #[test]
+    fn ble_serve_stream_round_trips_over_tcp_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).expect("connect");
+            let req = encode_rx_fragments(0x05, 0x0001, 0, &[], MAX_ATT_PAYLOAD);
+            c.write_all(&(req[0].len() as u16).to_le_bytes()).unwrap();
+            c.write_all(&req[0]).unwrap();
+            c.flush().unwrap();
+            let mut lbuf = [0u8; 2];
+            c.read_exact(&mut lbuf).unwrap();
+            let rlen = u16::from_le_bytes(lbuf) as usize;
+            let mut rbuf = vec![0u8; rlen];
+            c.read_exact(&mut rbuf).unwrap();
+            decode_frame(&[rbuf]).expect("decode reply")
+        });
+        let (mut srv, _) = listener.accept().expect("accept");
+        let handled = serve_ble_stream(&mut srv).expect("serve");
+        assert_eq!(handled, 1);
+        let reply = client.join().unwrap();
+        assert_eq!(reply.seq, 0x85);
+        assert_eq!(reply.cmd_id, 0x0001);
+        assert_eq!(reply.payload, vec![0x08, 0xda, 0x1f]);
     }
 }

@@ -150,6 +150,15 @@ enum Commands {
         /// Output SDFS binary path
         output: PathBuf,
     },
+    /// Start a local virtual Creek BLE TCP server for `tui/` or `scripts/creek_ble.py` testing
+    BleServe {
+        /// TCP port on `127.0.0.1`
+        #[arg(long, default_value_t = 12350)]
+        port: u16,
+        /// Optional maximum number of client connections before exiting
+        #[arg(long)]
+        max_clients: Option<usize>,
+    },
     /// Launch the native desktop GUI showing the virtual watch booting
     Ui {
         /// Path to .ota firmware image
@@ -509,6 +518,9 @@ fn main() -> Result<()> {
                 packed.len(),
                 output.display()
             );
+        }
+        Commands::BleServe { port, max_clients } => {
+            ble_bridge::run_ble_tcp_server(port, max_clients)?;
         }
         Commands::Ui {
             ota: path,
