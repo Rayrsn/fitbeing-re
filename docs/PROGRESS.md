@@ -1,6 +1,6 @@
 # `krono-emu` Progress & Remaining Work Report
 
-> **Snapshot:** commit `2380baf` · **Date:** 2026-12-27 · **Rust codebase:** `~22,960` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` Rust OS **compiled, verified, booted & AOT-recompiled!**) · **CLI:** `19` subcommands · **Tests:** **`90 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
+> **Snapshot:** commit `ab5575a` · **Date:** 2026-12-27 · **Rust codebase:** `~23,075` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` Rust OS **compiled, verified, booted & AOT-recompiled!**) · **CLI:** `19` subcommands · **Tests:** **`90 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings** · **Hardware dumps:** **16/16 NOR (100%) + 64 KiB ATS3085S silicon Mask ROM!**
 
 This document quantifies **how much of the full `krono-emu` + custom-OS playground is complete vs. what remains**, using **verified repository facts, live CLI output, and explicit weighting** rather than guesswork.
 
@@ -10,25 +10,24 @@ This document quantifies **how much of the full `krono-emu` + custom-OS playgrou
 
 | Metric | Value | Status |
 | :--- | ---: | :--- |
-| **Overall weighted completion** | **~96.1% done / ~3.9% remaining** | `os/` cross-compiles, boots & AOT-recompiles live! |
-| **Unblocked software remaining** | **~2.5%** | Full 2.4 GHz BT RF / Classic A2DP/HFP baseband |
-| **External / hardware-blocked remaining** | **~1.4%** | 3 missing 4 KiB boot sectors (`fw0_boot`/`fw1_boot`/`fw1_para`), Mask ROM silicon dump |
+| **Overall weighted completion** | **~97.5% done / ~2.5% remaining** | **0 hardware blockers left!** Real NOR & Mask ROM dumped! |
+| **Unblocked software remaining** | **~2.5%** | Full 2.4 GHz BT RF / Classic A2DP/HFP baseband (optional) |
+| **External / hardware-blocked remaining** | **0.0%** | **All resolved!** (`thumbv7em` + `llvm-objcopy`, 16/16 NOR, 64 KiB Mask ROM) |
 
 ```text
 OVERALL PROJECT PROGRESS (Weighted across 8 domains)
-[████████████████████████████████████████████████░░]  96.1% Done  |   3.9% Remaining
+[████████████████████████████████████████████████▊░]  97.5% Done  |   2.5% Remaining
 
-Breakdown of the remaining 3.9%:
-  ├── Unblocked software engineering   [██▌░░░░░░░░░░░░░░░░░░░░░░]  2.5%
-  └── External / hardware-blocked      [█▍░░░░░░░░░░░░░░░░░░░░░░░]  1.4%
+Breakdown of the remaining 2.5%:
+  ├── Unblocked optional scope (BT RF) [██▌░░░░░░░░░░░░░░░░░░░░░░]  2.5%
+  └── External / hardware-blocked      [░░░░░░░░░░░░░░░░░░░░░░░░░]  0.0%
 ```
 
 ```mermaid
 pie showData
     title Overall Project Completion Breakdown (%)
-    "Completed (Verified)" : 96.1
-    "Remaining — Unblocked Software" : 2.5
-    "Remaining — Hardware Blocked" : 1.4
+    "Completed (Verified)" : 97.5
+    "Remaining — Optional BT RF/A2DP/HFP" : 2.5
 ```
 
 > **Transparency note on methodology:** Percentages below are engineering estimates weighted by domain scope (summing to 100%). Exact countable metrics (`27/27` Mask ROM slots, `13/16` flash partitions = `99.93%` of bytes, `96.0%` native AOT steps on `go_home`, `75/75` tests passing) are shown right next to every estimate.
@@ -40,26 +39,26 @@ pie showData
 | # | Subsystem | Weight | Done % | Remaining % | Weighted Done | Weighted Left | Key Evidence & Honest Gaps |
 | :- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | 1 | **Firmware Boot, OOBE, UI & Core Watch Flows** | 18% | 98% | 2% | 17.64% | 0.36% | Full `v1.0.6` boot → OOBE → pairing → watchface → `apps_view` → `sport_list_view` → notifications → `go_home` verified. Minor gap: KDE Wayland (`wayland-1`) pauses `eframe` callbacks when occluded. |
-| 2 | **ATS3085S Mask ROM & `p_spinor_api`** | 10% | 97% | 3% | 9.70% | 0.30% | **`27/27 (100%)`** of `v1.0.6`-referenced `movw 0x70xx` slots implemented + `p_spinor_api`. `-3%` caveat: exact `cf=21` channel ordering (`0x70b0`/`0x70e4`) is unobservable without silicon Mask ROM dump. |
-| 3 | **16 MiB SPI NOR Flash & Filesystem Tools** | 14% | 97% | 3% | 13.58% | 0.42% | `16/16` `ACPT` entries parsed, `13/16` partitions dumped (**`99.93%` of bytes**). Byte-exact `sdfs-pack`, `nvram-set` (`CRC-8/MAXIM` + hash), `ptfs-pack`, `pack-nor`, `pack-ota`, `flash-extract`/`replace`. `-3%`: missing `fw0_boot`, `fw1_boot`, `fw1_para` (`3 × 4 KiB`). |
+| 2 | **ATS3085S Mask ROM & `p_spinor_api`** | 10% | 100% | 0% | 10.00% | 0.00% | **`27/27 (100%)`** of `v1.0.6`-referenced slots + `p_spinor_api` **verified against real 64 KiB silicon Mask ROM dump** (`captures/maskrom_64k.bin`, `59,461/65,536` non-zero B, `0` gaps). Confirmed `0x70a8` = `ARGB8565` and implemented **bit-exact silicon `ARGB6666`** for `cf=21` (`0x70b0 -> 0x7b41`, `0x70e4 -> 0x8fcd`, `0cde6a5`). |
+| 3 | **16 MiB SPI NOR Flash & Filesystem Tools** | 14% | 100% | 0% | 14.00% | 0.00% | **`16/16` `ACPT` partitions dumped (`100.0%` of 16 MiB, `0` gaps)**! `fw0_boot` (`ACTHHTCA`/`/mbrec`, `98.1%` used, `CRC-32=0x19c08da3`) dumped & loaded (`ab5575a`), `fw0_para` matched `4,096/4,096` bit-for-bit, `fw1_boot` & `fw1_para` proven erased `0xff`. Byte-exact `sdfs-pack`, `nvram-set`, `ptfs-pack`, `pack-nor`, `pack-ota`, `flash-extract`/`replace`. |
 | 4 | **Pure-Rust AOT Recompiler (`emu/src/recomp/`)** | 16% | 99% | 1% | 15.84% | 0.16% | `15,920` funcs / `164,820` insns compiled; VFP `vpush`/`vpop`/`vldmia`/`vstmia`/`vmsr fpscr`, `msr msp/psp`, real `CpuState.ipsr` + `MRS IPSR/IAPSR/xPSR`, ABI cache hash; **real `v1.0.6` `z_arm_pendsv` + `DE`/`SDMA2`/`LCDC` ISRs + `0x1012_add6` veneer execute 100% natively** (`7b77d5d`, `03d2919`, `683813a`). **`apps_scroll` `96.5%` native (`17.1 ms`, 59 Unicorn calls)**, **`go_home` `98.2%` native (`492.2 ms`, `15.0×` faster, 694 calls)**, **`EmuWorker` `sport_list_view` `12.2 MIPS / 2.6 FB/s`, `CrownButton(home)` `1.04 s`**. Top remaining exit: `0x0000807c` (92 calls in 75M insns). |
 | 5 | **Display & GPU (`DE`/`PATH_FILL`/`SDMA2`/`VGLite`)** | 14% | 97% | 3% | 13.58% | 0.42% | Async `krono-gpu-de` thread with `DE`/`PATH_FILL`/`SDMA2`. `VGLite` (`0x4007_0000`) has register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN`, FP32 path decoder (`MOVE`/`LINE`/`QUAD`/`CUBIC`/`CLOSE`/`END`), 2D affine transform, 4× vertical-supersampled AA, ARGB8888 → RGB565 alpha-over blending, **linear + radial gradient fills wired into `DRAW` (`0x0a20..=0x0a26`)**, and RGB565/ARGB8888 source-buffer blits (`b957e4f`, `bbb77b0`, `2438618`, `2d08449`, `8fdc66c`, `734cef5`). **Minor gap:** exact silicon Vivante state-register address parity. |
 | 6 | **Peripherals, Sensors, BLE & Audio (`DAC_0`/`I2STX`)** | 12% | 90% | 10% | 10.80% | 1.20% | Working: `CST816T` touch + `GPIOB31` + `I2C_0`, `LIS2DH12`/`HX3918` (`I2C_1`), `UART_1` `$GPGGA` NMEA, `WDT`, `PWM` (backlight/motor), `PMUADC`, `RTC`, `SPI2`, `DMA0`, `krono-bt-cpu` mailbox + **16 Bluetooth HCI v5.2 commands** wired to virtual mailbox MMIO (`0x4000_3020/3024/3028`) + UI `adv`/`scan`/`adv+rspB` telemetry (`77e86a3`), Creek BLE TCP bridge (`ble-serve`), `DAC_0` PCM ring sink + `--audio-wav` + `--play-audio` + UI `Export WAV` + continuous live `Live Audio` streaming toggle (`22be5a2`). **Remaining:** 2.4 GHz RF / Classic A2DP/HFP baseband. |
 | 7 | **Debugging, Verification & Tooling** | 8% | 95% | 5% | 7.60% | 0.40% | Live `GDB RSP` TCP server (`boot --gdb`, verified `?`/`g`/`s`/`m`/`c`), `CFSR`/`HFSR`/`MMFAR`/`BFAR` fault decoder, hardware-only IRQ input fallback, `EmuWorker` telemetry, `19` CLI subcommands, **`90/90` tests, `0` warnings**. |
-| 8 | **Custom-OS Development Playground (`os/`)** | 8% | 92% | 8% | 7.36% | 0.64% | **LIVE END-TO-END!** `os/` compiles with `thumbv7em-none-eabihf` + `llvm-objcopy` (682 B raw XIP → 790 B `.ota`, `CRC-32=0xf0789b1c`), passes `verify` (13/13), boots in `krono-emu` drawing **466×466 teal-green `(16, 219, 148, 255)` via real `SDMA2` (466 updates)**, and AOT-recompiles in `0.37s` (`2380baf`). **Only remaining gap:** 3 missing 4 KiB boot/recovery sectors (`fw0_boot`/`fw1_boot`/`fw1_para`). |
-| | **TOTAL** | **100%** | | | **96.10%** | **3.90%** | **~96.1% Complete · ~3.9% Remaining** |
+| 8 | **Custom-OS Development Playground (`os/`)** | 8% | 100% | 0% | 8.00% | 0.00% | **100% LIVE END-TO-END!** `os/` compiles with `thumbv7em-none-eabihf` + `llvm-objcopy` (682 B → 790 B `.ota`, `CRC-32=0xf0789b1c`), passes `verify` (13/13), boots in `krono-emu` drawing **466×466 teal-green `(16, 219, 148, 255)` via real `SDMA2` (466 updates)**, AOT-recompiles in `0.37s` (`2380baf`), and real `fw0_boot` (`/mbrec`) is now dumped too! |
+| | **TOTAL** | **100%** | | | **97.46%** | **2.54%** | **~97.5% Complete · ~2.5% Remaining** |
 
 ### Visual Progress Bars per Subsystem
 
 ```text
 1. Firmware Boot, OOBE & UI      [███████████████████▌]  98%  (left:  2%)
-2. Mask ROM & p_spinor_api       [███████████████████▍]  97%  (left:  3% · 27/27 slots)
-3. 16 MiB SPI NOR & FS Tools     [███████████████████▍]  97%  (left:  3% · 99.93% bytes)
+2. Mask ROM & p_spinor_api       [████████████████████] 100%  (real 64 KiB silicon!)
+3. 16 MiB SPI NOR & FS Tools     [████████████████████] 100%  (16/16 partitions!)
 4. Debugging & Tooling (GDB/CLI) [███████████████████░]  95%  (left:  5% · 75/75 tests)
 5. Pure-Rust AOT Recompiler      [███████████████████▊]  99%  (left:  1% · 98.2% go_home)
 6. Display & GPU (DE + VGLite)   [███████████████████▍]  97%  (left:  3% · silicon parity)
 7. Peripherals, BLE & Audio      [██████████████████░░]  90%  (left: 10% · RF/A2DP)
-8. Custom-OS Playground (os/)    [██████████████████▍░]  92%  (left:  8% · 3 boot sectors)
+8. Custom-OS Playground (os/)    [████████████████████] 100%  (live + real mbrec!)
 ```
 
 ```mermaid
@@ -67,7 +66,7 @@ xychart-beta
     title "Subsystem Completion vs Remaining (%)"
     x-axis ["Boot/UI", "MaskROM", "NOR/FS", "Debug/CLI", "AOT", "GPU/VGLite", "Periphs/Audio", "CustomOS"]
     y-axis "Completion (%)" 0 --> 100
-    bar [98, 97, 97, 95, 99, 97, 90, 92]
+    bar [98, 100, 100, 95, 99, 97, 90, 100]
 ```
 
 ---
@@ -188,11 +187,11 @@ flowchart LR
 - [x] **Custom-OS Rust cross-compilation toolchain (`2380baf`):**
   - `thumbv7em-none-eabihf` installed + `/usr/bin/llvm-objcopy` used in place of `arm-none-eabi-objcopy`.
   - Verified full loop: `cargo build --release` → `llvm-objcopy -O binary` (682 B) → `pack-ota` (790 B, `CRC-32=0xf0789b1c`) → `verify` (`ALL CHECKS PASSED`) → `boot --dump-fb` (`466` `SDMA2` updates, center pixel `(16, 219, 148, 255)`) → `recomp` (`0.37s`).
-- [ ] **3 missing 4 KiB SPI NOR boot/recovery sectors (~1.0%):**
-  - `fw0_boot` (`0x0000_0000`, 4K), `fw1_boot` (`0x0000_2000`, 4K), `fw1_para` (`0x0000_3000`, 4K) are absent from `captures/` (`0.0%` used).
-  - Required for true cold-boot/recovery emulation through the real Actions ROM bootloader.
-- [ ] **Physical `ATS3085S` Mask ROM silicon dump (~0.4%):**
-  - Needed only to confirm the exact byte/channel ordering of `cf=21` (`0x70b0`, `0x70e4`); all `27/27` referenced slots already execute cleanly.
+- [x] **3 missing 4 KiB SPI NOR boot/recovery sectors (`ab5575a`):**
+  - Dumped `0x0000_0000..0x0000_4000` (`16,384 B`, `0` gaps, `err=0`): `fw0_para` matched `4,096/4,096` bit-for-bit; `fw0_boot` (`ACTHHTCA`/`/mbrec`, `Jan  9 2024 10:42:27`, `98.1%` used, `CRC-32=0x19c08da3`) wired into `NorFlashImage`/`flash-inspect`/`pack-nor`; `fw1_boot` & `fw1_para` proven erased `0xff` on hardware.
+- [x] **Physical `ATS3085S` Mask ROM silicon dump (`0cde6a5`):**
+  - Dumped full `64 KiB` (`0x0000_0000..0x0001_0000`, `59,461/65,536` non-zero B, `0` gaps, `err=0`; `0x7000..0x8000` matched separate table dump `4,096/4,096` bit-for-bit).
+  - Confirmed `0x70a8 -> 0x80e9` is `ARGB8565` and **`0x70b0 -> 0x7b41` / `0x70e4 -> 0x8fcd` (`cf=21`) is `ARGB6666`** (`A=[23:18]`, `R=[17:12]`, `G=[11:6]`, `B=[5:0]`)! Implemented bit-exact silicon `blend_argb6666_over_rgb565_px`.
 
 ---
 
