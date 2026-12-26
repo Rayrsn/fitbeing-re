@@ -306,16 +306,22 @@ pub(super) fn sw_rotate_matrix_init(uc: &mut Unicorn<()>, r2: u32, r3: u32) {
     let _ = uc.reg_write(RegisterARM::R0, 0);
 }
 
-/// `0x0000_70ec`: `sw_blend_argb8888_transform_over_rgb565(...)`
-pub(super) fn sw_blend_argb8888_transform_over_rgb565(
+#[derive(Clone, Copy)]
+enum TransformSrcFmt {
+    Rgb565,   // 0x70d4 (cf = 4)
+    Argb8565, // 0x70dc (cf = 5)
+    Argb8888, // 0x70ec (cf = 27)
+}
+
+fn sw_blend_transform_over_rgb565(
     uc: &mut Unicorn<()>,
     r0: u32,
     r1: u32,
     r2: u32,
     r3: u32,
+    fmt: TransformSrcFmt,
 ) {
-    // sw_blend_argb8888_transform_over_rgb565(dst, src, dst_stride, src_stride,
-    //                                         src_w, src_h, x1, y1, w, h, mat_ptr)
+    // (dst, src, dst_stride, src_stride, src_w, src_h, x1, y1, w, h, mat_ptr)
     let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
     let src_w = read_u32_le(uc, sp) as i32;
     let src_h = read_u32_le(uc, sp + 4) as i32;
@@ -328,6 +334,11 @@ pub(super) fn sw_blend_argb8888_transform_over_rgb565(
     let src = r1 as u64;
     let dst_stride = r2 as usize;
     let src_stride = r3 as usize;
+    let bpp = match fmt {
+        TransformSrcFmt::Rgb565 => 2usize,
+        TransformSrcFmt::Argb8565 => 3usize,
+        TransformSrcFmt::Argb8888 => 4usize,
+    };
     if dst != 0
         && src != 0
         && mat_ptr != 0
@@ -361,7 +372,6 @@ pub(super) fn sw_blend_argb8888_transform_over_rgb565(
                     let mut changed = false;
                     for x in 0..w {
                         let dx = (x1 + x as i32) as f64 - px;
-                        // Inverse rotation into source space around (pivot_x, pivot_y)
                         let sx = px + (dx * cos_a + dy * sin_a) / sx_scale;
                         let sy = py + (-dx * sin_a + dy * cos_a) / sy_scale;
                         let ix = sx.round() as i32;
@@ -369,14 +379,23 @@ pub(super) fn sw_blend_argb8888_transform_over_rgb565(
                         if ix < 0 || ix >= src_w || iy < 0 || iy >= src_h {
                             continue;
                         }
-                        let off = (iy as usize) * src_stride + (ix as usize) * 4;
-                        let a = s_buf[off + 3] as u32;
+                        let off = (iy as usize) * src_stride + (ix as usize) * bpp;
+                        let (sr, sg, sb, a) = match fmt {
+                            TransformSrcFmt::Rgb565 => {
+                                let p = u16::from_le_bytes([s_buf[off], s_buf[off + 1]]);
+                                (((p >> 11) & 0x1f) as u32, ((p >> 5) & 0x3f) as u32, (p & 0x1f) as u32, 255u32)
+                            }
+                            TransformSrcFmt::Argb8565 => {
+                                let p = u16::from_le_bytes([s_buf[off], s_buf[off + 1]]);
+                                (((p >> 11) & 0x1f) as u32, ((p >> 5) & 0x3f) as u32, (p & 0x1f) as u32, s_buf[off + 2] as u32)
+                            }
+                            TransformSrcFmt::Argb8888 => {
+                                ((s_buf[off + 2] as u32) >> 3, (s_buf[off + 1] as u32) >> 2, (s_buf[off] as u32) >> 3, s_buf[off + 3] as u32)
+                            }
+                        };
                         if a == 0 {
                             continue;
                         }
-                        let sb = (s_buf[off] as u32) >> 3;
-                        let sg = (s_buf[off + 1] as u32) >> 2;
-                        let sr = (s_buf[off + 2] as u32) >> 3;
                         let out_p = if a == 255 {
                             ((sr << 11) | (sg << 5) | sb) as u16
                         } else {
@@ -400,4 +419,37 @@ pub(super) fn sw_blend_argb8888_transform_over_rgb565(
         }
     }
     let _ = uc.reg_write(RegisterARM::R0, 0);
+}
+
+/// `0x0000_70d4`: `sw_blend_rgb565_transform_over_rgb565(...)` (`cf = 4` @ `0x1013_de16`)
+pub(super) fn sw_blend_rgb565_transform_over_rgb565(
+    uc: &mut Unicorn<()>,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+) {
+    sw_blend_transform_over_rgb565(uc, r0, r1, r2, r3, TransformSrcFmt::Rgb565);
+}
+
+/// `0x0000_70dc`: `sw_blend_argb8565_transform_over_rgb565(...)` (`cf = 5` @ `0x1013_de6e`)
+pub(super) fn sw_blend_argb8565_transform_over_rgb565(
+    uc: &mut Unicorn<()>,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+) {
+    sw_blend_transform_over_rgb565(uc, r0, r1, r2, r3, TransformSrcFmt::Argb8565);
+}
+
+/// `0x0000_70ec`: `sw_blend_argb8888_transform_over_rgb565(...)` (`cf = 27` @ `0x1013_de5e`)
+pub(super) fn sw_blend_argb8888_transform_over_rgb565(
+    uc: &mut Unicorn<()>,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+) {
+    sw_blend_transform_over_rgb565(uc, r0, r1, r2, r3, TransformSrcFmt::Argb8888);
 }

@@ -546,6 +546,14 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             gfx::sw_rotate_matrix_init(uc, r2, r3);
             None
         }
+        0x0000_70d4 => {
+            gfx::sw_blend_rgb565_transform_over_rgb565(uc, r0, r1, r2, r3);
+            None
+        }
+        0x0000_70dc => {
+            gfx::sw_blend_argb8565_transform_over_rgb565(uc, r0, r1, r2, r3);
+            None
+        }
         0x0000_70cc => {
             gfx::sw_transform_area_get_bound(uc, r0, r1, r2, r3);
             None
@@ -800,5 +808,57 @@ mod tests {
         assert_eq!(p0, 0x0000);
         assert!(p1 > 0 && p1 < 0x07e0);
         assert_eq!(p2, 0x07e0);
+    }
+
+    #[test]
+    fn rom_sw_blend_transform_rgb565_and_argb8565_copy_and_blend() {
+        let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS).unwrap();
+        install_virtual_rom(&mut uc).unwrap();
+        uc.mem_map(0x2ff0_0000, 0x1000, Prot::ALL).unwrap();
+        let mat = 0x2ff0_0400u32;
+        let sp = 0x2ff0_0300u32;
+        // Identity transform: angle=0, scale=(256, 256), pivot=(0, 0)
+        for (i, w) in [0i32, 0, 0, 256, 256].iter().enumerate() {
+            uc.mem_write((sp + (i * 4) as u32) as u64, &w.to_le_bytes()).unwrap();
+        }
+        uc.mem_write((sp + 16) as u64, &mat.to_le_bytes()).unwrap();
+        uc.reg_write(RegisterARM::SP, sp as u64).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xd0);
+
+        // Set up 11-arg transform blit stack: src_w=2, src_h=1, x1=0, y1=0, w=2, h=1, mat_ptr=mat
+        for (i, w) in [2u32, 1, 0, 0, 2, 1, mat].iter().enumerate() {
+            uc.mem_write((sp + (i * 4) as u32) as u64, &w.to_le_bytes()).unwrap();
+        }
+        let dst = 0x2ff0_0100u32;
+        let src = 0x2ff0_0200u32;
+        // 1. 0x70d4 RGB565 identity transform copy
+        uc.mem_write(dst as u64, &[0u8; 4]).unwrap();
+        let mut s565 = [0u8; 4];
+        s565[0..2].copy_from_slice(&0xf800u16.to_le_bytes());
+        s565[2..4].copy_from_slice(&0x001fu16.to_le_bytes());
+        uc.mem_write(src as u64, &s565).unwrap();
+        uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
+        uc.reg_write(RegisterARM::R1, src as u64).unwrap();
+        uc.reg_write(RegisterARM::R2, 4).unwrap();
+        uc.reg_write(RegisterARM::R3, 4).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xd4);
+        assert_eq!(uc.mem_read_as_vec(dst as u64, 4).unwrap(), s565);
+
+        // 2. 0x70dc ARGB8565 identity transform blend (px0 alpha=0, px1 alpha=255 green)
+        uc.mem_write(dst as u64, &[0u8; 4]).unwrap();
+        let mut s8565 = [0u8; 6];
+        s8565[0..2].copy_from_slice(&0xf800u16.to_le_bytes());
+        s8565[2] = 0; // transparent
+        s8565[3..5].copy_from_slice(&0x07e0u16.to_le_bytes());
+        s8565[5] = 255; // opaque green
+        uc.mem_write(src as u64, &s8565).unwrap();
+        uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
+        uc.reg_write(RegisterARM::R1, src as u64).unwrap();
+        uc.reg_write(RegisterARM::R2, 4).unwrap();
+        uc.reg_write(RegisterARM::R3, 6).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xdc);
+        let out = uc.mem_read_as_vec(dst as u64, 4).unwrap();
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0x0000);
+        assert_eq!(u16::from_le_bytes([out[2], out[3]]), 0x07e0);
     }
 }
