@@ -34,7 +34,9 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
         let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as usize;
         let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as usize;
         if line_len > 0 && line_cnt > 0 && line_len * line_cnt <= 2 * 1024 * 1024 {
-            for y in 0..line_cnt {
+            let rev = dst_cpu > src_cpu;
+            for idx in 0..line_cnt {
+                let y = if rev { line_cnt - 1 - idx } else { idx };
                 if let Ok(row) = uc.mem_read_as_vec(src_cpu + (y * src_str) as u64, line_len) {
                     let _ = uc.mem_write(dst_cpu + (y * dst_str) as u64, &row);
                 }
@@ -43,9 +45,13 @@ pub(super) fn execute_sdma2(uc: &mut Unicorn<()>, mm: &MmioState, ctl: u32, dst:
             let _ = uc.mem_write(dst_cpu, &buf);
         }
     } else if (ctl & 0x0100_0000) != 0 {
-        // Solid fill using color registers written at 0x4007_8d00..0x4007_8d08.
+        // Solid fill using color word at 0x4007_8d00 (packed RGB565 pair or 32-bit pattern).
         let c0 = mm.regs.get(&0x4007_8d00).copied().unwrap_or(0) as u32;
-        let fill = vec![(c0 & 0xff) as u8; n];
+        let mut fill = vec![0u8; n];
+        let pat = c0.to_le_bytes();
+        for (i, b) in fill.iter_mut().enumerate() {
+            *b = pat[i & 3];
+        }
         let _ = uc.mem_write(dst_cpu, &fill);
     }
 }

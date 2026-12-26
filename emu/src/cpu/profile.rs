@@ -57,8 +57,9 @@ pub(crate) struct FirmwareProfile {
     pub k_thread_priority_set_addr: Option<u64>,
     /// `go_home_view_59()` (`0x100f_4510` on v1.0.6): returns to `dial_ui` (view 59).
     pub go_home_addr: Option<u64>,
-    /// `open_activity_list()` (`0x100d_df5c` on v1.0.6): opens `activity_list_view` (view `0x61` / 97).
-    pub open_activity_list_addr: Option<u64>,
+    /// `open_app_list()` (`0x100d_2100` on v1.0.6): opens `apps_view` (`0x86`) or
+    /// `apps_waterfall_view` (`0xd0`) with the real presenter (`0x101b_4c44`) based on user setting.
+    pub open_app_list_addr: Option<u64>,
     /// `open_sport_list()` (`0x100e_0f48` on v1.0.6): opens `sport_list_view` (Workouts, view `0x58` / 88).
     pub open_workouts_addr: Option<u64>,
 }
@@ -425,14 +426,15 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
-        let open_activity_list_addr = find_unique(
+        let open_app_list_addr = find_unique(
             xip,
             &[
-                0x80, 0xb5, 0x00, 0x20, 0x06, 0xf0, 0x66, 0xfd, 0x02, 0x49, 0x61, 0x20, 0xbd,
-                0xe8, 0x80, 0x40, 0x17, 0xf0, 0x3d, 0xbe,
+                0xbf, 0xff, 0x1e, 0xf0, 0x5d, 0xfd, 0xed, 0xf7, 0x69, 0xff, 0x04, 0x46, 0x07,
+                0x48, 0x42, 0x68, 0x12, 0xb1, 0x06, 0x48, 0x00, 0x21, 0x90, 0x47, 0x05, 0x49,
+                0x86, 0x20, 0x00, 0x2c, 0x08, 0xbf, 0xd0, 0x20, 0xfc, 0xf7,
             ],
         )
-        .map(|off| FLASH_BASE + off as u64);
+        .map(|off| FLASH_BASE + off as u64 - 4);
 
         let open_workouts_addr = find_unique(
             xip,
@@ -467,7 +469,7 @@ impl FirmwareProfile {
             bind_result_done_addr,
             k_thread_priority_set_addr,
             go_home_addr,
-            open_activity_list_addr,
+            open_app_list_addr,
             open_workouts_addr,
         }
     }

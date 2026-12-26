@@ -764,7 +764,7 @@ use super::*;
         assert_eq!(p.bind_result_done_addr, Some(0x1009_8d28));
         assert_eq!(p.k_thread_priority_set_addr, Some(0x100f_05d4));
         assert_eq!(p.go_home_addr, Some(0x100f_4510));
-        assert_eq!(p.open_activity_list_addr, Some(0x100d_df5c));
+        assert_eq!(p.open_app_list_addr, Some(0x100d_2100));
         assert_eq!(p.open_workouts_addr, Some(0x100e_0f48));
     }
 
@@ -981,6 +981,61 @@ use super::*;
             .filter(|&(x, y)| is_blue(&rgba, x, y))
             .count();
         assert!(fitbeing_blue > 200, "expected blue 'Fitbeing' A2 text pixels, got {fitbeing_blue}");
+    }
+
+    #[test]
+    fn real_firmware_crown_opens_apps_waterfall_view() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let w0 = s.idle_wfi_hits;
+        for _ in 0..3_500 {
+            if s.idle_wfi_hits >= w0 + 300 || s.stop_reason.is_some() {
+                break;
+            }
+            let _ = s.step_n(200_000);
+        }
+        assert!(s.press_crown_button(true), "open_app_list (0x100d_2100) should succeed");
+        let w1 = s.idle_wfi_hits;
+        let mut last = w1;
+        for _ in 0..4_000 {
+            if s.idle_wfi_hits >= w1 + 600 || s.stop_reason.is_some() {
+                break;
+            }
+            let _ = s.step_n(200_000);
+            if s.idle_wfi_hits >= last + 16 {
+                last = s.idle_wfi_hits;
+                let _ = s.tick_ui_vsync();
+                let _ = s.pump_lvgl_task_handler();
+            }
+        }
+        assert!(s.stop_reason.is_none(), "unexpected stop: {:?}", s.stop_reason);
+        let rgba = s.read_framebuffer_rgba(466, 466).expect("applist fb");
+        // Verify white app-list labels ("Activity", "Workout", "Workout Records") next to icons.
+        let labels_white = (60..420)
+            .flat_map(|y| (170..380).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32 > 600
+            })
+            .count();
+        assert!(
+            labels_white > 3_000,
+            "expected real apps_waterfall_view labels, got {labels_white}"
+        );
     }
 
     #[test]
