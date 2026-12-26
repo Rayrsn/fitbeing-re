@@ -512,6 +512,10 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             let _ = uc.reg_write(RegisterARM::R0, written);
             None
         }
+        0x0000_70a0 => {
+            gfx::sw_blend_a8_over_rgb565(uc, r0, r1, r2, r3);
+            None
+        }
         0x0000_70b8 => {
             gfx::sw_blend_argb8888_over_rgb565(uc, r0, r1, r2, r3);
             None
@@ -703,5 +707,34 @@ mod tests {
         assert_eq!(call(&mut uc, 0xc0, 2700), 0);
         assert_eq!(call(&mut uc, 0xc4, 2700), -q30);
         assert_eq!(call(&mut uc, 0xc0, 3600), q30);
+    }
+
+    #[test]
+    fn rom_sw_blend_a8_over_rgb565_blends_zero_half_and_full_alpha() {
+        let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS).unwrap();
+        install_virtual_rom(&mut uc).unwrap();
+        uc.mem_map(0x2ff0_0000, 0x1000, Prot::ALL).unwrap();
+        // 3 RGB565 pixels initialized to black (0x0000)
+        let dst = 0x2ff0_0100u32;
+        let mask = 0x2ff0_0200u32;
+        let sp = 0x2ff0_0300u32;
+        uc.mem_write(dst as u64, &[0u8; 6]).unwrap();
+        uc.mem_write(mask as u64, &[0u8, 128u8, 255u8]).unwrap();
+        uc.mem_write(sp as u64, &3u32.to_le_bytes()).unwrap(); // mask_stride
+        uc.mem_write((sp + 4) as u64, &3u32.to_le_bytes()).unwrap(); // w
+        uc.mem_write((sp + 8) as u64, &1u32.to_le_bytes()).unwrap(); // h
+        uc.reg_write(RegisterARM::SP, sp as u64).unwrap();
+        uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
+        uc.reg_write(RegisterARM::R1, mask as u64).unwrap();
+        uc.reg_write(RegisterARM::R2, 0xffff_0000u64).unwrap(); // opaque red
+        uc.reg_write(RegisterARM::R3, 6u64).unwrap(); // dst_stride
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xa0);
+        let out = uc.mem_read_as_vec(dst as u64, 6).unwrap();
+        let p0 = u16::from_le_bytes([out[0], out[1]]);
+        let p1 = u16::from_le_bytes([out[2], out[3]]);
+        let p2 = u16::from_le_bytes([out[4], out[5]]);
+        assert_eq!(p0, 0x0000); // alpha 0 -> unchanged
+        assert!(p1 > 0 && p1 < 0xf800); // alpha 128 -> half red
+        assert_eq!(p2, 0xf800); // alpha 255 -> full red
     }
 }

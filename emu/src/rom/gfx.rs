@@ -62,6 +62,72 @@ pub(super) fn sw_transform_area_get_bound(
     }
 }
 
+/// `0x0000_70a0`: `sw_blend_a8_over_rgb565(dst, mask, color_argb, dst_stride, mask_stride, w, h)`
+///
+/// Verified from `v1.0.6` caller @ `0x1019_8784..0x1019_87f0` (blends an A8 alpha mask in
+/// `color_argb` onto an RGB565 destination buffer).
+pub(super) fn sw_blend_a8_over_rgb565(
+    uc: &mut Unicorn<()>,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+) {
+    let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+    let mask_stride = read_u32_le(uc, sp) as usize;
+    let w = read_u32_le(uc, sp + 4) as usize;
+    let h = read_u32_le(uc, sp + 8) as usize;
+    let dst = r0 as u64;
+    let mask = r1 as u64;
+    let dst_stride = r3 as usize;
+    let ca = (r2 >> 24) & 0xff;
+    let sr = ((r2 >> 16) & 0xff) >> 3;
+    let sg = ((r2 >> 8) & 0xff) >> 2;
+    let sb = (r2 & 0xff) >> 3;
+
+    if dst != 0
+        && mask != 0
+        && ca > 0
+        && w > 0
+        && h > 0
+        && w <= 466
+        && h <= 466
+        && dst_stride >= w * 2
+        && mask_stride >= w
+    {
+        for y in 0..h {
+            let m_addr = mask + (y * mask_stride) as u64;
+            let d_addr = dst + (y * dst_stride) as u64;
+            if let (Ok(m_row), Ok(mut d_row)) = (
+                uc.mem_read_as_vec(m_addr, w),
+                uc.mem_read_as_vec(d_addr, w * 2),
+            ) {
+                for x in 0..w {
+                    let a = ((m_row[x] as u32) * ca) / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let out_p = if a == 255 {
+                        ((sr << 11) | (sg << 5) | sb) as u16
+                    } else {
+                        let d = u16::from_le_bytes([d_row[x * 2], d_row[x * 2 + 1]]);
+                        let dr = ((d >> 11) & 0x1f) as u32;
+                        let dg = ((d >> 5) & 0x3f) as u32;
+                        let db = (d & 0x1f) as u32;
+                        let inv = 255 - a;
+                        (((sr * a + dr * inv) / 255) << 11
+                            | ((sg * a + dg * inv) / 255) << 5
+                            | ((sb * a + db * inv) / 255)) as u16
+                    };
+                    d_row[x * 2..x * 2 + 2].copy_from_slice(&out_p.to_le_bytes());
+                }
+                let _ = uc.mem_write(d_addr, &d_row);
+            }
+        }
+    }
+    let _ = uc.reg_write(RegisterARM::R0, 0);
+}
+
 /// `0x0000_70b8`: `sw_blend_argb8888_over_rgb565(dst, src, dst_stride, src_stride, w, h)`
 pub(super) fn sw_blend_argb8888_over_rgb565(
     uc: &mut Unicorn<()>,
