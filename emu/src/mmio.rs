@@ -422,6 +422,7 @@ impl MmioState {
                 && !(0x4000_c000..=0x4000_cfff).contains(&addr)
                 && !(0x4004_4000..=0x4004_8fff).contains(&addr)
                 && !(0x4006_8000..=0x4006_8fff).contains(&addr)
+                && !(0x4003_c008..=0x4003_c00c).contains(&addr)
             {
                 let cnt = {
                     let e = self.poll_counts.entry((pc, addr)).or_insert(0);
