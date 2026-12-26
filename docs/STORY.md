@@ -293,7 +293,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `60a4ff1` | Verified `DAC_0` (`0x4005_c000`) registers (`c2b2a4f`); **65/65 tests passing** |
 | 2026-12-26 | `bb8e75a` | Shadowed `VGLite` `STATE` regs (`af6165a`) and implemented Mask ROM `0x70a0` `sw_blend_a8_over_rgb565` (`33573c6`); **66/66 tests passing** |
 | 2026-12-26 | `285d6a0` | Implemented verified Mask ROM `0x70c8` (`sw_rotate_point`, `19a1dcb`); **67/67 tests passing** |
-| 2026-12-26 | `rom-70a8` | Decoded `tbb` @ `0x1013_e06a` (`cf=4` RGB565, `cf=5` ARGB8565 → `0x70a8`, `cf=14` A8 → `0x70a0`, `cf=21` → `0x70b0`, `cf=27` ARGB8888 → `0x70b8`) and implemented verified `0x0000_70a8` (`sw_blend_argb8565_over_rgb565`, **23/27** referenced `v1.0.6` ROM slots implemented; 4 unverified slots left: `0x70b0`, `0x70d4`, `0x70dc`, `0x70e4`) |
+| 2026-12-26 | `728c95d` | Decoded `tbb` @ `0x1013_e06a` and implemented Mask ROM `0x70a8` (`sw_blend_argb8565_over_rgb565`, `efb1fcb`); **68/68 tests passing** |
+| 2026-12-26 | `rom-70d4-70dc` | Decoded transform `tbb` @ `0x1013_ddf6` (`cf=4` RGB565 → `0x70d4`, `cf=5` ARGB8565 → `0x70dc`, `cf=21` → `0x70e4`, `cf=27` ARGB8888 → `0x70ec`), unified `sw_blend_transform_over_rgb565` in `emu/src/rom/gfx.rs`, and implemented verified `0x70d4` & `0x70dc` (**25/27** referenced `v1.0.6` Mask ROM slots implemented — only `cf=21` pair `0x70b0`/`0x70e4` left!) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
