@@ -1,5 +1,6 @@
-//! `krono-os` v0.3.0 — Clean-room `#![no_std]` Rust watch OS kernel with fluid animations.
-//! Zero assets copied from stock firmware dumps.
+//! `krono-os` v0.4.0 — Clean-room `#![no_std]` Rust watch OS kernel.
+//! Anti-aliased SDF graphics, live drag-following transitions, DAC audio clicks,
+//! and full touch/crown/button IRQ support. Zero assets from stock firmware dumps.
 
 #![no_std]
 #![no_main]
@@ -13,20 +14,22 @@ use anim::{blit_slide_horizontal, Tween};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use hal::{
-    cst816t_read_touch, gpio_clear_tp_irq, gpio_tp_pressed_pin, hx3918_read_hr_spo2,
-    read_battery_pct, read_buttons, read_rtc_time, sdma2_copy, set_backlight, set_motor,
-    uart1_read_byte, wdt_kick, FB_HEIGHT, FB_WIDTH, NVIC_ISER0, NVIC_ISER1, PSRAM_BACK_ADDR,
-    PSRAM_FB_ADDR,
+    bt_mailbox_present, cst816t_read_touch, dac_play_beep, gpio_clear_tp_irq,
+    hx3918_read_hr_spo2, read_battery_pct, read_rtc_time, sdma2_copy, set_backlight, set_motor,
+    uart1_read_byte, wdt_kick, FB_HEIGHT, FB_WIDTH, GPIOA_IRQ_PD, GPIOB_IRQ_PD, NVIC_ISER0,
+    NVIC_ISER1, PSRAM_BACK_ADDR, PSRAM_FB_ADDR,
 };
 use ui::{
-    render_screen, OsState, SCREEN_COUNT, SCREEN_HEALTH, SCREEN_SETTINGS, SCREEN_STOPWATCH,
-    SCREEN_WATCH,
+    render_screen, render_screen_id, OsState, SCREEN_COUNT, SCREEN_HEALTH, SCREEN_SETTINGS,
+    SCREEN_STOPWATCH, SCREEN_WATCH,
 };
 
 const PSRAM_PREV_ADDR: usize = 0x3810_0000;
 
 static IRQ_TOUCH: AtomicBool = AtomicBool::new(false);
-static IRQ_BTN: AtomicBool = AtomicBool::new(false);
+static IRQ_BTN_CROWN: AtomicBool = AtomicBool::new(false);
+static IRQ_BTN_SIDE: AtomicBool = AtomicBool::new(false);
+static IRQ_CROWN_ROT: AtomicBool = AtomicBool::new(false);
 static IRQ_TICK: AtomicBool = AtomicBool::new(false);
 static TAP_COUNT: AtomicU32 = AtomicU32::new(0);
 static BTN_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -74,8 +77,8 @@ pub static __EXCEPTIONS: [unsafe extern "C" fn(); 14] = [
 pub static __IRQS: [unsafe extern "C" fn(); 64] = {
     let mut table: [unsafe extern "C" fn(); 64] = [Noop_Handler; 64];
     table[2] = SysTick_Handler; // IRQ 2: TIMER0
-    table[36] = Button_Handler; // IRQ 36: GPIOA (crown/side buttons)
-    table[37] = Touch_Handler;  // IRQ 37: GPIOB pin 31 (CST816T touch)
+    table[36] = Gpio_Handler;   // IRQ 36: GPIOA alias
+    table[37] = Gpio_Handler;   // IRQ 37: unified GPIOA/GPIOB IRQ in ATS3085S/krono-emu
     table
 };
 
@@ -93,15 +96,27 @@ unsafe fn present_backbuffer() {
     sdma2_copy(PSRAM_BACK_ADDR as u32, PSRAM_FB_ADDR as u32, total);
 }
 
+unsafe fn click_sound(state: &OsState, high: bool) {
+    if state.sound_on {
+        if high {
+            dac_play_beep(8, 12, 9000);
+        } else {
+            dac_play_beep(12, 10, 7000);
+        }
+    }
+}
+
 unsafe fn switch_screen(state: &mut OsState, target: u8, from_right: bool) {
     if target == state.screen {
         return;
     }
     snapshot_prev_frame();
     state.screen = target;
+    state.dragging = false;
+    state.drag_offset_x = 0;
     let start_x = if from_right { FB_WIDTH as i32 } else { -(FB_WIDTH as i32) };
     state.slide_tween.snap(start_x);
-    state.slide_tween.start_to(0, 240);
+    state.slide_tween.start_to(0, 220);
     state.slide_tween.tick(16);
     state.dirty = true;
 }
@@ -112,38 +127,50 @@ unsafe fn handle_tap(state: &mut OsState, x: u16, y: u16) {
     state.dirty = true;
     match state.screen {
         SCREEN_WATCH => {
-            if (120..=346).contains(&x) && (335..=415).contains(&y) {
+            if (120..=346).contains(&x) && (328..=400).contains(&y) {
+                click_sound(state, true);
                 switch_screen(state, SCREEN_SETTINGS, true);
             }
         }
         SCREEN_HEALTH => {
-            if (130..=336).contains(&x) && (350..=415).contains(&y) {
+            if (130..=336).contains(&x) && (344..=410).contains(&y) {
+                click_sound(state, true);
                 switch_screen(state, SCREEN_STOPWATCH, true);
             }
         }
         SCREEN_STOPWATCH => {
-            if (85..=225).contains(&x) && (280..=340).contains(&y) {
+            if (85..=230).contains(&x) && (274..=340).contains(&y) {
                 state.sw_running = !state.sw_running;
-            } else if (238..=380).contains(&x) && (280..=340).contains(&y) {
+                click_sound(state, state.sw_running);
+            } else if (238..=382).contains(&x) && (274..=340).contains(&y) {
                 state.sw_running = false;
                 state.sw_elapsed_ds = 0;
-            } else if (130..=336).contains(&x) && (350..=415).contains(&y) {
+                click_sound(state, false);
+            } else if (130..=336).contains(&x) && (344..=410).contains(&y) {
+                click_sound(state, true);
                 switch_screen(state, SCREEN_SETTINGS, true);
             }
         }
         SCREEN_SETTINGS => {
-            if (90..=215).contains(&x) && (200..=255).contains(&y) {
+            if (85..=220).contains(&x) && (180..=238).contains(&y) {
                 state.brightness = state.brightness.saturating_sub(20).max(20);
                 state.brightness_tween.start_to(state.brightness as i32, 180);
                 set_backlight(state.brightness);
-            } else if (250..=380).contains(&x) && (200..=255).contains(&y) {
+                click_sound(state, false);
+            } else if (246..=382).contains(&x) && (180..=238).contains(&y) {
                 state.brightness = (state.brightness + 20).min(100);
                 state.brightness_tween.start_to(state.brightness as i32, 180);
                 set_backlight(state.brightness);
-            } else if (110..=356).contains(&x) && (268..=326).contains(&y) {
+                click_sound(state, true);
+            } else if (80..=228).contains(&x) && (244..=306).contains(&y) {
                 state.motor_on = !state.motor_on;
                 set_motor(state.motor_on);
-            } else if (120..=346).contains(&x) && (340..=420).contains(&y) {
+                click_sound(state, state.motor_on);
+            } else if (238..=386).contains(&x) && (244..=306).contains(&y) {
+                state.sound_on = !state.sound_on;
+                click_sound(state, state.sound_on);
+            } else if (120..=346).contains(&x) && (326..=400).contains(&y) {
+                click_sound(state, false);
                 switch_screen(state, SCREEN_WATCH, false);
             }
         }
@@ -161,7 +188,6 @@ fn feed_gps_byte(b: u8, nmea_pos: &mut usize, nmea_buf: &mut [u8; 80], state: &m
         *nmea_pos += 1;
     }
     if b == b'\n' && *nmea_pos >= 20 && &nmea_buf[..6] == b"$GPGGA" {
-        // Count commas to locate fix quality (field 6) and sats (field 7).
         let mut commas = 0usize;
         let mut sats = 0u8;
         for &c in &nmea_buf[..*nmea_pos] {
@@ -199,6 +225,8 @@ pub unsafe extern "C" fn Reset_Handler() {
         brightness: 80,
         brightness_tween: Tween::new(80),
         motor_on: false,
+        sound_on: true,
+        bt_on: bt_mailbox_present(),
         battery_pct: read_battery_pct(),
         hr_bpm: init_hr,
         spo2_pct: init_spo2,
@@ -211,14 +239,16 @@ pub unsafe extern "C" fn Reset_Handler() {
         last_btns: 0,
         pulse_phase: 0,
         slide_tween: Tween::new(0),
+        dragging: false,
+        drag_offset_x: 0,
         dirty: true,
     };
 
     let mut prev_pressed = false;
     let mut touch_down_x = 0u16;
+    let mut touch_down_y = 0u16;
     let mut touch_cur_x = 0u16;
-    let mut touch_cur_y = 0u16;
-    let mut prev_btn = false;
+    let mut touch_moved = false;
     let mut nmea_buf = [0u8; 80];
     let mut nmea_pos = 0usize;
     let mut tick_accum_ms = 0u32;
@@ -235,44 +265,102 @@ pub unsafe extern "C" fn Reset_Handler() {
             }
         }
 
-        // Touch press / swipe / release handling
-        if IRQ_TOUCH.swap(false, Ordering::AcqRel) || gpio_tp_pressed_pin() {
+        // Touch press / live drag / tap-on-release handling
+        if IRQ_TOUCH.swap(false, Ordering::AcqRel) {
             let s = cst816t_read_touch();
             gpio_clear_tp_irq();
             if s.pressed {
                 if !prev_pressed {
                     touch_down_x = s.x;
-                    // Also trigger immediate tap response for single-shot touch tests
-                    handle_tap(&mut state, s.x, s.y);
+                    touch_down_y = s.y;
+                    touch_cur_x = s.x;
+                    touch_moved = false;
+                } else {
+                    touch_cur_x = s.x;
+                    let dx = (s.x as i32) - (touch_down_x as i32);
+                    if dx.abs() >= 18 {
+                        if !state.dragging {
+                            snapshot_prev_frame();
+                            state.dragging = true;
+                            touch_moved = true;
+                        }
+                        state.drag_offset_x = dx.clamp(-(FB_WIDTH as i32) + 4, (FB_WIDTH as i32) - 4);
+                        state.dirty = true;
+                    }
                 }
-                touch_cur_x = s.x;
-                touch_cur_y = s.y;
                 prev_pressed = true;
             } else if prev_pressed {
-                let dx = (touch_cur_x as i32) - (touch_down_x as i32);
-                if dx <= -70 {
-                    let next_s = (state.screen + 1) % SCREEN_COUNT;
-                    switch_screen(&mut state, next_s, true);
-                } else if dx >= 70 {
-                    let prev_s = if state.screen == 0 { SCREEN_COUNT - 1 } else { state.screen - 1 };
-                    switch_screen(&mut state, prev_s, false);
+                if touch_moved {
+                    let dx = (touch_cur_x as i32) - (touch_down_x as i32);
+                    state.dragging = false;
+                    state.drag_offset_x = 0;
+                    if dx <= -55 {
+                        let next_s = (state.screen + 1) % SCREEN_COUNT;
+                        state.screen = next_s;
+                        state.slide_tween.snap(FB_WIDTH as i32 + dx);
+                        state.slide_tween.start_to(0, 200);
+                        click_sound(&state, true);
+                    } else if dx >= 55 {
+                        let prev_s = if state.screen == 0 {
+                            SCREEN_COUNT - 1
+                        } else {
+                            state.screen - 1
+                        };
+                        state.screen = prev_s;
+                        state.slide_tween.snap(-(FB_WIDTH as i32) + dx);
+                        state.slide_tween.start_to(0, 200);
+                        click_sound(&state, false);
+                    } else {
+                        // Cancel swipe: snap cleanly back
+                        state.slide_tween.snap(0);
+                    }
+                    state.dirty = true;
+                } else {
+                    handle_tap(&mut state, touch_down_x, touch_down_y);
                 }
-                let _ = touch_cur_y;
                 prev_pressed = false;
+                touch_moved = false;
             }
-        } else {
-            prev_pressed = false;
         }
 
-        // Crown / side button cycles screens cleanly
-        let (crown, side) = read_buttons();
-        let any_btn = crown || side || IRQ_BTN.swap(false, Ordering::AcqRel);
-        if any_btn && !prev_btn {
+        // Crown button (GPIOA pin 10): Watchface -> Sensors; any other screen -> Home!
+        if IRQ_BTN_CROWN.swap(false, Ordering::AcqRel) {
             state.last_btns = BTN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-            let next_s = (state.screen + 1) % SCREEN_COUNT;
-            switch_screen(&mut state, next_s, true);
+            click_sound(&state, true);
+            if state.screen == SCREEN_WATCH {
+                switch_screen(&mut state, SCREEN_HEALTH, true);
+            } else {
+                switch_screen(&mut state, SCREEN_WATCH, false);
+            }
         }
-        prev_btn = crown || side;
+
+        // Side button (GPIOA pin 11): jump to Stopwatch, or toggle START/PAUSE if already there!
+        if IRQ_BTN_SIDE.swap(false, Ordering::AcqRel) {
+            state.last_btns = BTN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if state.screen == SCREEN_STOPWATCH {
+                state.sw_running = !state.sw_running;
+                click_sound(&state, state.sw_running);
+                state.dirty = true;
+            } else {
+                click_sound(&state, true);
+                switch_screen(&mut state, SCREEN_STOPWATCH, true);
+            }
+        }
+
+        // Crown scroll wheel (GPIOB pin 29): cycle screens (or bump brightness in Settings)
+        if IRQ_CROWN_ROT.swap(false, Ordering::AcqRel) {
+            if state.screen == SCREEN_SETTINGS {
+                let next_bl = if state.brightness >= 100 { 20 } else { state.brightness + 20 };
+                state.brightness = next_bl;
+                state.brightness_tween.start_to(next_bl as i32, 160);
+                set_backlight(next_bl);
+                state.dirty = true;
+            } else {
+                let next_s = (state.screen + 1) % SCREEN_COUNT;
+                switch_screen(&mut state, next_s, true);
+            }
+            click_sound(&state, true);
+        }
 
         // Tick animations & timers on SysTick (~16 ms)
         if IRQ_TICK.swap(false, Ordering::AcqRel) {
@@ -307,6 +395,7 @@ pub unsafe extern "C" fn Reset_Handler() {
         if now.sec != state.last_sec {
             state.last_sec = now.sec;
             state.battery_pct = read_battery_pct();
+            state.bt_on = bt_mailbox_present();
             let (hr, spo2) = hx3918_read_hr_spo2();
             state.hr_bpm = hr;
             state.spo2_pct = spo2;
@@ -316,7 +405,27 @@ pub unsafe extern "C" fn Reset_Handler() {
         }
 
         if state.dirty {
-            if !state.slide_tween.done() {
+            if state.dragging {
+                let target_s = if state.drag_offset_x < 0 {
+                    (state.screen + 1) % SCREEN_COUNT
+                } else if state.screen == 0 {
+                    SCREEN_COUNT - 1
+                } else {
+                    state.screen - 1
+                };
+                render_screen_id(PSRAM_BACK_ADDR as u32, target_s, &state);
+                let sx = if state.drag_offset_x < 0 {
+                    FB_WIDTH as i32 + state.drag_offset_x
+                } else {
+                    -(FB_WIDTH as i32) + state.drag_offset_x
+                };
+                blit_slide_horizontal(
+                    PSRAM_FB_ADDR as *mut u16,
+                    PSRAM_PREV_ADDR as *const u16,
+                    PSRAM_BACK_ADDR as *const u16,
+                    sx,
+                );
+            } else if !state.slide_tween.done() {
                 render_screen(PSRAM_BACK_ADDR as u32, &state);
                 let slide_x = state.slide_tween.value();
                 blit_slide_horizontal(
@@ -341,16 +450,29 @@ pub unsafe extern "C" fn SysTick_Handler() {
     IRQ_TICK.store(true, Ordering::Release);
 }
 
+/// Unified GPIO ISR handling all ATS3085S / `krono-emu` pin interrupts (`IRQ 36` & `IRQ 37`).
 #[no_mangle]
-pub unsafe extern "C" fn Touch_Handler() {
-    gpio_clear_tp_irq();
-    IRQ_TOUCH.store(true, Ordering::Release);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn Button_Handler() {
-    hal::GPIOA_IRQ_PD.write_volatile((1 << 10) | (1 << 11));
-    IRQ_BTN.store(true, Ordering::Release);
+pub unsafe extern "C" fn Gpio_Handler() {
+    let pa = GPIOA_IRQ_PD.read_volatile();
+    if pa != 0 {
+        GPIOA_IRQ_PD.write_volatile(pa);
+        if (pa & (1 << 10)) != 0 {
+            IRQ_BTN_CROWN.store(true, Ordering::Release);
+        }
+        if (pa & (1 << 11)) != 0 {
+            IRQ_BTN_SIDE.store(true, Ordering::Release);
+        }
+    }
+    let pb = GPIOB_IRQ_PD.read_volatile();
+    if pb != 0 {
+        GPIOB_IRQ_PD.write_volatile(pb);
+        if (pb & (1 << 31)) != 0 {
+            IRQ_TOUCH.store(true, Ordering::Release);
+        }
+        if (pb & (1 << 29)) != 0 {
+            IRQ_CROWN_ROT.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[no_mangle]
