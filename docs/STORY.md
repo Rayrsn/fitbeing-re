@@ -316,6 +316,7 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `7f8f631` | Added `DAC_0` live host audio playback pipe (`krono-emu boot --play-audio` via `pw-cat`/`paplay`/`aplay`, `7312a50`) and surfaced `bt_adv` state in desktop UI telemetry (`7f8f631`). **`~91.9%` done / `~8.1%` left** |
 | 2026-12-27 | `22be5a2` | Extended `krono-bt-cpu` to **11 Bluetooth LE HCI v5.2 commands** (`a37c667`: supported features, adv params/data, scan rsp data, scan enable) and added continuous **`Live Audio` streaming toggle** in `EmuWorker` & desktop UI (`22be5a2`). **`~92.6%` done / `~7.4%` left** |
 | 2026-12-27 | `77e86a3` | Extended `krono-bt-cpu` to **16 Bluetooth LE HCI v5.2 commands** (added `Disconnect`, `LE_Set_Random_Address`, `LE_Read_White_List_Size`, `LE_Read_Maximum_Data_Length`, `LE_Create_Connection_Cancel`) and surfaced `scan`/`adv`/`rsp` byte telemetry in desktop UI (`77e86a3`). **`~93.1%` done / `~6.9%` left** |
+| 2026-12-27 | `2380baf` | **First real `#![no_std]` Rust OS (`os/`) compiled, packed, verified, booted & AOT-recompiled!** Fixed `ResetVector` struct + added `.header` section (`os/src/main.rs`, `os/memory.x`), built with `thumbv7em-none-eabihf` + `/usr/bin/llvm-objcopy` (682 B → 790 B `.ota`), `verify` 13/13, `boot` 466 `SDMA2` updates `(16, 219, 148, 255)`, `recomp` in `0.37s`! **`~96.1%` done / `~3.9%` left** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
