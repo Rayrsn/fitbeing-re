@@ -268,97 +268,116 @@ impl eframe::App for KronoEmuApp {
         });
 
         egui::SidePanel::left("watch_panel")
-            .exact_width(396.0)
+            .exact_width(420.0)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.add_space(16.0);
-                self.draw_watch_bezel(ui);
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(12.0);
+                    self.draw_watch_bezel(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    let run_label = if self.session.running { "⏸ Pause" } else { "▶ Run" };
-                    if ui.add_sized([92.0, 32.0], egui::Button::new(run_label)).clicked() {
-                        if !self.session.running && self.session.loop_pc.is_some() {
-                            self.session.clear_stall();
-                        }
-                        self.session.running = !self.session.running;
-                    }
-                    if ui.add_sized([80.0, 32.0], egui::Button::new("Step ×1")).clicked() {
-                        self.session.running = false;
-                        let _ = self.session.step_n(1);
-                    }
-                    if ui.add_sized([92.0, 32.0], egui::Button::new("Step ×100")).clicked() {
-                        self.session.running = false;
-                        let _ = self.session.step_n(100);
-                    }
-                    if ui.add_sized([86.0, 32.0], egui::Button::new("Step ×5k")).clicked() {
-                        self.session.running = false;
-                        let _ = self.session.step_n(5_000);
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add_sized([152.0, 30.0], egui::Button::new("↺ Reboot Watch")).clicked() {
-                        self.apply_watch_action(WatchAction::RebootWatch);
-                    }
-                    if ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay").changed() {
-                        self.watch_os.hud_active = self.show_hud_overlay;
-                    }
-                    ui.checkbox(&mut self.prefer_real_fb, "Real FW FB");
-                    if ui.checkbox(&mut self.skip_oobe, "Skip OOBE").changed() {
-                        self.session.set_skip_oobe(self.skip_oobe);
-                    }
-                    if self.prefer_real_fb
-                        && !self.skip_oobe
-                        && self.session.boot_stage == BootStage::DisplayReady
-                        && ui.add_sized([116.0, 26.0], egui::Button::new("Pair (FitBeing)")).clicked()
-                    {
-                        if self.session.simulate_pair() {
-                            self.vsync_until = Some(Instant::now() + Duration::from_secs(12));
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Watch Face:");
-                    let selected_label = self.face_mgr.active_label().to_string();
-                    let mut next_idx = self.face_mgr.selected_idx;
-                    egui::ComboBox::from_id_salt("watch_face_combo")
-                        .width(265.0)
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            for (i, face) in self.face_mgr.faces.iter().enumerate() {
-                                ui.selectable_value(&mut next_idx, i, &face.label);
+                    ui.horizontal(|ui| {
+                        let run_label = if self.session.running { "⏸ Pause" } else { "▶ Run" };
+                        if ui.add_sized([86.0, 30.0], egui::Button::new(run_label)).clicked() {
+                            if !self.session.running && self.session.loop_pc.is_some() {
+                                self.session.clear_stall();
                             }
-                        });
-                    if next_idx != self.face_mgr.selected_idx {
-                        self.face_mgr.select(next_idx);
+                            self.session.running = !self.session.running;
+                        }
+                        if ui.add_sized([74.0, 30.0], egui::Button::new("Step ×1")).clicked() {
+                            self.session.running = false;
+                            let _ = self.session.step_n(1);
+                        }
+                        if ui.add_sized([88.0, 30.0], egui::Button::new("Step ×100")).clicked() {
+                            self.session.running = false;
+                            let _ = self.session.step_n(100);
+                        }
+                        if ui.add_sized([84.0, 30.0], egui::Button::new("Step ×5k")).clicked() {
+                            self.session.running = false;
+                            let _ = self.session.step_n(5_000);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([156.0, 30.0], egui::Button::new("↺ Reboot Watch")).clicked() {
+                            self.apply_watch_action(WatchAction::RebootWatch);
+                        }
+                        if self.prefer_real_fb
+                            && !self.skip_oobe
+                            && self.session.boot_stage == BootStage::DisplayReady
+                        {
+                            let pair_btn = egui::Button::new(
+                                egui::RichText::new("✓ Pair (FitBeing)")
+                                    .color(Color32::from_rgb(10, 12, 16))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(52, 211, 153));
+                            if ui.add_sized([156.0, 30.0], pair_btn).clicked()
+                                && self.session.simulate_pair()
+                            {
+                                self.vsync_until = Some(Instant::now() + Duration::from_secs(12));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut self.show_hud_overlay, "HUD Overlay").changed() {
+                            self.watch_os.hud_active = self.show_hud_overlay;
+                        }
+                        ui.checkbox(&mut self.prefer_real_fb, "Real FW FB");
+                        if ui.checkbox(&mut self.skip_oobe, "Skip OOBE").changed() {
+                            self.session.set_skip_oobe(self.skip_oobe);
+                        }
+                        if ui.checkbox(&mut self.aod_dimmed, "AOD Dim").changed() {
+                            self.watch_os.aod_dimmed = self.aod_dimmed;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Watch Face:");
+                        let selected_label = self.face_mgr.active_label().to_string();
+                        let mut next_idx = self.face_mgr.selected_idx;
+                        egui::ComboBox::from_id_salt("watch_face_combo")
+                            .width(260.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (i, face) in self.face_mgr.faces.iter().enumerate() {
+                                    ui.selectable_value(&mut next_idx, i, &face.label);
+                                }
+                            });
+                        if next_idx != self.face_mgr.selected_idx {
+                            self.face_mgr.select(next_idx);
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Touch/Swipe screen · Scroll/Click Crown · 2nd Btn: Workouts (Hold: HUD)",
+                            )
+                            .weak()
+                            .small(),
+                        )
+                        .wrap(),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.weak(format!(
+                        "Reset: 0x{:08x}  |  Initial SP: 0x{:08x}",
+                        self.session.ota.vectors.reset_handler, self.session.ota.vectors.initial_sp
+                    ));
+                    ui.weak(format!(
+                        "Steps: {}  |  Idle WFI ticks: {}",
+                        self.session.total_steps, self.session.idle_wfi_hits
+                    ));
+                    if self.fb_texture.is_none() {
+                        ui.weak("Face rendered from watchface sprites (OTA lacks /NOR:A).");
                     }
                 });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.aod_dimmed, "AOD Dim").changed() {
-                        self.watch_os.aod_dimmed = self.aod_dimmed;
-                    }
-                });
-                ui.weak("Touch/Swipe screen · Scroll/Click Crown · 2nd Btn: Workouts (Hold: HUD)");
-
-                ui.add_space(10.0);
-                ui.weak(format!(
-                    "Reset: 0x{:08x}  |  Initial SP: 0x{:08x}",
-                    self.session.ota.vectors.reset_handler, self.session.ota.vectors.initial_sp
-                ));
-                ui.weak(format!(
-                    "Steps: {}  |  Idle WFI ticks: {}",
-                    self.session.total_steps, self.session.idle_wfi_hits
-                ));
-                if self.fb_texture.is_none() {
-                    ui.weak("Face rendered from watchface sprites (OTA lacks /NOR:A).");
-                }
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -392,7 +411,7 @@ pub fn launch_ui(ota_path: PathBuf, explicit_face: Option<PathBuf>) -> Result<()
     let app = KronoEmuApp::new(ota_path, explicit_face)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size([1220.0, 760.0])
             .with_min_inner_size([960.0, 640.0]),
         ..Default::default()
     };

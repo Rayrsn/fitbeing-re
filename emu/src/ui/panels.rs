@@ -44,24 +44,33 @@ impl KronoEmuApp {
                 .fill(fill)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let badge = if is_active { "★ ACTIVE" } else { "        " };
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{:<11} off=0x{:08x} size=0x{:06x} mirror={} {}",
-                                part.name, part.offset, part.size, part.mirror_id, badge
+                                "{:<11} off=0x{:08x} size=0x{:06x} mirror={}",
+                                part.name, part.offset, part.size, part.mirror_id
                             ))
                             .monospace(),
                         );
-                        if part.data_len > 0 {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.colored_label(
-                                    Color32::from_rgb(125, 211, 252),
-                                    egui::RichText::new(format!("{} B · CRC 0x{:08x}", part.data_len, part.crc32)).monospace(),
-                                );
-                            });
+                        if is_active {
+                            ui.colored_label(
+                                Color32::from_rgb(52, 211, 153),
+                                egui::RichText::new("★ ACTIVE").monospace().strong(),
+                            );
                         }
                     });
+                    if part.data_len > 0 {
+                        ui.colored_label(
+                            Color32::from_rgb(125, 211, 252),
+                            egui::RichText::new(format!(
+                                "            {} B · CRC 0x{:08x}",
+                                part.data_len, part.crc32
+                            ))
+                            .monospace()
+                            .small(),
+                        );
+                    }
                 });
         }
     }

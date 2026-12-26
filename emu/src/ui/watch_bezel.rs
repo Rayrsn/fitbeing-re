@@ -101,7 +101,7 @@ impl KronoEmuApp {
 
 
     pub(super) fn draw_watch_bezel(&mut self, ui: &mut egui::Ui) {
-        let desired = Vec2::new(370.0, 380.0);
+        let desired = Vec2::new(396.0, 380.0);
         let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
         let p = ui.painter_at(rect);
         let center = rect.center();
