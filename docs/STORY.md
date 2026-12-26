@@ -286,7 +286,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `a13869a` | Wired live Creek BLE TCP server (`krono-emu ble-serve`, `bcfeaa9`), confirmed `res_a`/`res_ext`/`font` are all `sdfs.bin`, added `NVSR` parser + `nvram-ls` (`66ac7f4`); **57/57 tests passing** |
 | 2026-12-26 | `abbf698` | Decoded & verified Actions `PTFS` (`udisk`, `9f562cf`) and `NVSR` CRC-8/MAXIM + hash (`pack_nvsr` + `nvram-set`, verified 3/3 headers & 17/17 items, `a98e80e`); **59/59 tests passing** |
 | 2026-12-26 | `e2034f6` | Added `pack_ptfs` + `ptfs-pack` CLI (`5548512`) and Mask ROM `0x703c` (`strrchr`) + `0x7050` (`strtok_r`) (`9cc3375`); **61/61 tests passing** |
-| 2026-12-26 | `rom-q30-trig` | Implemented verified Mask ROM Q30 trig slots `0x0000_70c0` (`sw_cos30`) and `0x0000_70c4` (`sw_sin30`) (`a269489`, confirmed via 2D rotation matrix @ `0x1019_938e` and `"angle <= 3600"` assertion — **20/27** referenced `v1.0.6` ROM slots implemented, 7 fallback SW blitters left) |
+| 2026-12-26 | `e7f0c45` | Implemented verified Mask ROM Q30 trig `0x70c0` (`sw_cos30`) + `0x70c4` (`sw_sin30`) (`a269489`, **20/27** slots); **62/62 tests passing** |
+| 2026-12-26 | `pwm-audio-mmio` | Recovered exact `ATS3085S` `PWM` (`0x4006_0000`, stride `0x100`, 4 ch, `pwm_cfg @ 0x101c_e490`, regs `+0x00` CTL / `+0x04` MODE / `+0x08` QU_QD / `+0x0c` HIGH / `+0x10` LOW) and `Audio` (`0x4005_c000`, `0x101c_23b4`) from `v1.0.6` `.rodata`/driver; wired `PWM` ch0/ch1 to `SensorState` `backlight_pct`/`motor_on` (`4829cd1`) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
