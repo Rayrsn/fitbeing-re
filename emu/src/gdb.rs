@@ -6,6 +6,8 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 
 /// Computes the 8-bit modulo-256 RSP checksum of `payload`.
 pub fn rsp_checksum(payload: &str) -> u8 {
@@ -143,6 +145,58 @@ impl GdbTarget {
         }
         GdbAction::Reply(String::new())
     }
+
+    /// Runs a single RSP command loop over a TCP/byte stream until the client disconnects,
+    /// `Continue`, or `Step` is requested.
+    pub fn serve_stream<S: Read + Write>(
+        &mut self,
+        stream: &mut S,
+        regs: &[u32; 16],
+        xpsr: u32,
+        read_mem: impl Fn(u32, usize) -> Option<Vec<u8>>,
+        mut write_mem: impl FnMut(u32, &[u8]) -> bool,
+    ) -> std::io::Result<Option<GdbAction>> {
+        let mut buf = String::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+            while let Some(res) = parse_packet(&buf).transpose() {
+                match res {
+                    Ok((pkt, consumed)) => {
+                        buf.drain(..consumed);
+                        stream.write_all(b"+")?;
+                        match self.handle_packet(&pkt, regs, xpsr, &read_mem, &mut write_mem) {
+                            GdbAction::Reply(r) => {
+                                stream.write_all(frame_packet(&r).as_bytes())?;
+                                stream.flush()?;
+                            }
+                            act @ (GdbAction::Continue | GdbAction::Step) => {
+                                stream.flush()?;
+                                return Ok(Some(act));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        buf.clear();
+                        stream.write_all(b"-")?;
+                        stream.flush()?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Binds `127.0.0.1:<port>` and accepts one GDB client connection.
+    pub fn accept_local(port: u16) -> std::io::Result<std::net::TcpStream> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let (stream, _) = listener.accept()?;
+        Ok(stream)
+    }
 }
 
 #[cfg(test)]
@@ -223,5 +277,35 @@ mod tests {
             target.handle_packet("s", &regs, 0, |_, _| None, |_, _| false),
             GdbAction::Step
         );
+    }
+
+    #[test]
+    fn gdb_serve_stream_speaks_rsp_over_tcp_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let client_handle = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).expect("connect");
+            let q = format!("{}{}", frame_packet("?"), frame_packet("c"));
+            c.write_all(q.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let mut buf = [0u8; 64];
+            while resp.len() < 9 {
+                let n = c.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                resp.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(resp).unwrap()
+        });
+        let (mut srv, _) = listener.accept().expect("accept");
+        let mut target = GdbTarget::default();
+        let regs = [0u32; 16];
+        let act = target
+            .serve_stream(&mut srv, &regs, 0x0100_0000, |_, _| None, |_, _| false)
+            .expect("serve");
+        assert_eq!(act, Some(GdbAction::Continue));
+        let wire = client_handle.join().unwrap();
+        assert!(wire.starts_with("+$S05#b8+"), "unexpected RSP wire: {wire:?}");
     }
 }
