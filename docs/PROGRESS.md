@@ -1,6 +1,6 @@
 # `krono-emu` Progress & Remaining Work Report
 
-> **Snapshot:** commit `57b9fe8` · **Date:** 2026-12-26 · **Rust codebase:** `~21,170` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`76 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
+> **Snapshot:** commit `8056b9d` · **Date:** 2026-12-26 · **Rust codebase:** `~21,340` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` starter) · **CLI:** `19` subcommands · **Tests:** **`78 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings**.
 
 This document quantifies **how much of the full `krono-emu` + custom-OS playground is complete vs. what remains**, using **verified repository facts, live CLI output, and explicit weighting** rather than guesswork.
 
@@ -42,7 +42,7 @@ pie showData
 | 1 | **Firmware Boot, OOBE, UI & Core Watch Flows** | 18% | 98% | 2% | 17.64% | 0.36% | Full `v1.0.6` boot → OOBE → pairing → watchface → `apps_view` → `sport_list_view` → notifications → `go_home` verified. Minor gap: KDE Wayland (`wayland-1`) pauses `eframe` callbacks when occluded. |
 | 2 | **ATS3085S Mask ROM & `p_spinor_api`** | 10% | 97% | 3% | 9.70% | 0.30% | **`27/27 (100%)`** of `v1.0.6`-referenced `movw 0x70xx` slots implemented + `p_spinor_api`. `-3%` caveat: exact `cf=21` channel ordering (`0x70b0`/`0x70e4`) is unobservable without silicon Mask ROM dump. |
 | 3 | **16 MiB SPI NOR Flash & Filesystem Tools** | 14% | 97% | 3% | 13.58% | 0.42% | `16/16` `ACPT` entries parsed, `13/16` partitions dumped (**`99.93%` of bytes**). Byte-exact `sdfs-pack`, `nvram-set` (`CRC-8/MAXIM` + hash), `ptfs-pack`, `pack-nor`, `pack-ota`, `flash-extract`/`replace`. `-3%`: missing `fw0_boot`, `fw1_boot`, `fw1_para` (`3 × 4 KiB`). |
-| 4 | **Pure-Rust AOT Recompiler (`emu/src/recomp/`)** | 16% | 90% | 10% | 14.40% | 1.60% | `15,917` funcs / `164,813` insns compiled; VFP `vpush`/`vpop` + `S0..S31` sync + ABI size guard; mid-block CFG leaders; Mask ROM stub inlining; pure-Rust `arch_swap` (`0x10059f46`) `PendSV` unmasking. **`apps_scroll` `95.5%` native (`21.8 ms`)**, **`go_home` `96.0%` native (`833.8 ms`)**. Remaining: `z_arm_pendsv` restore tail (`0x1000_11dc`, `8,723` exits), `VLDMIA`/`VMSR`/`FPSCR`, `MSR PSP`. |
+| 4 | **Pure-Rust AOT Recompiler (`emu/src/recomp/`)** | 16% | 94% | 6% | 15.04% | 0.96% | `15,918` funcs / `164,819` insns compiled; VFP `vpush`/`vpop`/`vldmia`/`vstmia`/`vmsr fpscr`, `msr msp/psp`, ABI size guard; mid-block CFG leaders; Mask ROM stub inlining; **real `v1.0.6` `z_arm_pendsv` (`0x1000_11dc`) executes 100% natively**. **`apps_scroll` `95.8%` native (`19.6 ms`)**, **`go_home` `96.4%` native (`767.0 ms`, `9.62×` faster)**. Remaining: pure-Rust hardware IRQ dispatch (beyond `PendSV`) and rare `IT`/VFP edge cases. |
 | 5 | **Display & GPU (`DE`/`PATH_FILL`/`SDMA2`/`VGLite`)** | 14% | 68% | 32% | 9.52% | 4.48% | Async `krono-gpu-de` thread with `DE`/`PATH_FILL`/`SDMA2` works end-to-end. `VGLite` (`0x4007_0000`) has register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, and nested `CALL`/`RETURN` RGB565 solid fill. **Major gap:** no full Vivante vector path rasterization, gradients, or textured blits. |
 | 6 | **Peripherals, Sensors, BLE & Audio (`DAC_0`/`I2STX`)** | 12% | 65% | 35% | 7.80% | 4.20% | Working: `CST816T` touch + `GPIOB31` + `I2C_0`, `LIS2DH12`/`HX3918` (`I2C_1`), `UART_1` `$GPGGA` NMEA, `WDT`, `PWM` (backlight/motor), `PMUADC`, `RTC`, `SPI2`, `DMA0`, `BT` mailbox thread (`krono-bt-cpu`), Creek BLE TCP bridge (`ble-serve`). **Major gap:** `DAC_0` has enable/FIFO/ring sink + `drain_dac_pcm_wav_bytes` WAV export helper (`#[allow(dead_code)]`), **not yet wired to live host audio playback or CLI**, and full BT baseband/controller stack isn't emulated. |
 | 7 | **Debugging, Verification & Tooling** | 8% | 95% | 5% | 7.60% | 0.40% | Live `GDB RSP` TCP server (`boot --gdb`, verified `?`/`g`/`s`/`m`/`c`), `CFSR`/`HFSR`/`MMFAR`/`BFAR` fault decoder, hardware-only IRQ input fallback, `EmuWorker` telemetry, `19` CLI subcommands, `75/75` tests. Minor gap: 7 pre-existing dead-code warnings; GUI live-profiling polish. |
@@ -165,11 +165,10 @@ flowchart LR
 
 ### A. Unblocked Software Work (~11.9% of total project)
 
-- [ ] **AOT `z_arm_pendsv` restore tail (`0x1000_11dc`, ~1.6% weight):**
-  - Currently `8,723` exits in `go_home` (sole remaining hot exit).
-  - Earlier inline shortcut dropped `go_home` to `176 ms` (`3.1M` steps) but broke `sport_list_view` in `worker_end_to_end_crown_notif_and_fps`, so it was reverted (`02499b8`).
-  - Diagnostic proved `0x1000_11dc..0x1000_1220` registers match Unicorn bit-for-bit (`ZERO [11DC-MISMATCH]` lines!); the divergence happens *after* `0x1000_1220` (`bl 0x1000_1888` / `EXC_RETURN` / `in_handler_aot` boundary).
-  - Also lift `VLDMIA`/`VMSR`/`FPSCR` and `MSR PSP` directly in `emu/src/recomp/` so `PendSV` executes natively for *any* firmware binary, not just `v1.0.6`.
+- [x] **AOT `z_arm_pendsv` restore tail (`0x1000_11dc`) + `VLDMIA`/`VSTMIA`, `VMSR FPSCR`, `MSR MSP/PSP` (`8452573`, `8056b9d`):**
+  - Root-caused the post-`0x1000_1220` divergence: `handle_exc_return_rust` was jumping straight back into `aot.run_raw` without yielding to pending hardware IRQs (`any_irq_pending()` / `bt_irq_pending`).
+  - Lifted `VLDMIA`/`VSTMIA`, `VMSR FPSCR`, and `MSR MSP/PSP` natively, rebuilt `libkrono_aot_v106_full.so` (`15,918` funcs / `164,819` insns), and added the pending-IRQ yield check after `handle_exc_return_rust`.
+  - **Result:** `apps_scroll` **`19.6 ms` (`95.8%` native)**, `go_home` **`767.0 ms` (`96.4%` native, `9.62×` faster than `7.38 s` baseline; Unicorn calls `19,099 → 10,376`)**, `EmuWorker` `sport_list_view` **`10.2 MIPS`**, `CrownButton(home)` **`1.29 s`**.
 - [ ] **`VGLite` (`0x4007_0000`) vector graphics (~4.5% weight):**
   - Done: register map, 64-bit cmdbuf parser, `STATE` shadowing, sequential multi-`DRAW`, nested `CALL`/`RETURN` RGB565 solid fill.
   - Remaining: actual path command decoding (`MOVE_TO`/`LINE_TO`/`QUAD_TO`/`CUBIC_TO`), scanline rasterization with anti-aliasing, affine transforms, alpha blending, gradients, and source-buffer blits.
