@@ -275,4 +275,150 @@ impl CpuState {
         unsafe { (p as *mut u32).write_unaligned(val.to_le()) };
         Ok(())
     }
+
+    /// Pure-Rust Cortex-M4F exception entry (`PendSV` / IRQ) matching `cpu::exc::enter_exception`
+    /// byte-for-byte without bouncing to Unicorn.
+    pub fn enter_exception_rust(&mut self, vtor: u32, exc_num: u32) -> Result<u32, ()> {
+        let use_psp = (self.control & 2) != 0;
+        let frame_sp = if use_psp && self.psp != 0 {
+            self.psp
+        } else if !use_psp && self.msp != 0 {
+            self.msp
+        } else {
+            self.r[13]
+        };
+        let align_pad = (frame_sp & 4) != 0;
+        let new_sp = frame_sp.saturating_sub(32) & !7;
+        let xpsr = self.apsr() | 0x0100_0000 | if align_pad { 1 << 9 } else { 0 };
+        let words = [
+            self.r[0],
+            self.r[1],
+            self.r[2],
+            self.r[3],
+            self.r[12],
+            self.r[14],
+            self.r[15] & !1,
+            xpsr,
+        ];
+        for (i, &w) in words.iter().enumerate() {
+            self.wr32(new_sp.wrapping_add((i * 4) as u32), w)?;
+        }
+        if use_psp {
+            self.psp = new_sp;
+        } else {
+            self.msp = new_sp;
+        }
+        self.control &= !2;
+        self.r[13] = if use_psp && self.msp != 0 {
+            self.msp
+        } else {
+            new_sp
+        };
+        self.r[14] = if use_psp { 0xffff_fffd } else { 0xffff_fff9 };
+        let handler = self.rd32(vtor.wrapping_add(exc_num * 4))?;
+        self.r[15] = handler & !1;
+        Ok(handler)
+    }
+
+    /// Pure-Rust Cortex-M4F `EXC_RETURN` unstacking matching `cpu::exc::handle_exc_return`.
+    pub fn handle_exc_return_rust(&mut self, exc_ret: u32) -> Result<u32, ()> {
+        let use_psp = (exc_ret & 4) != 0;
+        let has_fp = (exc_ret & 0x10) == 0;
+        let frame_sp = if use_psp { self.psp } else { self.msp };
+        let r0 = self.rd32(frame_sp)?;
+        let r1 = self.rd32(frame_sp.wrapping_add(4))?;
+        let r2 = self.rd32(frame_sp.wrapping_add(8))?;
+        let r3 = self.rd32(frame_sp.wrapping_add(12))?;
+        let r12 = self.rd32(frame_sp.wrapping_add(16))?;
+        let lr = self.rd32(frame_sp.wrapping_add(20))?;
+        let ret_pc = self.rd32(frame_sp.wrapping_add(24))?;
+        let xpsr = self.rd32(frame_sp.wrapping_add(28))?;
+
+        let popped_sp = frame_sp
+            .wrapping_add(if has_fp { 104 } else { 32 })
+            .wrapping_add(if (xpsr & (1 << 9)) != 0 { 4 } else { 0 });
+        self.r[0] = r0;
+        self.r[1] = r1;
+        self.r[2] = r2;
+        self.r[3] = r3;
+        self.r[12] = r12;
+        self.r[14] = lr;
+        self.r[15] = ret_pc & !1;
+        self.set_apsr(xpsr);
+        if use_psp {
+            self.psp = popped_sp;
+            self.control |= 2;
+        } else {
+            self.msp = popped_sp;
+            self.control &= !2;
+        }
+        self.r[13] = popped_sp;
+        Ok(ret_pc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_rust_pendsv_entry_and_exc_return_round_trip() {
+        let mut sram = vec![0u8; SRAM_SIZE as usize];
+        let mut psram = vec![0u8; 4096];
+        let mut flash = vec![0u8; 0x1000];
+        // Vector 14 (PendSV) -> 0x1000_0401
+        flash[14 * 4..14 * 4 + 4].copy_from_slice(&0x1000_0401u32.to_le_bytes());
+
+        let mut cpu = CpuState {
+            r: [0; 16],
+            n: 1, z: 0, c: 1, v: 0,
+            primask: 0, basepri: 0, control: 2, // thread mode on PSP
+            msp: SRAM_BASE + 0x2000,
+            psp: SRAM_BASE + 0x1004, // intentionally 4-byte aligned to test xPSR[9] pad!
+            it_state: 0,
+            steps: 0, budget: 0, exit_reason: 0, fault_addr: 0,
+            sram: sram.as_mut_ptr(),
+            psram: psram.as_mut_ptr(),
+            flash: flash.as_ptr(),
+            flash_len: flash.len(),
+            nor: std::ptr::null(),
+            nor_len: 0,
+            host_ctx: std::ptr::null_mut(),
+            mmio_read: None,
+            mmio_write: None,
+        };
+        cpu.r[0] = 0xaaaa_1111;
+        cpu.r[1] = 0xbbbb_2222;
+        cpu.r[2] = 0xcccc_3333;
+        cpu.r[3] = 0xdddd_4444;
+        cpu.r[12] = 0x1234_5678;
+        cpu.r[13] = cpu.psp;
+        cpu.r[14] = 0x1000_0201;
+        cpu.r[15] = 0x1000_0300;
+
+        let handler = cpu.enter_exception_rust(FLASH_BASE, 14).expect("enter pendsv");
+        assert_eq!(handler, 0x1000_0401);
+        assert_eq!(cpu.r[15], 0x1000_0400);
+        assert_eq!(cpu.r[14], 0xffff_fffd);
+        assert_eq!(cpu.control & 2, 0);
+        assert_eq!(cpu.r[13], cpu.msp);
+        assert_eq!(cpu.psp & 7, 0); // 8-byte aligned exception stack!
+
+        // Clobber caller-saved regs inside handler, then unstack via EXC_RETURN.
+        cpu.r[0] = 0;
+        cpu.r[1] = 0;
+        cpu.n = 0;
+        cpu.c = 0;
+        let ret_pc = cpu.handle_exc_return_rust(0xffff_fffd).expect("exc_return");
+        assert_eq!(ret_pc, 0x1000_0300);
+        assert_eq!(cpu.r[0], 0xaaaa_1111);
+        assert_eq!(cpu.r[1], 0xbbbb_2222);
+        assert_eq!(cpu.r[2], 0xcccc_3333);
+        assert_eq!(cpu.r[3], 0xdddd_4444);
+        assert_eq!(cpu.r[12], 0x1234_5678);
+        assert_eq!(cpu.r[14], 0x1000_0201);
+        assert_eq!(cpu.psp, SRAM_BASE + 0x1004); // 4-byte align pad restored!
+        assert_eq!(cpu.control & 2, 2);
+        assert_eq!((cpu.n, cpu.z, cpu.c, cpu.v), (1, 0, 1, 0));
+    }
 }
