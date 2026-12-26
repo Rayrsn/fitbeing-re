@@ -17,6 +17,7 @@ impl NorFlashImage {
     /// Returns `None` if `part_2_fw0_para.bin` is not present.
     pub fn from_captures_dir(captures_dir: &Path, ota: &OtaImage) -> Option<Self> {
         let layout: [(&'static str, u32, &'static str); 12] = [
+            ("fw0_boot", 0x0000_0000, "part_1_fw0_boot.bin"),
             ("fw0_para", NOR_FW0_PARA_OFFSET, "part_2_fw0_para.bin"),
             ("fw0_rec", 0x0000_4000, "part_3_fw0_rec.bin"),
             ("fw0_sdfs", 0x0023_4000, "part_5_fw0_sdfs.bin"),
