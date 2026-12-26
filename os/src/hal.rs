@@ -9,12 +9,12 @@ pub const PSRAM_FB_ADDR: usize = 0x3800_0000;
 pub const PSRAM_UNCACHED_FB_ADDR: usize = 0x3400_0000;
 pub const SRAM_SCRATCH_ROW: usize = 0x2ff0_4000;
 
-/// Actions SDMA channel 2 (`dma2d_lite_acts`) registers.
-pub const SDMA2_CTL: *mut u32 = 0x4007_8c00 as *mut u32;
-pub const SDMA2_START: *mut u32 = 0x4007_8c04 as *mut u32;
-pub const SDMA2_SRC: *mut u32 = 0x4007_8c08 as *mut u32;
-pub const SDMA2_DST: *mut u32 = 0x4007_8c0c as *mut u32;
-pub const SDMA2_LEN: *mut u32 = 0x4007_8c10 as *mut u32;
+/// Actions SDMA channel 2 (`dma2d_lite_acts` @ `0x4007_8200`) registers.
+pub const SDMA2_CTL: *mut u32 = 0x4007_8200 as *mut u32;
+pub const SDMA2_START: *mut u32 = 0x4007_8204 as *mut u32;
+pub const SDMA2_SRC: *mut u32 = 0x4007_8208 as *mut u32;
+pub const SDMA2_DST: *mut u32 = 0x4007_8210 as *mut u32;
+pub const SDMA2_LEN: *mut u32 = 0x4007_8218 as *mut u32;
 
 /// Actions Display Engine (`DE`) registers.
 pub const DE_FILL_DST: *mut u32 = 0x4006_c408 as *mut u32;
