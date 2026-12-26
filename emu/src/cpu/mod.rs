@@ -242,7 +242,8 @@ fn dispatch_mmio_write(
         let row_bytes = 466 * 2;
         let fb_bytes = (466 * 466 * 2) as u64;
         if (0x3800_0000..0x3880_0000).contains(&dst_cpu)
-            && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+            && ((0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+                || (0x3800_0000..0x3880_0000).contains(&src_cpu))
             && src != 0
             && len > 0
         {
