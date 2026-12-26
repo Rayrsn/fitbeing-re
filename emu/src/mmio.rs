@@ -213,6 +213,80 @@ impl MmioState {
         out
     }
 
+    /// Streams queued `DAC_0` stereo 16-bit little-endian PCM words directly into any writer
+    /// (file, pipe, or live host audio sink) and returns the number of frames written.
+    pub fn stream_dac_pcm_to_writer<W: std::io::Write>(&mut self, w: &mut W) -> std::io::Result<usize> {
+        let mut frames = 0usize;
+        while let Some(word) = self.dac_pcm_ring.pop_front() {
+            w.write_all(&word.to_le_bytes())?;
+            frames += 1;
+        }
+        w.flush()?;
+        Ok(frames)
+    }
+
+    /// Attempts to play queued `DAC_0` stereo PCM16LE audio live via `pw-cat`, `paplay`, or `aplay`.
+    /// Returns the name of the host player used and frames streamed.
+    pub fn play_dac_pcm_live(&mut self, sample_rate: u32) -> std::io::Result<(&'static str, usize)> {
+        use std::process::{Command, Stdio};
+        let candidates: [(&'static str, Vec<String>); 3] = [
+            (
+                "pw-cat",
+                vec![
+                    "--playback".into(),
+                    "--format=s16".into(),
+                    "--channels=2".into(),
+                    format!("--rate={sample_rate}"),
+                    "-".into(),
+                ],
+            ),
+            (
+                "paplay",
+                vec![
+                    "--raw".into(),
+                    "--format=s16le".into(),
+                    "--channels=2".into(),
+                    format!("--rate={sample_rate}"),
+                ],
+            ),
+            (
+                "aplay",
+                vec![
+                    "-q".into(),
+                    "-f".into(),
+                    "S16_LE".into(),
+                    "-c".into(),
+                    "2".into(),
+                    "-r".into(),
+                    sample_rate.to_string(),
+                    "-t".into(),
+                    "raw".into(),
+                    "-".into(),
+                ],
+            ),
+        ];
+        for (bin, args) in &candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let mut frames = 0usize;
+                if let Some(mut stdin) = child.stdin.take() {
+                    frames = self.stream_dac_pcm_to_writer(&mut stdin)?;
+                }
+                let _ = child.wait();
+                return Ok((bin, frames));
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no host audio player found (tried pw-cat, paplay, aplay)",
+        ))
+    }
+
     #[inline]
     pub fn any_irq_pending(&self) -> bool {
         self.pendsv_pending
@@ -933,6 +1007,17 @@ mod tests {
         // Disabled writes must not enqueue PCM samples.
         mm.write(0, 0x4005_c00c, 4, 0xdead_beef);
         assert_eq!(mm.dac_pcm_samples, 2);
+
+        // Verify raw PCM16LE streaming helper drains exact bytes.
+        mm.write(0, 0x4005_c000, 4, 0x01);
+        mm.write(0, 0x4005_c004, 4, 0x03);
+        mm.write(0, 0x4005_c00c, 4, 0x0011_0022);
+        mm.write(0, 0x4005_c010, 4, 0x0033_0044);
+        let mut sink = Vec::new();
+        let frames = mm.stream_dac_pcm_to_writer(&mut sink).expect("stream pcm");
+        assert_eq!(frames, 2);
+        assert_eq!(sink, [0x22, 0x00, 0x11, 0x00, 0x44, 0x00, 0x33, 0x00]);
+        assert!(mm.dac_pcm_ring.is_empty());
     }
 
     #[test]

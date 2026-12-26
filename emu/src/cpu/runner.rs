@@ -377,6 +377,62 @@ pub fn run_boot_with_options_full(
     Ok(res)
 }
 
+pub fn run_boot_with_audio(
+    ota: &OtaImage,
+    max_steps: usize,
+    capture_fb: bool,
+    skip_oobe: bool,
+    nor_path: Option<&std::path::Path>,
+    gdb_port: Option<u16>,
+    audio_wav: Option<(&std::path::Path, u32)>,
+    play_audio: bool,
+    audio_rate: u32,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
+    let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn_with_nor(ota, nor_path)?;
+    let nor_persist = Rc::clone(&nor);
+    let mmio_audio = Rc::clone(&mmio);
+    uc.reg_write(RegisterARM::SP, ota.vectors.initial_sp as u64)
+        .map_err(|e| anyhow!("reg_write SP failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::MSP, ota.vectors.initial_sp as u64)
+        .map_err(|e| anyhow!("reg_write MSP failed: {e:?}"))?;
+    uc.reg_write(RegisterARM::LR, 0xffff_ffff)
+        .map_err(|e| anyhow!("reg_write LR failed: {e:?}"))?;
+
+    let reset = ota.vectors.reset_handler as u64;
+    let hf = (ota.vectors.hard_fault & !1) as u64;
+    let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
+    let res = execute_oneshot(uc, mmio, nor, gpu, bt, bus, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile, gdb_port)?;
+    if let Some(path) = nor_path {
+        if let Some(ref img) = *nor_persist.borrow() {
+            img.save_to_file(path)?;
+        }
+    }
+    let mut mm = mmio_audio.borrow_mut();
+    if let Some((wav_path, sample_rate)) = audio_wav {
+        if !mm.dac_pcm_ring.is_empty() {
+            if play_audio {
+                let wav = mm.drain_dac_pcm_wav_bytes(sample_rate);
+                std::fs::write(wav_path, &wav)?;
+                if wav.len() > 44 {
+                    for c in wav[44..].chunks_exact(4) {
+                        mm.dac_pcm_ring.push_back(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            } else {
+                let wav = mm.drain_dac_pcm_wav_bytes(sample_rate);
+                std::fs::write(wav_path, wav)?;
+            }
+        }
+    }
+    if play_audio && !mm.dac_pcm_ring.is_empty() {
+        match mm.play_dac_pcm_live(audio_rate) {
+            Ok((bin, frames)) => println!("  Played {frames} DAC_0 frames live via {bin} ({audio_rate} Hz)"),
+            Err(e) => println!("  Live audio playback unavailable: {e}"),
+        }
+    }
+    Ok(res)
+}
+
 pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -> Result<RunReport> {
     let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn(ota)?;
     uc.reg_write(RegisterARM::SP, 0x2ff7_8000)

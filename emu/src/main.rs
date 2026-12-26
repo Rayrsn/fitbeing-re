@@ -55,6 +55,9 @@ enum Commands {
         /// Sample rate in Hz for `--audio-wav`
         #[arg(long, default_value_t = 16_000)]
         audio_rate: u32,
+        /// Attempt live host playback of captured `DAC_0` PCM16 audio via `pw-cat`/`paplay`/`aplay`
+        #[arg(long)]
+        play_audio: bool,
     },
     /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
     Call {
@@ -274,6 +277,7 @@ fn main() -> Result<()> {
             gdb,
             audio_wav,
             audio_rate,
+            play_audio,
         } => {
             let img = OtaImage::from_file(&path)?;
             let (ok, _) = img.verify();
@@ -286,15 +290,16 @@ fn main() -> Result<()> {
                 img.vectors.reset_handler, img.vectors.initial_sp
             );
             let wav_opt = audio_wav.as_deref().map(|p| (p, audio_rate));
-            let (report, fb_rgba) = cpu::run_boot_with_options_full(
+            let (report, fb_rgba) = cpu::run_boot_with_audio(
                 &img,
                 max_steps,
                 dump_fb.is_some(),
                 skip_oobe,
-                None,
                 nor.as_deref(),
                 gdb,
                 wav_opt,
+                play_audio,
+                audio_rate,
             )?;
             cpu::print_report(&report);
             if let Some(wav_path) = audio_wav {
