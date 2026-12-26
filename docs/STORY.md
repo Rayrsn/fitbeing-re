@@ -285,7 +285,8 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `3f8fbf4` | Added byte-exact `pack_sdfs` + `sdfs-pack` CLI (`2a0c11b`), virtual Creek BLE codec (`a3ef650`), and VFP `vpush`/`vpop` decoder (`3f8fbf4`) |
 | 2026-12-26 | `a13869a` | Wired live Creek BLE TCP server (`krono-emu ble-serve`, `bcfeaa9`), confirmed `res_a`/`res_ext`/`font` are all `sdfs.bin`, added `NVSR` parser + `nvram-ls` (`66ac7f4`); **57/57 tests passing** |
 | 2026-12-26 | `abbf698` | Decoded & verified Actions `PTFS` (`udisk`, `9f562cf`) and `NVSR` CRC-8/MAXIM + hash (`pack_nvsr` + `nvram-set`, verified 3/3 headers & 17/17 items, `a98e80e`); **59/59 tests passing** |
-| 2026-12-26 | `ptfs-pack-rom` | Added `pack_ptfs` + `ptfs-pack` CLI with byte-exact round-trip test against real `part_40_udisk.bin` (`5548512`), and implemented verified Mask ROM slots `0x0000_703c` (`strrchr`) and `0x0000_7050` (`strtok_r`) (`9cc3375`, `18/27` referenced `v1.0.6` ROM slots now implemented) |
+| 2026-12-26 | `e2034f6` | Added `pack_ptfs` + `ptfs-pack` CLI (`5548512`) and Mask ROM `0x703c` (`strrchr`) + `0x7050` (`strtok_r`) (`9cc3375`); **61/61 tests passing** |
+| 2026-12-26 | `rom-q30-trig` | Implemented verified Mask ROM Q30 trig slots `0x0000_70c0` (`sw_cos30`) and `0x0000_70c4` (`sw_sin30`) (`a269489`, confirmed via 2D rotation matrix @ `0x1019_938e` and `"angle <= 3600"` assertion — **20/27** referenced `v1.0.6` ROM slots implemented, 7 fallback SW blitters left) |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
