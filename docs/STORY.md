@@ -305,6 +305,7 @@ Subtracting the pivot offset (`dx = (x1 + x) - px`, `dy = (y1 + y) - py`) locked
 | 2026-12-26 | `8056b9d` | Lifted `VLDMIA`/`VSTMIA`, `VMSR FPSCR`, `MSR MSP/PSP` (`8452573`), wired `--audio-wav` CLI + test (`bb81abd`, `57b9fe8`), cleared all 7 dead-code warnings (`81ad65c`), added `docs/PROGRESS.md` (`9d96a66`, `8c9b47a`), and fixed pending-IRQ starvation after `handle_exc_return_rust` (`8056b9d`). **Real `z_arm_pendsv` (`0x1000_11dc`) now runs 100% natively: `apps_scroll` `19.6 ms` (`95.8%` native), `go_home` `767.0 ms` (`96.4%` native — `9.62×` faster!), `EmuWorker` `sport_list_view` `10.2 MIPS` / `CrownButton(home)` `1.29 s`!** |
 | 2026-12-26 | `b957e4f` | Added `VGLite` FP32 path decoder (`MOVE_TO`/`LINE_TO`/`CLOSE_PATH`/`END`) & even-odd scanline polygon rasterizer into `emu/src/cpu/vglite.rs` (`5/5` tests), updating overall progress to **`~85.7%` done / `~14.3%` left** |
 | 2026-12-26 | `bbb77b0` | Added `VGLite` FP32 `QUAD`/`CUBIC` Bezier curve flattening & ARGB8888 → RGB565 alpha-over blending (`7/7` tests), updating overall progress to **`~86.6%` done / `~13.4%` left** |
+| 2026-12-26 | `2438618` | Added `VGLite` 2D affine path transform (`0x0a16..0x0a1b`) & 4× vertical-supersampled scanline AA (`0x0a1c`, `9/9` tests), updating overall progress to **`~87.7%` done / `~12.3%` left** |
 
 ### Epilogue — Live Host-Synced Clock & Real Hardware Fidelity
 
