@@ -204,6 +204,45 @@ impl AotEngine {
         })
     }
 
+    /// Syncs Unicorn architectural state into `cpu` once before a persistent native AOT loop.
+    pub fn sync_from_uc(&self, uc: &Unicorn<()>, cpu: &mut CpuState, start_pc: u64) {
+        for (i, &reg) in REGS.iter().enumerate() {
+            cpu.r[i] = uc.reg_read(reg).unwrap_or(0) as u32;
+        }
+        cpu.r[15] = (start_pc as u32) & !1;
+        let cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0) as u32;
+        cpu.set_apsr(cpsr);
+        cpu.primask = uc.reg_read(RegisterARM::PRIMASK).unwrap_or(0) as u32;
+        cpu.basepri = uc.reg_read(RegisterARM::BASEPRI).unwrap_or(0) as u32;
+        cpu.control = uc.reg_read(RegisterARM::CONTROL).unwrap_or(0) as u32;
+        cpu.msp = uc.reg_read(RegisterARM::MSP).unwrap_or(0) as u32;
+        cpu.psp = uc.reg_read(RegisterARM::PSP).unwrap_or(0) as u32;
+    }
+
+    /// Syncs `cpu` back to Unicorn once when leaving the persistent native AOT loop.
+    pub fn sync_to_uc(&self, uc: &mut Unicorn<()>, cpu: &CpuState) {
+        for (i, &reg) in REGS.iter().enumerate() {
+            let _ = uc.reg_write(reg, cpu.r[i] as u64);
+        }
+        let _ = uc.reg_write(RegisterARM::PC, (cpu.r[15] | 1) as u64);
+        let cpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0) as u32;
+        let new_cpsr = (cpsr & 0x0fff_ffff) | cpu.apsr();
+        let _ = uc.reg_write(RegisterARM::CPSR, new_cpsr as u64);
+        let _ = uc.reg_write(RegisterARM::PRIMASK, cpu.primask as u64);
+        let _ = uc.reg_write(RegisterARM::BASEPRI, cpu.basepri as u64);
+    }
+
+    /// Executes lifted Rust directly with zero Unicorn FFI overhead.
+    #[inline]
+    pub fn run_raw(&self, cpu: &mut CpuState, budget: u64) -> (u32, u64) {
+        cpu.steps = 0;
+        cpu.budget = budget;
+        cpu.exit_reason = 0;
+        cpu.fault_addr = 0;
+        let rc = (self.run_fn)(cpu);
+        (rc, cpu.steps)
+    }
+
     /// Runs from current Unicorn architectural state (starting at `start_pc`) inside pure
     /// compiled Rust until exit. Returns `(exit_reason, steps_executed)`. If `EXIT_UNLIFTED_PC`
     /// occurred on entry with `steps == 0`, Unicorn state is untouched.

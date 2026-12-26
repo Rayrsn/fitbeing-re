@@ -117,6 +117,219 @@ pub(super) struct HookState {
 }
 
 
+/// Shared hardware MMIO write dispatcher used by both Unicorn's `mmio_map` and the native
+/// Rust AOT `EXIT_MMIO` fast path so `DE`/`PATH_FILL`/`SDMA2`/`BT` jobs run identically.
+fn dispatch_mmio_write(
+    mmio: &Rc<RefCell<MmioState>>,
+    gpu: &Rc<RefCell<GpuEngine>>,
+    bt: &Rc<RefCell<BtEngine>>,
+    pc: u64,
+    addr: u64,
+    size: usize,
+    value: u64,
+) {
+    let mut mm = mmio.borrow_mut();
+    let had_btc = mm.btc_irq_pending;
+    mm.write(pc, addr, size, value);
+    // Submit async hardware jobs immediately onto krono-gpu-de so they run in parallel
+    // with the M4F until it reaches the IRQ 49 / IRQ 39 completion fence.
+    if let Some((dst_addr, dst_stride, size, color)) = mm.de_fill_trigger.take() {
+        let seq = gpu.borrow_mut().alloc_seq();
+        gpu.borrow().submit(GpuJob::DeFill {
+            seq,
+            dst_addr,
+            dst_stride,
+            size,
+            color,
+        });
+    }
+    if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) =
+        mm.de_wb_trigger.take()
+    {
+        let ctl1 = mm.regs.get(&0x4006_c024).copied().unwrap_or(0) as u32;
+        let abmp_ctl = mm.regs.get(&0x4006_c340).copied().unwrap_or(0) as u32;
+        let sc_sz = mm.regs.get(&0x4006_c600).copied().unwrap_or(0) as u32;
+        let sc_step = mm.regs.get(&0x4006_c604).copied().unwrap_or(0) as u32;
+        let sc_ph = mm.regs.get(&0x4006_c608).copied().unwrap_or(0) as u32;
+        let mut layers = [DeLayerSnapshot::default(); 3];
+        for (idx, base) in [0x4006_c100u64, 0x4006_c200, 0x4006_c700]
+            .into_iter()
+            .enumerate()
+        {
+            layers[idx] = DeLayerSnapshot {
+                pos: mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32,
+                size: mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32,
+                addr: mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32,
+                stride: mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as u32,
+                len: mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as u32,
+                def_color: mm.regs.get(&(base + 0x1c)).copied().unwrap_or(0) as u32,
+            };
+        }
+        let seq = gpu.borrow_mut().alloc_seq();
+        gpu.borrow().submit(GpuJob::DeComposite {
+            seq,
+            wb_addr,
+            wb_stride,
+            fill_pos,
+            fill_size,
+            fill_color,
+            ctl,
+            ctl1,
+            abmp_ctl,
+            sc_sz,
+            sc_step,
+            sc_ph,
+            layers,
+        });
+    }
+    if let Some((ctl, dst, src, len)) = mm.sdma2_trigger.take() {
+        let line_len = mm.regs.get(&0x4007_8c20).copied().unwrap_or(0) as u32;
+        let line_cnt = mm.regs.get(&0x4007_8c24).copied().unwrap_or(0) as u32;
+        let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as u32;
+        let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as u32;
+        let fill_c0 = mm.regs.get(&0x4007_8d00).copied().unwrap_or(0) as u32;
+        let dst_cpu = display::dma_to_cpu_addr(dst);
+        let src_cpu = display::dma_to_cpu_addr(src);
+        let row_bytes = 466 * 2;
+        let fb_bytes = (466 * 466 * 2) as u64;
+        if (0x3800_0000..0x3880_0000).contains(&dst_cpu)
+            && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
+            && src != 0
+            && len > 0
+        {
+            let is_linear = (ctl & 0x0100_0000) == 0;
+            let is_full_row = (len as usize) % row_bytes == 0;
+            let inside_cur = mm
+                .psram_fb_addr
+                .map(|b| dst_cpu >= b && dst_cpu < b + fb_bytes)
+                .unwrap_or(false);
+            if is_linear && is_full_row {
+                if !inside_cur {
+                    mm.psram_fb_addr = Some(dst_cpu);
+                }
+                mm.psram_fb_seq += 1;
+            } else if !is_linear && inside_cur {
+                mm.psram_fb_seq += 1;
+            }
+        }
+        let seq = gpu.borrow_mut().alloc_seq();
+        gpu.borrow().submit(GpuJob::Sdma2 {
+            seq,
+            ctl,
+            dst,
+            src,
+            len,
+            line_len,
+            line_cnt,
+            src_str,
+            dst_str,
+            fill_c0,
+        });
+    }
+    if !had_btc && mm.btc_irq_pending {
+        // Defer IRQ assertion to krono-bt-cpu thread (real async dual-core handshake).
+        mm.btc_irq_pending = false;
+        bt.borrow().send(BtCmd::ResetReleased);
+    }
+}
+
+/// Executes a single MMIO load/store directly against `MmioState` from pure-Rust AOT state
+/// without bouncing back into Unicorn or syncing CPU registers.
+fn try_emulate_mmio_insn(
+    cpu: &mut crate::recomp::cpu::CpuState,
+    bus: &SharedBus,
+    mmio: &Rc<RefCell<MmioState>>,
+    gpu: &Rc<RefCell<GpuEngine>>,
+    bt: &Rc<RefCell<BtEngine>>,
+) -> bool {
+    use crate::recomp::thumb::{decode, InsnKind, MemSize};
+    let addr = cpu.fault_addr as u64;
+    let is_mmio = (MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&addr)
+        || (SCS_BASE..SCS_BASE + SCS_SIZE).contains(&addr);
+    if !is_mmio {
+        return false;
+    }
+    let pc = cpu.r[15] & !1;
+    let mut ibuf = [0u8; 4];
+    if !bus.mem_read(pc as u64, &mut ibuf) {
+        return false;
+    }
+    let Ok(insn) = decode(pc, &ibuf) else {
+        return false;
+    };
+    let size_bytes = |s: MemSize| match s {
+        MemSize::B | MemSize::Sb => 1usize,
+        MemSize::H | MemSize::Sh => 2usize,
+        MemSize::W => 4usize,
+    };
+    let read_val = |s: MemSize, v: u64| -> u32 {
+        match s {
+            MemSize::B => (v & 0xff) as u32,
+            MemSize::Sb => ((v as u8) as i8) as i32 as u32,
+            MemSize::H => (v & 0xffff) as u32,
+            MemSize::Sh => ((v as u16) as i16) as i32 as u32,
+            MemSize::W => v as u32,
+        }
+    };
+    match insn.kind {
+        InsnKind::LoadImm { size, rt, rn, imm, index, wback } if rt < 15 => {
+            let base = if rn == 15 { (pc + 4) & !3 } else { cpu.r[rn as usize] };
+            let off = base.wrapping_add(imm as u32);
+            let ea = if index { off } else { base };
+            if ea != cpu.fault_addr {
+                return false;
+            }
+            let val = mmio.borrow_mut().read(pc as u64, addr, size_bytes(size));
+            cpu.r[rt as usize] = read_val(size, val);
+            if wback && rt != rn {
+                cpu.r[rn as usize] = off;
+            }
+            cpu.r[15] = pc.wrapping_add(insn.len as u32);
+            cpu.steps += 1;
+            true
+        }
+        InsnKind::StoreImm { size, rt, rn, imm, index, wback } => {
+            let base = if rn == 15 { (pc + 4) & !3 } else { cpu.r[rn as usize] };
+            let off = base.wrapping_add(imm as u32);
+            let ea = if index { off } else { base };
+            if ea != cpu.fault_addr {
+                return false;
+            }
+            let val = cpu.r[rt as usize] as u64;
+            dispatch_mmio_write(mmio, gpu, bt, pc as u64, addr, size_bytes(size), val);
+            if wback {
+                cpu.r[rn as usize] = off;
+            }
+            cpu.r[15] = pc.wrapping_add(insn.len as u32);
+            cpu.steps += 1;
+            true
+        }
+        InsnKind::LoadReg { size, rt, rn, rm, shift } if rt < 15 => {
+            let ea = cpu.r[rn as usize].wrapping_add(cpu.r[rm as usize] << shift);
+            if ea != cpu.fault_addr {
+                return false;
+            }
+            let val = mmio.borrow_mut().read(pc as u64, addr, size_bytes(size));
+            cpu.r[rt as usize] = read_val(size, val);
+            cpu.r[15] = pc.wrapping_add(insn.len as u32);
+            cpu.steps += 1;
+            true
+        }
+        InsnKind::StoreReg { size, rt, rn, rm, shift } => {
+            let ea = cpu.r[rn as usize].wrapping_add(cpu.r[rm as usize] << shift);
+            if ea != cpu.fault_addr {
+                return false;
+            }
+            let val = cpu.r[rt as usize] as u64;
+            dispatch_mmio_write(mmio, gpu, bt, pc as u64, addr, size_bytes(size), val);
+            cpu.r[15] = pc.wrapping_add(insn.len as u32);
+            cpu.steps += 1;
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(in crate::cpu) fn setup_unicorn(
     ota: &OtaImage,
 ) -> Result<(
@@ -194,110 +407,7 @@ pub(in crate::cpu) fn setup_unicorn(
         }),
         Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize, value: u64| {
             let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
-            let addr = MMIO_BASE + offset;
-            let mut mm = m_w.borrow_mut();
-            let had_btc = mm.btc_irq_pending;
-            mm.write(pc, addr, size, value);
-            // Submit async hardware jobs immediately onto krono-gpu-de so they run in parallel
-            // with the M4F until it reaches the IRQ 49 / IRQ 39 completion fence.
-            if let Some((dst_addr, dst_stride, size, color)) = mm.de_fill_trigger.take() {
-                let seq = g_w.borrow_mut().alloc_seq();
-                g_w.borrow().submit(GpuJob::DeFill {
-                    seq,
-                    dst_addr,
-                    dst_stride,
-                    size,
-                    color,
-                });
-            }
-            if let Some((wb_addr, wb_stride, fill_pos, fill_size, fill_color, ctl)) =
-                mm.de_wb_trigger.take()
-            {
-                let ctl1 = mm.regs.get(&0x4006_c024).copied().unwrap_or(0) as u32;
-                let abmp_ctl = mm.regs.get(&0x4006_c340).copied().unwrap_or(0) as u32;
-                let sc_sz = mm.regs.get(&0x4006_c600).copied().unwrap_or(0) as u32;
-                let sc_step = mm.regs.get(&0x4006_c604).copied().unwrap_or(0) as u32;
-                let sc_ph = mm.regs.get(&0x4006_c608).copied().unwrap_or(0) as u32;
-                let mut layers = [DeLayerSnapshot::default(); 3];
-                for (idx, base) in [0x4006_c100u64, 0x4006_c200, 0x4006_c700]
-                    .into_iter()
-                    .enumerate()
-                {
-                    layers[idx] = DeLayerSnapshot {
-                        pos: mm.regs.get(&(base + 0x00)).copied().unwrap_or(0) as u32,
-                        size: mm.regs.get(&(base + 0x04)).copied().unwrap_or(0) as u32,
-                        addr: mm.regs.get(&(base + 0x08)).copied().unwrap_or(0) as u32,
-                        stride: mm.regs.get(&(base + 0x0c)).copied().unwrap_or(0) as u32,
-                        len: mm.regs.get(&(base + 0x10)).copied().unwrap_or(0) as u32,
-                        def_color: mm.regs.get(&(base + 0x1c)).copied().unwrap_or(0) as u32,
-                    };
-                }
-                let seq = g_w.borrow_mut().alloc_seq();
-                g_w.borrow().submit(GpuJob::DeComposite {
-                    seq,
-                    wb_addr,
-                    wb_stride,
-                    fill_pos,
-                    fill_size,
-                    fill_color,
-                    ctl,
-                    ctl1,
-                    abmp_ctl,
-                    sc_sz,
-                    sc_step,
-                    sc_ph,
-                    layers,
-                });
-            }
-            if let Some((ctl, dst, src, len)) = mm.sdma2_trigger.take() {
-                let line_len = mm.regs.get(&0x4007_8c20).copied().unwrap_or(0) as u32;
-                let line_cnt = mm.regs.get(&0x4007_8c24).copied().unwrap_or(0) as u32;
-                let src_str = mm.regs.get(&0x4007_8c28).copied().unwrap_or(line_len as u64) as u32;
-                let dst_str = mm.regs.get(&0x4007_8c2c).copied().unwrap_or(line_len as u64) as u32;
-                let fill_c0 = mm.regs.get(&0x4007_8d00).copied().unwrap_or(0) as u32;
-                let dst_cpu = display::dma_to_cpu_addr(dst);
-                let src_cpu = display::dma_to_cpu_addr(src);
-                let row_bytes = 466 * 2;
-                let fb_bytes = (466 * 466 * 2) as u64;
-                if (0x3800_0000..0x3880_0000).contains(&dst_cpu)
-                    && (0x2ff0_0000..0x3010_0000).contains(&src_cpu)
-                    && src != 0
-                    && len > 0
-                {
-                    let is_linear = (ctl & 0x0100_0000) == 0;
-                    let is_full_row = (len as usize) % row_bytes == 0;
-                    let inside_cur = mm
-                        .psram_fb_addr
-                        .map(|b| dst_cpu >= b && dst_cpu < b + fb_bytes)
-                        .unwrap_or(false);
-                    if is_linear && is_full_row {
-                        if !inside_cur {
-                            mm.psram_fb_addr = Some(dst_cpu);
-                        }
-                        mm.psram_fb_seq += 1;
-                    } else if !is_linear && inside_cur {
-                        mm.psram_fb_seq += 1;
-                    }
-                }
-                let seq = g_w.borrow_mut().alloc_seq();
-                g_w.borrow().submit(GpuJob::Sdma2 {
-                    seq,
-                    ctl,
-                    dst,
-                    src,
-                    len,
-                    line_len,
-                    line_cnt,
-                    src_str,
-                    dst_str,
-                    fill_c0,
-                });
-            }
-            if !had_btc && mm.btc_irq_pending {
-                // Defer IRQ assertion to krono-bt-cpu thread (real async dual-core handshake).
-                mm.btc_irq_pending = false;
-                b_w.borrow().send(BtCmd::ResetReleased);
-            }
+            dispatch_mmio_write(&m_w, &g_w, &b_w, pc, MMIO_BASE + offset, size, value);
         }),
     )
     .map_err(|e| anyhow!("mmio_map Actions MMIO failed: {e:?}"))?;
@@ -1002,28 +1112,164 @@ impl EmulatorSession {
                         .irq_pending
                         .load(std::sync::atomic::Ordering::Acquire)
                 {
-                    let slice = total_budget.min(100_000) as u64;
                     let _ta = std::time::Instant::now();
-                    let (rc, ran) = aot.run_from_uc(&mut self.uc, &mut self.aot_cpu, cur_pc, slice);
+                    aot.sync_from_uc(&self.uc, &mut self.aot_cpu, cur_pc);
+                    let mut rc = 0u32;
+                    let mut total_ran = 0usize;
+                    let p = self.hook_state.borrow().profile;
+                    let in_thumb = self.hook_state.borrow().in_thumb_call;
+                    let sim_pair = self.hook_state.borrow().simulated_pair;
+                    loop {
+                        let slice = total_budget.saturating_sub(total_ran).min(100_000) as u64;
+                        if slice == 0 {
+                            rc = crate::recomp::cpu::EXIT_BUDGET;
+                            break;
+                        }
+                        let (r, ran) = aot.run_raw(&mut self.aot_cpu, slice);
+                        rc = r;
+                        total_ran += ran as usize;
+                        aot_calls += 1;
+                        if rc == crate::recomp::cpu::EXIT_RETURN {
+                            break;
+                        }
+                        if rc == crate::recomp::cpu::EXIT_BUDGET {
+                            if self.mmio.borrow().any_irq_pending()
+                                || self
+                                    .bt_engine
+                                    .borrow()
+                                    .irq_pending
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if rc == crate::recomp::cpu::EXIT_MMIO {
+                            if try_emulate_mmio_insn(
+                                &mut self.aot_cpu,
+                                &self._shared_bus,
+                                &self.mmio,
+                                &self.gpu_engine,
+                                &self.bt_engine,
+                            ) {
+                                total_ran += 1;
+                                if self.aot_cpu.primask == 0
+                                    && self.aot_cpu.basepri == 0
+                                    && (self.mmio.borrow().any_irq_pending()
+                                        || self
+                                            .bt_engine
+                                            .borrow()
+                                            .irq_pending
+                                            .load(std::sync::atomic::Ordering::Acquire))
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        if rc == crate::recomp::cpu::EXIT_UNLIFTED_PC {
+                            let hpc = (self.aot_cpu.r[15] & !1) as u64;
+                            // Handle hottest exact-address hooks inline without syncing back to Unicorn.
+                            if Some(hpc) == p.sw_memcpy_addr {
+                                let dst = self.aot_cpu.r[0] as u64;
+                                let src = self.aot_cpu.r[1] as u64;
+                                let len = self.aot_cpu.r[2] as usize;
+                                let overlap = dst < src.saturating_add(len as u64)
+                                    && src < dst.saturating_add(len as u64);
+                                if !overlap && len > 0 && len <= 4 * 1024 * 1024 && dst != 0 && src != 0 {
+                                    let mut buf = vec![0u8; len];
+                                    if self._shared_bus.mem_read(src, &mut buf)
+                                        && self._shared_bus.mem_write(dst, &buf)
+                                    {
+                                        self.aot_cpu.r[0] = (dst as u32).wrapping_add(len as u32);
+                                        self.aot_cpu.r[15] = self.aot_cpu.r[14] & !1;
+                                        total_ran += 1;
+                                        continue;
+                                    }
+                                }
+                            } else if Some(hpc) == p.sw_lz4_addr {
+                                let src = self.aot_cpu.r[0] as u64;
+                                let dst = self.aot_cpu.r[1] as u64;
+                                let src_len = self.aot_cpu.r[2] as usize;
+                                let dst_cap = self.aot_cpu.r[3] as usize;
+                                if src != 0 && dst != 0 && src_len > 0 && dst_cap > 0
+                                    && src_len <= 2 * 1024 * 1024 && dst_cap <= 2 * 1024 * 1024
+                                {
+                                    let mut in_buf = vec![0u8; src_len];
+                                    if self._shared_bus.mem_read(src, &mut in_buf) {
+                                        if let Some(dec) = crate::rom::lz4_decompress_block(&in_buf, dst_cap) {
+                                            if self._shared_bus.mem_write(dst, &dec) {
+                                                self.aot_cpu.r[0] = dec.len() as u32;
+                                                self.aot_cpu.r[15] = self.aot_cpu.r[14] & !1;
+                                                total_ran += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if in_thumb && Some(hpc) == p.gui_thread_check_addr {
+                                self.aot_cpu.r[15] = (hpc as u32).wrapping_add(0x14);
+                                total_ran += 1;
+                                continue;
+                            } else if in_thumb
+                                && Some(hpc) == p.k_thread_priority_set_addr
+                                && (self.aot_cpu.r[1] as i32) == 15
+                            {
+                                self.aot_cpu.r[15] = (hpc as u32).wrapping_add(0x48);
+                                total_ran += 1;
+                                continue;
+                            } else if sim_pair && Some(hpc) == p.ble_is_connected_addr {
+                                self.aot_cpu.r[0] = 1;
+                                self.aot_cpu.r[15] = self.aot_cpu.r[14] & !1;
+                                total_ran += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                     aot_us += _ta.elapsed().as_micros();
-                    aot_calls += 1;
-                    if ran > 0 {
-                        let ran_u = ran as usize;
-                        aot_steps += ran_u;
-                        total_budget = total_budget.saturating_sub(ran_u);
+                    if total_ran > 0 {
+                        aot.sync_to_uc(&mut self.uc, &self.aot_cpu);
+                        aot_steps += total_ran;
+                        total_budget = total_budget.saturating_sub(total_ran);
                         {
                             let mut st = self.hook_state.borrow_mut();
-                            st.burst_steps += ran_u;
-                            st.total_steps += ran_u;
+                            st.burst_steps += total_ran;
+                            st.total_steps += total_ran;
                         }
-                        cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(RETURN_SENTINEL);
+                        cur_pc = (self.aot_cpu.r[15] | 1) as u64;
                         if rc == crate::recomp::cpu::EXIT_RETURN
                             || (cur_pc & !1) == (RETURN_SENTINEL & !1)
                         {
                             ok = true;
                             break;
                         }
-                        if rc == crate::recomp::cpu::EXIT_BUDGET {
+                        if rc == crate::recomp::cpu::EXIT_BUDGET
+                            || (rc == crate::recomp::cpu::EXIT_MMIO
+                                && (self.mmio.borrow().any_irq_pending()
+                                    || self
+                                        .bt_engine
+                                        .borrow()
+                                        .irq_pending
+                                        .load(std::sync::atomic::Ordering::Acquire)))
+                        {
+                            if let Some(exc_num) = hooks::take_pending_irq(
+                                &mut self.uc,
+                                &self.hook_state,
+                                &self.mmio,
+                                &self.gpu_engine,
+                                &self.bt_engine,
+                            ) {
+                                exc_iters += 1;
+                                let vtor = self.mmio.borrow().vtor;
+                                if let Ok(handler) = enter_exception(&mut self.uc, vtor, exc_num) {
+                                    self.hook_state.borrow_mut().in_handler = true;
+                                    cur_pc = handler;
+                                    continue;
+                                }
+                                break;
+                            }
                             continue;
                         }
                         if prof_aot && rc == crate::recomp::cpu::EXIT_UNLIFTED_PC && !is_hook_pc(cur_pc) {
