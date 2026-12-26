@@ -520,3 +520,56 @@ pub fn print_report(report: &RunReport) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_boot_exports_dac_audio_wav_file() {
+        let mut raw = vec![0u8; 0x500];
+        raw[0x200..0x204].copy_from_slice(&0x2ff0_4000u32.to_le_bytes());
+        raw[0x204..0x208].copy_from_slice(&0x1000_0401u32.to_le_bytes());
+        for i in 2..16 {
+            let off = 0x200 + i * 4;
+            raw[off..off + 4].copy_from_slice(&0x1000_0413u32.to_le_bytes());
+        }
+        // Enable DAC_0 DIGCTL & FIFOCTL, write two packed stereo PCM16 words, then spin.
+        let halfwords: [u16; 12] = [
+            0x4805, 0x2101, 0x6001, 0x2103, 0x6041, 0x4904,
+            0x60c1, 0x4904, 0x6101, 0xe7fe, 0xbf00, 0xbf00,
+        ];
+        for (i, &hw) in halfwords.iter().enumerate() {
+            raw[0x400 + i * 2..0x402 + i * 2].copy_from_slice(&hw.to_le_bytes());
+        }
+        for (i, &lit) in [0x4005_c000u32, 0x1234_5678, 0x9abc_def0].iter().enumerate() {
+            raw[0x418 + i * 4..0x41c + i * 4].copy_from_slice(&lit.to_le_bytes());
+        }
+        let ota_bytes = OtaImage::pack_xip(&raw, "app.bin", 4058).expect("pack synthetic ota");
+        let ota = OtaImage::parse(ota_bytes).expect("parse synthetic ota");
+        let wav_path = std::env::temp_dir().join(format!(
+            "krono_dac_wav_test_{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&wav_path);
+        let _ = run_boot_with_options_full(
+            &ota,
+            200,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some((&wav_path, 24_000)),
+        )
+        .expect("boot synthetic audio ota");
+        let wav = std::fs::read(&wav_path).expect("read exported wav");
+        let _ = std::fs::remove_file(&wav_path);
+        assert_eq!(wav.len(), 52);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(u32::from_le_bytes(wav[44..48].try_into().unwrap()), 0x1234_5678);
+        assert_eq!(u32::from_le_bytes(wav[48..52].try_into().unwrap()), 0x9abc_def0);
+    }
+}
