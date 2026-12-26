@@ -162,6 +162,16 @@ enum Commands {
         /// Output directory
         out_dir: PathBuf,
     },
+    /// Pack all files inside a directory (recursively) into an Actions `PTFS` (`udisk`) image
+    PtfsPack {
+        /// Input directory
+        in_dir: PathBuf,
+        /// Output PTFS binary path
+        output: PathBuf,
+        /// Minimum image size in bytes (defaults to 3 MiB = `udisk` slot size)
+        #[arg(long, default_value_t = 0x30_0000)]
+        size: usize,
+    },
     /// List all key-value records inside an Actions `NVSR` NVRAM dump (`nvram_fa1`/`fa2`/`us`)
     NvramLs {
         /// Path to the NVRAM partition binary
@@ -578,6 +588,28 @@ fn main() -> Result<()> {
                 std::fs::write(&dst, &bytes)?;
                 println!("  Extracted {} ({} B) -> {}", e.name, bytes.len(), dst.display());
             }
+        }
+        Commands::PtfsPack { in_dir, output, size } => {
+            fn collect_files(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+                for ent in std::fs::read_dir(dir)? {
+                    let ent = ent?;
+                    let p = ent.path();
+                    if ent.file_type()?.is_dir() {
+                        collect_files(root, &p, out)?;
+                    } else if ent.file_type()?.is_file() {
+                        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                        let name = if rel.contains('/') { format!("/{rel}") } else { rel };
+                        out.push((name, std::fs::read(&p)?));
+                    }
+                }
+                Ok(())
+            }
+            let mut files = Vec::new();
+            collect_files(&in_dir, &in_dir, &mut files)?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let packed = flash::pack_ptfs(&files, size);
+            std::fs::write(&output, &packed)?;
+            println!("Packed {} PTFS files ({} B) -> {}", files.len(), packed.len(), output.display());
         }
         Commands::NvramLs { path } => {
             let data = std::fs::read(&path)?;

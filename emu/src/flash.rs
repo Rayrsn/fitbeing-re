@@ -238,6 +238,54 @@ pub fn parse_ptfs(data: &[u8]) -> Option<Vec<PtfsEntry>> {
     Some(out)
 }
 
+/// Packs `(name, bytes)` files into an Actions `PTFS` (`udisk`) partition image using
+/// 1-based 32 KiB clusters (`bid >= 2`, leaving cluster `0x0000..0x8000` for the directory).
+pub fn pack_ptfs(files: &[(String, Vec<u8>)], min_size: usize) -> Vec<u8> {
+    let mut next_bid: usize = 2;
+    let mut total_blocks = 1usize;
+    for (_, bytes) in files {
+        total_blocks += (bytes.len() + PTFS_BLOCK_SIZE - 1) / PTFS_BLOCK_SIZE;
+    }
+    let out_len = (total_blocks * PTFS_BLOCK_SIZE).max(min_size).max(PTFS_BLOCK_SIZE);
+    let mut out = vec![0xffu8; out_len];
+    out[0..0x18].fill(0);
+    out[0..4].copy_from_slice(b"PTFS");
+    out[8..12].copy_from_slice(&0x1fffu32.to_le_bytes());
+    out[20..24].copy_from_slice(&((files.len() + 1) as u32).to_le_bytes());
+
+    let mut dir_off = 0x18usize;
+    for (name, bytes) in files {
+        if dir_off + PTFS_ENTRY_STRIDE > PTFS_BLOCK_SIZE {
+            break;
+        }
+        out[dir_off..dir_off + PTFS_ENTRY_STRIDE].fill(0);
+        let nb = name.as_bytes();
+        let copy_n = nb.len().min(31);
+        out[dir_off..dir_off + copy_n].copy_from_slice(&nb[..copy_n]);
+        out[dir_off + 32..dir_off + 36].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+
+        let nblks = (bytes.len() + PTFS_BLOCK_SIZE - 1) / PTFS_BLOCK_SIZE;
+        let mut rem = bytes.as_slice();
+        for b_idx in 0..nblks {
+            let bid = next_bid;
+            next_bid += 1;
+            let bo = dir_off + 40 + b_idx * 2;
+            if bo + 2 > dir_off + PTFS_ENTRY_STRIDE {
+                break;
+            }
+            out[bo..bo + 2].copy_from_slice(&(bid as u16).to_le_bytes());
+            let dst_off = (bid - 1) * PTFS_BLOCK_SIZE;
+            let take = rem.len().min(PTFS_BLOCK_SIZE);
+            if dst_off + take <= out.len() {
+                out[dst_off..dst_off + take].copy_from_slice(&rem[..take]);
+                rem = &rem[take..];
+            }
+        }
+        dir_off += PTFS_ENTRY_STRIDE;
+    }
+    out
+}
+
 /// Reads a `PtfsEntry`'s exact file bytes across its 1-based 32 KiB blocks (`(bid - 1) * 0x8000`).
 pub fn read_ptfs_file(data: &[u8], entry: &PtfsEntry) -> Vec<u8> {
     let mut out = Vec::with_capacity(entry.size as usize);
@@ -744,6 +792,33 @@ mod tests {
             let dial = read_ptfs_file(&b, &r[1]);
             assert_eq!(dial.len(), r[1].size as usize);
             assert!(dial.starts_with(b"Krono_PipBoy3000_01"));
+        }
+    }
+
+    #[test]
+    fn pack_ptfs_round_trips_real_udisk_files() {
+        let mut files = vec![
+            (String::from("a.bin"), vec![0x11u8; PTFS_BLOCK_SIZE + 123]),
+            (String::from("/creek/dial.bin"), b"Krono_PipBoy3000_01".to_vec()),
+        ];
+        let packed = pack_ptfs(&files, PTFS_BLOCK_SIZE * 4);
+        let parsed = parse_ptfs(&packed).expect("parse packed ptfs");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(read_ptfs_file(&packed, &parsed[0]), files[0].1);
+        assert_eq!(read_ptfs_file(&packed, &parsed[1]), files[1].1);
+
+        let real_udisk = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_40_udisk.bin"));
+        if real_udisk.exists() {
+            let b = fs::read(real_udisk).unwrap();
+            let orig = parse_ptfs(&b).expect("parse real udisk");
+            files = orig.iter().map(|e| (e.name.clone(), read_ptfs_file(&b, e))).collect();
+            let repacked = pack_ptfs(&files, b.len());
+            let r_parsed = parse_ptfs(&repacked).expect("parse repacked udisk");
+            assert_eq!(r_parsed.len(), orig.len());
+            for (i, (name, bytes)) in files.iter().enumerate() {
+                assert_eq!(&r_parsed[i].name, name);
+                assert_eq!(&read_ptfs_file(&repacked, &r_parsed[i]), bytes);
+            }
         }
     }
 
