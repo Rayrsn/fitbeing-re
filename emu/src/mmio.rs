@@ -86,9 +86,11 @@ pub struct MmioState {
     pub vglite_submits: usize,
     /// Last VGLite command buffer trigger `(psram_addr, qword_count)` from `0x4007_0500/0504`.
     pub vglite_cmd_trigger: Option<(u32, u32)>,
-    /// Verified `DAC_0` (`0x4005_c000`) enable & FIFO state.
+    /// Verified `DAC_0` (`0x4005_c000`) enable, FIFO state & bounded PCM sample ring sink.
     pub dac_enabled: bool,
     pub dac_fifo_enabled: bool,
+    pub dac_pcm_samples: usize,
+    pub dac_pcm_ring: VecDeque<u32>,
     i2c_xfer_rem: [u32; 2],
     i2c_tx_phase: [u8; 2],
     i2c_slave_addr: [u8; 2],
@@ -513,6 +515,16 @@ impl MmioState {
             // Actions DAC_0 FIFOCTL: bits [1:0] enable audio FIFOs.
             self.dac_fifo_enabled = (value & 3) != 0;
             self.regs.insert(addr, value);
+        } else if addr == 0x4005_c00c || addr == 0x4005_c010 {
+            // Actions DAC_0 DAT_FIFO0 / DAT_FIFO1: capture PCM sample words into bounded ring sink.
+            if self.dac_enabled && self.dac_fifo_enabled {
+                if self.dac_pcm_ring.len() >= 4096 {
+                    self.dac_pcm_ring.pop_front();
+                }
+                self.dac_pcm_ring.push_back(value as u32);
+                self.dac_pcm_samples += 1;
+            }
+            self.regs.insert(addr, value);
         } else if addr == 0x4007_0000 {
             // VGLite VG_HW_CONTROL: bit 9 (0x200) is soft-reset, self-clears immediately.
             self.regs.insert(addr, value & !0x200);
@@ -857,9 +869,17 @@ mod tests {
         mm.write(0, 0x4005_c000, 4, 0x0002_0001);
         mm.write(0, 0x4005_c004, 4, 0x03);
         assert!(mm.dac_enabled && mm.dac_fifo_enabled);
+        mm.write(0, 0x4005_c00c, 4, 0x1234_5678);
+        mm.write(0, 0x4005_c010, 4, 0x9abc_def0);
+        assert_eq!(mm.dac_pcm_samples, 2);
+        assert_eq!(mm.dac_pcm_ring.pop_front(), Some(0x1234_5678));
+        assert_eq!(mm.dac_pcm_ring.pop_front(), Some(0x9abc_def0));
         mm.write(0, 0x4005_c004, 4, 0x00);
         mm.write(0, 0x4005_c000, 4, 0x00);
         assert!(!mm.dac_enabled && !mm.dac_fifo_enabled);
+        // Disabled writes must not enqueue PCM samples.
+        mm.write(0, 0x4005_c00c, 4, 0xdead_beef);
+        assert_eq!(mm.dac_pcm_samples, 2);
     }
 
     #[test]
