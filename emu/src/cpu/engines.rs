@@ -199,17 +199,34 @@ impl Drop for GpuEngine {
 #[derive(Debug)]
 pub(super) enum BtCmd {
     ResetReleased,
+    HciCmd(Vec<u8>),
     Shutdown,
 }
 
+/// Builds a standard Bluetooth HCI Command Complete Event (`0x0e`).
+fn hci_cmd_complete(opcode: u16, status: u8, payload: &[u8]) -> Vec<u8> {
+    let mut evt = Vec::with_capacity(6 + payload.len());
+    evt.push(0x04); // H4 Event packet indicator
+    evt.push(0x0e); // Command Complete Event
+    evt.push((4 + payload.len()) as u8);
+    evt.push(1); // Num_HCI_Command_Packets
+    evt.extend_from_slice(&opcode.to_le_bytes());
+    evt.push(status);
+    evt.extend_from_slice(payload);
+    evt
+}
+
 /// Asynchronous secondary ATS3085S BT co-processor worker (`krono-bt-cpu` OS thread).
-/// Models the dual-core IPC mailbox handshake; BLE RF radio / Classic audio DSP are not emulated.
+/// Handles dual-core IPC mailbox handshake and core Bluetooth HCI controller commands;
+/// physical 2.4 GHz RF radio and Classic A2DP/HFP audio DSP are not emulated.
 pub(super) struct BtEngine {
     tx: Sender<BtCmd>,
     join: Option<JoinHandle<()>>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) irq_pending: Arc<AtomicBool>,
     pub(super) mailbox_acks: Arc<AtomicU64>,
+    pub(super) adv_enabled: Arc<AtomicBool>,
+    hci_rx: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl BtEngine {
@@ -218,9 +235,13 @@ impl BtEngine {
         let ready = Arc::new(AtomicBool::new(false));
         let irq_pending = Arc::new(AtomicBool::new(false));
         let mailbox_acks = Arc::new(AtomicU64::new(0));
+        let adv_enabled = Arc::new(AtomicBool::new(false));
+        let hci_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let r_ref = Arc::clone(&ready);
         let i_ref = Arc::clone(&irq_pending);
         let a_ref = Arc::clone(&mailbox_acks);
+        let adv_ref = Arc::clone(&adv_enabled);
+        let q_ref = Arc::clone(&hci_rx);
 
         let join = thread::Builder::new()
             .name(String::from("krono-bt-cpu"))
@@ -230,6 +251,65 @@ impl BtEngine {
                         BtCmd::Shutdown => break,
                         BtCmd::ResetReleased => {
                             r_ref.store(true, Ordering::Release);
+                            a_ref.fetch_add(1, Ordering::Relaxed);
+                            i_ref.store(true, Ordering::Release);
+                        }
+                        BtCmd::HciCmd(raw) => {
+                            // Accepts either H4-prefixed `[0x01, op_lo, op_hi, len, ...]` or raw `[op_lo, op_hi, len, ...]`.
+                            let off = if raw.first() == Some(&0x01)
+                                && raw.len() >= 4
+                                && raw.len() == 4 + (raw[3] as usize)
+                            {
+                                1
+                            } else {
+                                0
+                            };
+                            if raw.len() < off + 3 {
+                                continue;
+                            }
+                            let opcode = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                            let params = &raw[off + 3..];
+                            let evt = match opcode {
+                                0x0c03 => {
+                                    // HCI_Reset
+                                    adv_ref.store(false, Ordering::Release);
+                                    r_ref.store(true, Ordering::Release);
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
+                                0x1001 => {
+                                    // HCI_Read_Local_Version_Information (HCI/LMP 5.2, Actions 0x03e0)
+                                    hci_cmd_complete(
+                                        opcode,
+                                        0x00,
+                                        &[0x0b, 0x01, 0x00, 0x0b, 0xe0, 0x03, 0x01, 0x00],
+                                    )
+                                }
+                                0x1009 => {
+                                    // HCI_Read_BD_ADDR (LE for F4:4E:FD:A2:F2:6F)
+                                    hci_cmd_complete(
+                                        opcode,
+                                        0x00,
+                                        &[0x6f, 0xf2, 0xa2, 0xfd, 0x4e, 0xf4],
+                                    )
+                                }
+                                0x2002 => {
+                                    // HCI_LE_Read_Buffer_Size (251-byte ACL, 4 buffers)
+                                    hci_cmd_complete(opcode, 0x00, &[0xfb, 0x00, 0x04])
+                                }
+                                0x200a => {
+                                    // HCI_LE_Set_Advertising_Enable
+                                    let en = params.first().copied().unwrap_or(0) != 0;
+                                    adv_ref.store(en, Ordering::Release);
+                                    hci_cmd_complete(opcode, 0x00, &[])
+                                }
+                                _ => hci_cmd_complete(opcode, 0x01, &[]),
+                            };
+                            if let Ok(mut q) = q_ref.lock() {
+                                if q.len() >= 64 {
+                                    q.pop_front();
+                                }
+                                q.push_back(evt);
+                            }
                             a_ref.fetch_add(1, Ordering::Relaxed);
                             i_ref.store(true, Ordering::Release);
                         }
@@ -244,11 +324,18 @@ impl BtEngine {
             ready,
             irq_pending,
             mailbox_acks,
+            adv_enabled,
+            hci_rx,
         }
     }
 
     pub(super) fn send(&self, cmd: BtCmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pop_hci_event(&self) -> Option<Vec<u8>> {
+        self.hci_rx.lock().ok()?.pop_front()
     }
 }
 
@@ -258,5 +345,44 @@ impl Drop for BtEngine {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt_engine_handles_hci_reset_version_bd_addr_and_adv() {
+        let bt = BtEngine::spawn();
+        let wait_evt = || -> Vec<u8> {
+            for _ in 0..200 {
+                if let Some(e) = bt.pop_hci_event() {
+                    return e;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("timed out waiting for HCI event");
+        };
+
+        bt.send(BtCmd::HciCmd(vec![0x01, 0x03, 0x0c, 0x00])); // HCI_Reset
+        let e1 = wait_evt();
+        assert_eq!(&e1[..7], &[0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00]);
+        assert!(bt.ready.load(Ordering::Acquire));
+
+        bt.send(BtCmd::HciCmd(vec![0x01, 0x10, 0x00])); // Read_Local_Version_Information
+        let e2 = wait_evt();
+        assert_eq!(e2[6], 0x00);
+        assert_eq!(e2[7], 0x0b); // HCI v5.2
+        assert_eq!(&e2[11..13], &[0xe0, 0x03]); // Actions 0x03e0
+
+        bt.send(BtCmd::HciCmd(vec![0x09, 0x10, 0x00])); // Read_BD_ADDR
+        let e3 = wait_evt();
+        assert_eq!(&e3[7..13], &[0x6f, 0xf2, 0xa2, 0xfd, 0x4e, 0xf4]);
+
+        bt.send(BtCmd::HciCmd(vec![0x0a, 0x20, 0x01, 0x01])); // LE_Set_Advertising_Enable(1)
+        let e4 = wait_evt();
+        assert_eq!(e4[6], 0x00);
+        assert!(bt.adv_enabled.load(Ordering::Acquire));
     }
 }
