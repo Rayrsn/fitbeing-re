@@ -199,7 +199,6 @@ impl Drop for GpuEngine {
 #[derive(Debug)]
 pub(super) enum BtCmd {
     ResetReleased,
-    #[cfg_attr(not(test), allow(dead_code))]
     HciCmd(Vec<u8>),
     Shutdown,
 }
@@ -226,9 +225,7 @@ pub(super) struct BtEngine {
     pub(super) ready: Arc<AtomicBool>,
     pub(super) irq_pending: Arc<AtomicBool>,
     pub(super) mailbox_acks: Arc<AtomicU64>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) adv_enabled: Arc<AtomicBool>,
-    #[cfg_attr(not(test), allow(dead_code))]
     hci_rx: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
@@ -336,7 +333,6 @@ impl BtEngine {
         let _ = self.tx.send(cmd);
     }
 
-    #[cfg(test)]
     pub(super) fn pop_hci_event(&self) -> Option<Vec<u8>> {
         self.hci_rx.lock().ok()?.pop_front()
     }
@@ -387,5 +383,26 @@ mod tests {
         let e4 = wait_evt();
         assert_eq!(e4[6], 0x00);
         assert!(bt.adv_enabled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mmio_btc_hci_mailbox_round_trips_via_bt_engine() {
+        let bus = crate::cpu::bus::SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let mmio = std::rc::Rc::new(std::cell::RefCell::new(crate::mmio::MmioState::new()));
+        let gpu = std::rc::Rc::new(std::cell::RefCell::new(GpuEngine::spawn(bus.clone())));
+        let bt = std::rc::Rc::new(std::cell::RefCell::new(BtEngine::spawn()));
+        let cmd_addr = 0x3800_0400u32;
+        let evt_addr = 0x3800_0500u32;
+        let hci_bd_addr = [0x01u8, 0x09, 0x10, 0x00]; // H4 HCI_Read_BD_ADDR
+        assert!(bus.mem_write(cmd_addr as u64, &hci_bd_addr));
+
+        crate::cpu::dispatch_mmio_write(&mmio, &gpu, &bt, &bus, 0, 0x4000_3028, 4, evt_addr as u64);
+        crate::cpu::dispatch_mmio_write(&mmio, &gpu, &bt, &bus, 0, 0x4000_3020, 4, cmd_addr as u64);
+        crate::cpu::dispatch_mmio_write(&mmio, &gpu, &bt, &bus, 0, 0x4000_3024, 4, hci_bd_addr.len() as u64);
+
+        let mut evt = [0u8; 13];
+        assert!(bus.mem_read(evt_addr as u64, &mut evt));
+        assert_eq!(&evt[..7], &[0x04, 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00]);
+        assert_eq!(&evt[7..13], &[0x6f, 0xf2, 0xa2, 0xfd, 0x4e, 0xf4]);
     }
 }

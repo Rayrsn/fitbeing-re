@@ -80,6 +80,9 @@ pub struct MmioState {
     pub i2c1_irq_pending: bool,
     pub gpio_irq_pending: bool,
     pub btc_irq_pending: bool,
+    /// Virtual BT mailbox HCI command trigger `(cmd_addr, cmd_len)` from `0x4000_3020/3024`.
+    pub btc_hci_trigger: Option<(u32, u32)>,
+    pub btc_hci_evt_addr: u32,
     pub dma0_irq_pending: Option<u32>,
     pub dma0_spi_trigger: Option<(u32, u32, u32)>,
     pub spi2_reg: u8,
@@ -504,6 +507,18 @@ impl MmioState {
             let cur = self.regs.get(&0x4000_301c).copied().unwrap_or(0);
             self.regs.insert(0x4000_301c, cur | 0x01);
             self.btc_irq_pending = true;
+        } else if addr == 0x4000_3024 && value > 0 {
+            // Virtual BT mailbox HCI trigger (0x4000_3020 = cmd_addr, 0x4000_3024 = cmd_len,
+            // 0x4000_3028 = optional evt_addr) wired to `krono-bt-cpu`.
+            let cmd_addr = self.regs.get(&0x4000_3020).copied().unwrap_or(0) as u32;
+            let len = (value as u32).min(260);
+            if cmd_addr != 0 && len >= 3 {
+                self.btc_hci_trigger = Some((cmd_addr, len));
+            }
+            self.regs.insert(addr, value);
+        } else if addr == 0x4000_3028 {
+            self.btc_hci_evt_addr = value as u32;
+            self.regs.insert(addr, value);
         }
         if addr == 0x4000_4204 && value != 0 {
             self.pmuadc_irq_pending = true;

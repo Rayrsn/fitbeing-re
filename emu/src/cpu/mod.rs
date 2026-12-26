@@ -280,6 +280,34 @@ fn dispatch_mmio_write(
         mm.btc_irq_pending = false;
         bt.borrow().send(BtCmd::ResetReleased);
     }
+    if let Some((cmd_addr, len)) = mm.btc_hci_trigger.take() {
+        if let Some(cmd) = bus.mem_read_vec(cmd_addr as u64, len as usize) {
+            let evt_addr = mm.btc_hci_evt_addr;
+            bt.borrow().send(BtCmd::HciCmd(cmd));
+            if evt_addr != 0 {
+                // Wait briefly for krono-bt-cpu to deliver the matching H4 Command Complete event.
+                let mut got = None;
+                for i in 0..70 {
+                    if let Some(evt) = bt.borrow().pop_hci_event() {
+                        got = Some(evt);
+                        break;
+                    }
+                    if i < 20 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                if let Some(evt) = got {
+                    let _ = bus.mem_write(evt_addr as u64, &evt);
+                    let adv = bt.borrow().adv_enabled.load(std::sync::atomic::Ordering::Acquire);
+                    if mm.auto_events.len() < 64 {
+                        mm.auto_events.push(format!("[BT-HCI] evt={}B adv={adv}", evt.len()));
+                    }
+                }
+            }
+        }
+    }
     if let Some((cmd_addr, qwords)) = mm.vglite_cmd_trigger.take() {
         if let Some(sum) = vglite::execute_vglite_submission(bus, cmd_addr, qwords) {
             if mm.auto_events.len() < 64 {
