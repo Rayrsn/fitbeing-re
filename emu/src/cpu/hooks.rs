@@ -269,9 +269,20 @@ pub(super) fn attach_code_hook(
     }
     if let Some(hf) = hard_fault_pc {
         let st_ref = Rc::clone(&state);
+        let mm_ref = Rc::clone(&mmio);
         uc.add_code_hook(hf, hf, move |uc, addr, _size| {
+            let (cfsr, hfsr, mmfar, bfar) = {
+                let mm = mm_ref.borrow();
+                (
+                    mm.regs.get(&0xe000_ed28).copied().unwrap_or(0) as u32,
+                    mm.regs.get(&0xe000_ed2c).copied().unwrap_or(0) as u32,
+                    mm.regs.get(&0xe000_ed34).copied().unwrap_or(0) as u32,
+                    mm.regs.get(&0xe000_ed38).copied().unwrap_or(0) as u32,
+                )
+            };
+            let diag = super::exc::decode_fault_status(cfsr, hfsr, mmfar, bfar);
             let mut st = st_ref.borrow_mut();
-            st.stop_reason = Some(format!("hit HardFault handler @ 0x{addr:08x}"));
+            st.stop_reason = Some(format!("hit HardFault handler @ 0x{addr:08x} [{diag}]"));
             let _ = uc.emu_stop();
         })
         .map_err(|e| anyhow!("add_code_hook(hard_fault) failed: {e:?}"))?;

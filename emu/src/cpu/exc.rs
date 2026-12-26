@@ -125,3 +125,71 @@ pub(super) fn handle_exc_return(uc: &mut Unicorn<()>, exc_ret: u64) -> Result<u6
     Ok(ret_pc as u64)
 }
 
+/// Human-readable Cortex-M4F fault decoder for `CFSR` (`0xe000_ed28`), `HFSR` (`0xe000_ed2c`),
+/// `MMFAR` (`0xe000_ed34`), and `BFAR` (`0xe000_ed38`).
+pub(crate) fn decode_fault_status(cfsr: u32, hfsr: u32, mmfar: u32, bfar: u32) -> String {
+    let mut flags = Vec::new();
+    // MemManage (CFSR[7:0])
+    if (cfsr & (1 << 0)) != 0 { flags.push("IACCVIOL"); }
+    if (cfsr & (1 << 1)) != 0 { flags.push("DACCVIOL"); }
+    if (cfsr & (1 << 3)) != 0 { flags.push("MUNSTKERR"); }
+    if (cfsr & (1 << 4)) != 0 { flags.push("MSTKERR"); }
+    if (cfsr & (1 << 5)) != 0 { flags.push("MLSPERR"); }
+    // BusFault (CFSR[15:8])
+    if (cfsr & (1 << 8)) != 0 { flags.push("IBUSERR"); }
+    if (cfsr & (1 << 9)) != 0 { flags.push("PRECISERR"); }
+    if (cfsr & (1 << 10)) != 0 { flags.push("IMPRECISERR"); }
+    if (cfsr & (1 << 11)) != 0 { flags.push("UNSTKERR"); }
+    if (cfsr & (1 << 12)) != 0 { flags.push("STKERR"); }
+    if (cfsr & (1 << 13)) != 0 { flags.push("LSPERR"); }
+    // UsageFault (CFSR[31:16])
+    if (cfsr & (1 << 16)) != 0 { flags.push("UNDEFINSTR"); }
+    if (cfsr & (1 << 17)) != 0 { flags.push("INVSTATE"); }
+    if (cfsr & (1 << 18)) != 0 { flags.push("INVPC"); }
+    if (cfsr & (1 << 19)) != 0 { flags.push("NOCP"); }
+    if (cfsr & (1 << 24)) != 0 { flags.push("UNALIGNED"); }
+    if (cfsr & (1 << 25)) != 0 { flags.push("DIVBYZERO"); }
+    // HardFault (HFSR)
+    if (hfsr & (1 << 1)) != 0 { flags.push("VECTTBL"); }
+    if (hfsr & (1 << 30)) != 0 { flags.push("FORCED"); }
+    if (hfsr & (1 << 31)) != 0 { flags.push("DEBUGEVT"); }
+
+    let mut out = if flags.is_empty() {
+        format!("CFSR=0x{cfsr:08x} HFSR=0x{hfsr:08x}")
+    } else {
+        format!("{} (CFSR=0x{cfsr:08x} HFSR=0x{hfsr:08x})", flags.join("|"))
+    };
+    if (cfsr & (1 << 7)) != 0 {
+        out.push_str(&format!(" MMFAR=0x{mmfar:08x}"));
+    }
+    if (cfsr & (1 << 15)) != 0 {
+        out.push_str(&format!(" BFAR=0x{bfar:08x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fault_decoder_reports_cfsr_hfsr_mmfar_bfar() {
+        let msg = decode_fault_status(
+            (1 << 9) | (1 << 15) | (1 << 25),
+            1 << 30,
+            0,
+            0xdead_beef,
+        );
+        assert!(msg.contains("PRECISERR"));
+        assert!(msg.contains("DIVBYZERO"));
+        assert!(msg.contains("FORCED"));
+        assert!(msg.contains("BFAR=0xdeadbeef"));
+        assert!(!msg.contains("MMFAR="));
+
+        let mm = decode_fault_status((1 << 1) | (1 << 7), 1 << 1, 0x0000_0040, 0);
+        assert!(mm.contains("DACCVIOL"));
+        assert!(mm.contains("VECTTBL"));
+        assert!(mm.contains("MMFAR=0x00000040"));
+    }
+}
+
