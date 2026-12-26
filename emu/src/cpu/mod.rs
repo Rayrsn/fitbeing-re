@@ -151,15 +151,15 @@ extern "C" fn aot_mmio_write(
     if !(MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&a) && !(SCS_BASE..SCS_BASE + SCS_SIZE).contains(&a) {
         return 0;
     }
+    // Defer SCB->ICSR (`PendSV` / `SysTick` exception trigger) back to Unicorn/take_pending_irq
+    // so Zephyr's context switch executes at the exact instruction boundary.
+    if a == 0xe000_ed04 {
+        return 0;
+    }
     let host = unsafe { &*(ctx as *const AotHostCtx) };
     unsafe {
         dispatch_mmio_write(&*host.mmio, &*host.gpu, &*host.bt, pc as u64, a, size, val as u64);
-        let irq = (&*host.mmio).borrow().any_irq_pending()
-            || (&*host.bt)
-                .borrow()
-                .irq_pending
-                .load(std::sync::atomic::Ordering::Acquire);
-        if irq { 2 } else { 1 }
+        1
     }
 }
 
@@ -1169,7 +1169,7 @@ impl EmulatorSession {
                     };
                     self.aot_cpu.host_ctx = &mut host_ctx as *mut AotHostCtx as *mut std::ffi::c_void;
                     aot.sync_from_uc(&self.uc, &mut self.aot_cpu, cur_pc);
-                    let mut rc = 0u32;
+                    let mut rc;
                     let mut total_ran = 0usize;
                     let p = self.hook_state.borrow().profile;
                     let in_thumb = self.hook_state.borrow().in_thumb_call;
