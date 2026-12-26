@@ -2369,8 +2369,9 @@ use super::*;
         // Tap the SETTINGS button @ (233, 376) through real GPIOB31 + I2C0 CST816T IRQ.
         let seq_before = s.fb_info().1;
         s.trigger_touch_irq(233, 376, true);
-        for _ in 0..40 {
-            let _ = s.step_n(250_000);
+        // Pump until the full 240ms eased horizontal slide transition finishes & presents via SDMA2.
+        for _ in 0..240 {
+            let _ = s.step_n(500_000);
             if s.fb_info().1 > seq_before {
                 break;
             }
@@ -2379,7 +2380,7 @@ use super::*;
         assert!(s.fb_info().1 > seq_before, "expected SETTINGS tap to trigger redraw");
         let fb_settings = s.read_framebuffer_rgba(466, 466).expect("settings fb");
         let img = image::RgbaImage::from_raw(466, 466, fb_settings.clone()).unwrap();
-        let _ = img.save("/tmp/opencode/krono_os_settings.png");
+        let _ = img.save("/tmp/opencode/krono_os_v030_settings.png");
         let diff = fb_watch
             .chunks_exact(4)
             .zip(fb_settings.chunks_exact(4))
