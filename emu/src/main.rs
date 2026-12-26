@@ -91,6 +91,17 @@ enum Commands {
         #[arg(long, default_value = "captures")]
         captures: PathBuf,
     },
+    /// Generate and compile a pure-Rust AOT module (`krono_recomp`) for any OTA or custom OS image
+    Recomp {
+        /// Path to `.ota` firmware or custom OS image
+        ota: PathBuf,
+        /// Comma-separated entry PCs in Flash (defaults to Reset_Handler from vector table)
+        #[arg(long, default_value = "")]
+        entries: String,
+        /// Output name (written under `/tmp/opencode/<name>.so` and `.rs`)
+        #[arg(long, default_value = "libkrono_aot_custom")]
+        name: String,
+    },
     /// Launch the native desktop GUI showing the virtual watch booting
     Ui {
         /// Path to .ota firmware image
@@ -306,6 +317,36 @@ fn main() -> Result<()> {
             let nor = flash::NorFlashImage { data, loaded_parts: loaded };
             nor.save_to_file(&output)?;
             println!("Assembled 16 MiB NOR image ({} partitions) -> {}", nor.loaded_parts.len(), output.display());
+        }
+        Commands::Recomp { ota: path, entries, name } => {
+            let img = OtaImage::from_file(&path)?;
+            let xip = img.zephyr_xip_bytes();
+            let entry_pcs: Vec<u32> = if entries.trim().is_empty() {
+                vec![img.vectors.reset_handler & !1]
+            } else {
+                entries
+                    .split(',')
+                    .map(|s| parse_u64(s).map(|v| (v as u32) & !1))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let t0 = std::time::Instant::now();
+            let hooks = std::collections::BTreeSet::new();
+            let end = (ota::FLASH_BASE as usize + xip.len()).min(ota::FLASH_BASE as usize + 0x001c_0000) as u32;
+            let aot = recomp::runtime::AotEngine::build_multi_cached(
+                &[(ota::FLASH_BASE as u32, end, xip)],
+                &entry_pcs,
+                &hooks,
+                0x103f_fffe,
+                &name,
+                Some(&name),
+            )
+            .ok_or_else(|| anyhow::anyhow!("failed to compile AOT module for {}", path.display()))?;
+            println!(
+                "Built pure-Rust AOT module /tmp/opencode/{name}.so ({} funcs / {} insns) in {:.2}s",
+                aot.lifted_funcs,
+                aot.lifted_insns,
+                t0.elapsed().as_secs_f64()
+            );
         }
         Commands::Ui {
             ota: path,
