@@ -420,6 +420,24 @@ impl MmioState {
             // Watchdog kick register (tracks liveness for custom OS testing).
             self.sensors.wdt_kicks = self.sensors.wdt_kicks.wrapping_add(1);
             self.regs.insert(addr, value & !1);
+        } else if (0x4006_0000..=0x4006_03ff).contains(&addr) {
+            // Actions PWM controller (0x4006_0000, stride 0x100 per channel, 4 channels).
+            // ch 0 -> backlight duty %, ch 1 -> vibration motor enable.
+            self.regs.insert(addr, value);
+            let ch = (addr - 0x4006_0000) >> 8;
+            let base = 0x4006_0000 + (ch << 8);
+            let ctl = self.regs.get(&base).copied().unwrap_or(0);
+            let high = self.regs.get(&(base + 0x0c)).copied().unwrap_or(0);
+            let low = self.regs.get(&(base + 0x10)).copied().unwrap_or(0);
+            if ch == 0 {
+                if (ctl & 1) == 0 {
+                    self.sensors.backlight_pct = 0;
+                } else if high + low > 0 {
+                    self.sensors.backlight_pct = ((high * 100) / (high + low)).min(100) as u8;
+                }
+            } else if ch == 1 {
+                self.sensors.motor_on = (ctl & 1) != 0;
+            }
         } else if (0x4001_c104..=0x4001_ca04).contains(&addr)
             && ((addr - 0x4001_c104) % 0x100) == 0
             && (value & 1) != 0
@@ -596,6 +614,8 @@ pub fn describe_addr(addr: u64) -> &'static str {
         0x4000_f000..=0x4000_ffff => "SYS/IRQ Ctrl",
         0x4003_0000..=0x4003_0fff => "SPI_2 (sensors)",
         0x4004_4000..=0x4004_8fff => "I2C (i2c_acts)",
+        0x4005_c000..=0x4005_cfff => "Audio (I2STX/DAC)",
+        0x4006_0000..=0x4006_0fff => "PWM (4ch, stride 0x100)",
         0x4006_4000..=0x4006_4fff => "LCDC",
         0x4006_8000..=0x4006_8fff => "GPIO",
         0x4006_c000..=0x4006_cfff => "DE (Display Engine)",
@@ -789,6 +809,25 @@ mod tests {
         assert_eq!(mm.read(0, 0x4003_c008, 4), b'$' as u64);
         mm.write(0, 0x4000_c200, 4, 1);
         assert_eq!(mm.sensors.wdt_kicks, 1);
+    }
+
+    #[test]
+    fn pwm_channels_drive_backlight_duty_and_motor_state() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        // ch 0 @ 0x4006_0000: high=30, low=70, enable=1 -> backlight 30%
+        mm.write(0, 0x4006_000c, 4, 30);
+        mm.write(0, 0x4006_0010, 4, 70);
+        mm.write(0, 0x4006_0000, 4, 1);
+        assert_eq!(mm.sensors.backlight_pct, 30);
+        // Disable ch 0 -> 0%
+        mm.write(0, 0x4006_0000, 4, 0);
+        assert_eq!(mm.sensors.backlight_pct, 0);
+        // ch 1 @ 0x4006_0100: motor on/off
+        mm.write(0, 0x4006_0100, 4, 1);
+        assert!(mm.sensors.motor_on);
+        mm.write(0, 0x4006_0100, 4, 0);
+        assert!(!mm.sensors.motor_on);
     }
 
     #[test]
