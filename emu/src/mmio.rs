@@ -86,6 +86,9 @@ pub struct MmioState {
     pub vglite_submits: usize,
     /// Last VGLite command buffer trigger `(psram_addr, qword_count)` from `0x4007_0500/0504`.
     pub vglite_cmd_trigger: Option<(u32, u32)>,
+    /// Verified `DAC_0` (`0x4005_c000`) enable & FIFO state.
+    pub dac_enabled: bool,
+    pub dac_fifo_enabled: bool,
     i2c_xfer_rem: [u32; 2],
     i2c_tx_phase: [u8; 2],
     i2c_slave_addr: [u8; 2],
@@ -502,6 +505,14 @@ impl MmioState {
             self.nvic_iser0 &= !(value as u32);
         } else if addr == 0xe000_e184 {
             self.nvic_iser1 &= !(value as u32);
+        } else if addr == 0x4005_c000 {
+            // Actions DAC_0 DIGCTL: bit 0 enables DAC audio output.
+            self.dac_enabled = (value & 1) != 0;
+            self.regs.insert(addr, value);
+        } else if addr == 0x4005_c004 {
+            // Actions DAC_0 FIFOCTL: bits [1:0] enable audio FIFOs.
+            self.dac_fifo_enabled = (value & 3) != 0;
+            self.regs.insert(addr, value);
         } else if addr == 0x4007_0000 {
             // VGLite VG_HW_CONTROL: bit 9 (0x200) is soft-reset, self-clears immediately.
             self.regs.insert(addr, value & !0x200);
@@ -835,6 +846,20 @@ mod tests {
         assert!(mm.sensors.motor_on);
         mm.write(0, 0x4006_0100, 4, 0);
         assert!(!mm.sensors.motor_on);
+    }
+
+    #[test]
+    fn dac0_tracks_digctl_fifoctl_and_ready_status() {
+        let mut mm = MmioState::new();
+        mm.auto_unblock = false;
+        assert_eq!(mm.read(0, 0x4005_c008, 4), 0x10); // TX FIFO ready
+        assert!(!mm.dac_enabled && !mm.dac_fifo_enabled);
+        mm.write(0, 0x4005_c000, 4, 0x0002_0001);
+        mm.write(0, 0x4005_c004, 4, 0x03);
+        assert!(mm.dac_enabled && mm.dac_fifo_enabled);
+        mm.write(0, 0x4005_c004, 4, 0x00);
+        mm.write(0, 0x4005_c000, 4, 0x00);
+        assert!(!mm.dac_enabled && !mm.dac_fifo_enabled);
     }
 
     #[test]
