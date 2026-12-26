@@ -26,6 +26,7 @@ fn execute_oneshot(
     capture_fb: bool,
     skip_oobe: bool,
     profile: FirmwareProfile,
+    gdb_port: Option<u16>,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
     let hook_state = Rc::new(RefCell::new(HookState {
         burst_steps: 0,
@@ -43,14 +44,53 @@ fn execute_oneshot(
         nor,
         Rc::clone(&gpu),
         bt,
-        bus,
+        bus.clone(),
     )?;
         attach_intr_hook(&mut uc, Rc::clone(&hook_state))?;
 
+    let mut gdb_state: Option<(crate::gdb::GdbTarget, std::net::TcpStream)> =
+        if let Some(port) = gdb_port {
+            println!("  [GDB] Listening on 127.0.0.1:{port} ...");
+            let stream = crate::gdb::GdbTarget::accept_local(port)?;
+            println!("  [GDB] Client connected");
+            Some((crate::gdb::GdbTarget::default(), stream))
+        } else {
+            None
+        };
     let mut cur_pc = start_pc;
     let mut emu_res = Ok(());
     let mut exc_iters = 0usize;
+    let mut gdb_single_step = false;
     loop {
+        if let Some((ref mut target, ref mut stream)) = gdb_state {
+            let reg_ids = [
+                RegisterARM::R0, RegisterARM::R1, RegisterARM::R2, RegisterARM::R3,
+                RegisterARM::R4, RegisterARM::R5, RegisterARM::R6, RegisterARM::R7,
+                RegisterARM::R8, RegisterARM::R9, RegisterARM::R10, RegisterARM::R11,
+                RegisterARM::R12, RegisterARM::SP, RegisterARM::LR,
+            ];
+            let mut regs = [0u32; 16];
+            for (i, &rid) in reg_ids.iter().enumerate() {
+                regs[i] = uc.reg_read(rid).unwrap_or(0) as u32;
+            }
+            regs[15] = (cur_pc as u32) & !1;
+            let xpsr = uc.reg_read(RegisterARM::CPSR).unwrap_or(0x0100_0000) as u32;
+            match target.serve_stream(
+                stream,
+                &regs,
+                xpsr,
+                |addr, len| bus.mem_read_vec(addr as u64, len),
+                |addr, bytes| uc.mem_write(addr as u64, bytes).is_ok(),
+            ) {
+                Ok(Some(crate::gdb::GdbAction::Step)) => gdb_single_step = true,
+                Ok(Some(crate::gdb::GdbAction::Continue)) => gdb_single_step = false,
+                Ok(None) | Err(_) => {
+                    gdb_state = None;
+                    gdb_single_step = false;
+                }
+                _ => {}
+            }
+        }
         let (remaining, already_stopped) = {
             let st = hook_state.borrow();
             (st.burst_limit.saturating_sub(st.burst_steps), st.stop_reason.is_some())
@@ -58,7 +98,8 @@ fn execute_oneshot(
         if remaining == 0 || already_stopped {
             break;
         }
-        emu_res = uc.emu_start(cur_pc | 1, end_pc, 1_000_000, remaining);
+        let slice = if gdb_single_step { 1 } else { remaining };
+        emu_res = uc.emu_start(cur_pc | 1, end_pc, 0, slice);
         cur_pc = uc.reg_read(RegisterARM::PC).unwrap_or(cur_pc);
 
         let pending = hook_state.borrow_mut().pending_exception.take();
@@ -152,6 +193,14 @@ fn execute_oneshot(
                     continue;
                 }
             }
+        }
+        if gdb_single_step {
+            if let Some((_, ref mut stream)) = gdb_state {
+                use std::io::Write;
+                let _ = stream.write_all(crate::gdb::frame_packet("S05").as_bytes());
+                let _ = stream.flush();
+            }
+            continue;
         }
         break;
     }
@@ -273,6 +322,18 @@ pub fn run_boot_with_nor(
     rtc_override: Option<chrono::NaiveDateTime>,
     nor_path: Option<&std::path::Path>,
 ) -> Result<(RunReport, Option<Vec<u8>>)> {
+    run_boot_with_nor_and_gdb(ota, max_steps, capture_fb, skip_oobe, rtc_override, nor_path, None)
+}
+
+pub fn run_boot_with_nor_and_gdb(
+    ota: &OtaImage,
+    max_steps: usize,
+    capture_fb: bool,
+    skip_oobe: bool,
+    rtc_override: Option<chrono::NaiveDateTime>,
+    nor_path: Option<&std::path::Path>,
+    gdb_port: Option<u16>,
+) -> Result<(RunReport, Option<Vec<u8>>)> {
     let (mut uc, mmio, nor, gpu, bt, bus) = setup_unicorn_with_nor(ota, nor_path)?;
     let nor_persist = Rc::clone(&nor);
     mmio.borrow_mut().rtc_override = rtc_override;
@@ -286,7 +347,7 @@ pub fn run_boot_with_nor(
     let reset = ota.vectors.reset_handler as u64;
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    let res = execute_oneshot(uc, mmio, nor, gpu, bt, bus, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile)?;
+    let res = execute_oneshot(uc, mmio, nor, gpu, bt, bus, reset, 0xffff_fffe, Some(hf), max_steps, capture_fb, skip_oobe, profile, gdb_port)?;
     if let Some(path) = nor_path {
         if let Some(ref img) = *nor_persist.borrow() {
             img.save_to_file(path)?;
@@ -310,7 +371,7 @@ pub fn run_function(ota: &OtaImage, addr: u64, args: &[u32], max_steps: usize) -
 
     let hf = (ota.vectors.hard_fault & !1) as u64;
     let profile = FirmwareProfile::detect(ota.zephyr_xip_bytes());
-    Ok(execute_oneshot(uc, mmio, nor, gpu, bt, bus, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile)?.0)
+    Ok(execute_oneshot(uc, mmio, nor, gpu, bt, bus, addr, RETURN_SENTINEL, Some(hf), max_steps, false, false, profile, None)?.0)
 }
 
 pub fn print_report(report: &RunReport) {

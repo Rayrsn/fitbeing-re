@@ -45,6 +45,9 @@ enum Commands {
         /// Optional flat 16 MiB SPI NOR image for persistent read/write storage
         #[arg(long)]
         nor: Option<PathBuf>,
+        /// Optional local TCP port for GDB RSP debugging (`target remote 127.0.0.1:<port>`)
+        #[arg(long)]
+        gdb: Option<u16>,
     },
     /// Execute a single Thumb-2 function in isolation with synthetic registers & SRAM
     Call {
@@ -191,6 +194,7 @@ fn main() -> Result<()> {
             dump_fb,
             skip_oobe,
             nor,
+            gdb,
         } => {
             let img = OtaImage::from_file(&path)?;
             let (ok, _) = img.verify();
@@ -202,8 +206,15 @@ fn main() -> Result<()> {
                 "  Handing off to Reset_Handler @ 0x{:08x} (SP=0x{:08x}, max_steps={max_steps}, skip_oobe={skip_oobe})",
                 img.vectors.reset_handler, img.vectors.initial_sp
             );
-            let (report, fb_rgba) =
-                cpu::run_boot_with_nor(&img, max_steps, dump_fb.is_some(), skip_oobe, None, nor.as_deref())?;
+            let (report, fb_rgba) = cpu::run_boot_with_nor_and_gdb(
+                &img,
+                max_steps,
+                dump_fb.is_some(),
+                skip_oobe,
+                None,
+                nor.as_deref(),
+                gdb,
+            )?;
             cpu::print_report(&report);
             if let Some(out_path) = dump_fb {
                 if let Some(rgba) = fb_rgba {
