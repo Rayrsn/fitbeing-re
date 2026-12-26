@@ -2161,8 +2161,8 @@ impl EmulatorSession {
         self.hook_state.borrow().total_steps
     }
 
-    /// Live parallel hardware engine telemetry: `(gpu_jobs_completed, bt_mailbox_acks, bt_ready)`.
-    pub fn engine_stats(&self) -> (u64, u64, bool) {
+    /// Live parallel hardware engine telemetry: `(gpu_jobs_completed, bt_mailbox_acks, bt_ready, bt_adv)`.
+    pub fn engine_stats(&self) -> (u64, u64, bool, bool) {
         use std::sync::atomic::Ordering;
         let gpu = self.gpu_engine.borrow().jobs_completed.load(Ordering::Relaxed);
         let bt = self.bt_engine.borrow();
@@ -2170,6 +2170,7 @@ impl EmulatorSession {
             gpu,
             bt.mailbox_acks.load(Ordering::Relaxed),
             bt.ready.load(Ordering::Relaxed),
+            bt.adv_enabled.load(Ordering::Relaxed),
         )
     }
 

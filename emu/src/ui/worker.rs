@@ -46,6 +46,7 @@ pub(super) struct UiSnapshot {
     pub gpu_jobs: u64,
     pub bt_acks: u64,
     pub bt_ready: bool,
+    pub bt_adv: bool,
     pub aot_active: bool,
     pub acpt_entries: Vec<AcptEntry>,
     pub sensors: crate::mmio::SensorState,
@@ -203,7 +204,7 @@ fn build_snapshot(
     } else {
         (session.top_reads(12), session.top_writes(12), session.flash.clone())
     };
-    let (gpu_jobs, bt_acks, bt_ready) = session.engine_stats();
+    let (gpu_jobs, bt_acks, bt_ready, bt_adv) = session.engine_stats();
     UiSnapshot {
         boot_ok: session.boot_ok,
         running: session.running,
@@ -237,6 +238,7 @@ fn build_snapshot(
         gpu_jobs,
         bt_acks,
         bt_ready,
+        bt_adv,
         aot_active: session.aot_active(),
         acpt_entries: acpt_entries.to_vec(),
         sensors: session.sensor_snapshot(),

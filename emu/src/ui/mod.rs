@@ -342,7 +342,13 @@ impl eframe::App for KronoEmuApp {
                         "Engines: M4F{} + GPU/DE ({} jobs) + BT ({}, {} acks){}",
                         if self.worker.snap.aot_active { "/AOT" } else { "" },
                         self.worker.snap.gpu_jobs,
-                        if self.worker.snap.bt_ready { "ready" } else { "idle" },
+                        if self.worker.snap.bt_adv {
+                            "adv"
+                        } else if self.worker.snap.bt_ready {
+                            "ready"
+                        } else {
+                            "idle"
+                        },
                         self.worker.snap.bt_acks,
                         self.worker
                             .snap
