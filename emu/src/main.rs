@@ -1,5 +1,6 @@
 mod cpu;
 mod flash;
+mod gdb;
 mod mmio;
 mod ota;
 mod recomp;
