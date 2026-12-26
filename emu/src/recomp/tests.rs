@@ -450,3 +450,67 @@ fn mid_block_entry_becomes_leader_in_emit() {
     assert_eq!(ran, 2);
     assert_eq!(cpu.r[0], 2);
 }
+
+#[test]
+fn vstmia_vldmia_msr_psp_and_vmsr_fpscr_emit_and_run() {
+    let code: [u8; 18] = [
+        0x80, 0xec, 0x10, 0x8a, // vstmia r0, {s16..s31}
+        0x90, 0xec, 0x10, 0x8a, // vldmia r0, {s16..s31}
+        0xe1, 0xee, 0x10, 0x3a, // vmsr   fpscr, r3
+        0x8c, 0xf3, 0x09, 0x88, // msr    psp, r12
+        0x70, 0x47,             // bx     lr
+    ];
+    let base = FLASH_BASE;
+    let sentinel = 0x1fff_f000u32;
+    let hooks = std::collections::BTreeSet::new();
+    let engine = crate::recomp::runtime::AotEngine::build_multi_cached(
+        &[(base, base + code.len() as u32, &code)],
+        &[base],
+        &hooks,
+        sentinel,
+        "pendsv_insns_test",
+        None,
+    )
+    .expect("compile pendsv insns snippet");
+
+    let mut sram = vec![0u8; 0x2000];
+    let mut psram = vec![0u8; 0x1000];
+    let mut cpu = CpuState {
+        r: [0; 16],
+        n: 0, z: 0, c: 0, v: 0,
+        primask: 0, basepri: 0, control: 0, // MSP active
+        msp: SRAM_BASE + 0x1800,
+        psp: SRAM_BASE + 0x1000,
+        it_state: 0,
+        steps: 0, budget: 100, exit_reason: 0, fault_addr: 0,
+        sram: sram.as_mut_ptr(),
+        psram: psram.as_mut_ptr(),
+        flash: code.as_ptr(),
+        flash_len: code.len(),
+        nor: std::ptr::null(),
+        nor_len: 0,
+        host_ctx: std::ptr::null_mut(),
+        mmio_read: None,
+        mmio_write: None,
+        s: [0; 32],
+    };
+    cpu.r[0] = SRAM_BASE + 0x0200;
+    cpu.r[12] = SRAM_BASE + 0x1400;
+    cpu.r[13] = cpu.msp;
+    cpu.r[14] = sentinel | 1;
+    cpu.r[15] = base;
+    for k in 0..16u32 {
+        cpu.s[16 + k as usize] = 0xabcd_0000 | k;
+    }
+
+    let (rc, ran) = engine.run_raw(&mut cpu, 100);
+    assert_eq!(rc, EXIT_RETURN);
+    assert_eq!(ran, 5);
+    assert_eq!(cpu.psp, SRAM_BASE + 0x1400);
+    assert_eq!(cpu.r[13], cpu.msp); // CONTROL[1]==0 -> active SP stays MSP!
+    for k in 0..16u32 {
+        let off = 0x0200 + (k as usize) * 4;
+        assert_eq!(u32::from_le_bytes(sram[off..off + 4].try_into().unwrap()), 0xabcd_0000 | k);
+        assert_eq!(cpu.s[16 + k as usize], 0xabcd_0000 | k);
+    }
+}

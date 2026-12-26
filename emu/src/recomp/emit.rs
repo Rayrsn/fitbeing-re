@@ -986,6 +986,8 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
         }
         InsnKind::Msr { rn, spec } => {
             match spec {
+                0x08 => { let _ = writeln!(out, "{pfx}cpu.msp = cpu.r[{rn}]; if (cpu.control & 2) == 0 {{ cpu.r[13] = cpu.msp; }}"); }
+                0x09 => { let _ = writeln!(out, "{pfx}cpu.psp = cpu.r[{rn}]; if (cpu.control & 2) != 0 {{ cpu.r[13] = cpu.psp; }}"); }
                 0x10 => { let _ = writeln!(out, "{pfx}cpu.primask = cpu.r[{rn}] & 1;"); }
                 0x11 => { let _ = writeln!(out, "{pfx}cpu.basepri = cpu.r[{rn}] & 0xff;"); }
                 0x12 => { let _ = writeln!(out, "{pfx}let _bv = cpu.r[{rn}] & 0xff; if _bv != 0 && (cpu.basepri == 0 || _bv < cpu.basepri) {{ cpu.basepri = _bv; }}"); } // BASEPRI_MAX
@@ -1030,6 +1032,46 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
                 }
                 let _ = writeln!(out, "{pfx}cpu.r[13] = _vsp.wrapping_add({bytes});");
             }
+        }
+        InsnKind::Vldmia { rn, first_reg, words, double, wback } => {
+            let s_base = if double { (first_reg as usize) * 2 } else { first_reg as usize };
+            let n = words as usize;
+            if n == 0 || s_base + n > 32 {
+                let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;");
+            } else {
+                let bytes = (n * 4) as u32;
+                let _ = writeln!(out, "{pfx}let _vbase = cpu.r[{rn}];");
+                for i in 0..n {
+                    let sr = s_base + i;
+                    let off = (i * 4) as u32;
+                    let _ = writeln!(out, "{pfx}let Some(_vv) = rd32(cpu, _vbase.wrapping_add({off})) else {bail}; cpu.s[{sr}] = _vv;");
+                }
+                if wback {
+                    let _ = writeln!(out, "{pfx}cpu.r[{rn}] = _vbase.wrapping_add({bytes});");
+                }
+            }
+        }
+        InsnKind::Vstmia { rn, first_reg, words, double, wback } => {
+            let s_base = if double { (first_reg as usize) * 2 } else { first_reg as usize };
+            let n = words as usize;
+            if n == 0 || s_base + n > 32 {
+                let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;");
+            } else {
+                let bytes = (n * 4) as u32;
+                let _ = writeln!(out, "{pfx}let _vbase = cpu.r[{rn}];");
+                for i in 0..n {
+                    let sr = s_base + i;
+                    let off = (i * 4) as u32;
+                    let _ = writeln!(out, "{pfx}if !wr32(cpu, _vbase.wrapping_add({off}), cpu.s[{sr}]) {bail};");
+                }
+                if wback {
+                    let _ = writeln!(out, "{pfx}cpu.r[{rn}] = _vbase.wrapping_add({bytes});");
+                }
+            }
+        }
+        InsnKind::VmsrFpscr { .. } => {
+            // FPSCR flags are not tracked on CpuState; emit a harmless no-op.
+            let _ = writeln!(out, "{pfx}let _ = ();");
         }
     }
 }

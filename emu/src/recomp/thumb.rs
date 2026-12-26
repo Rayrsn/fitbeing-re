@@ -118,6 +118,11 @@ pub enum InsnKind {
     /// `vpush {s/d...}` / `vpop {s/d...}` (double=`true` for `d0..d15`, `words` = 32-bit slot count).
     Vpush { first_reg: u8, words: u8, double: bool },
     Vpop { first_reg: u8, words: u8, double: bool },
+    /// `vldmia rN[!], {s/d...}` / `vstmia rN[!], {s/d...}` (increment-after).
+    Vldmia { rn: u8, first_reg: u8, words: u8, double: bool, wback: bool },
+    Vstmia { rn: u8, first_reg: u8, words: u8, double: bool, wback: bool },
+    /// `vmsr fpscr, rN`.
+    VmsrFpscr { rt: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -859,6 +864,32 @@ fn decode_t32(pc: u32, hw1: u32, hw2: u32) -> Option<InsnKind> {
         let words = (hw2 & 0xff) as u8;
         return Some(InsnKind::Vpop { first_reg, words, double });
     }
+    // VFP VLDMIA / VSTMIA (1110_1100_1dw1_rrrr / 1110_1100_1dw0_rrrr, cp = 101x)
+    if (hw1 & 0xff90) == 0xec90 && (hw2 & 0x0e00) == 0x0a00 {
+        let d = ((hw1 >> 6) & 1) as u8;
+        let wback = (hw1 & 0x20) != 0;
+        let rn = (hw1 & 0xf) as u8;
+        let vd = ((hw2 >> 12) & 0xf) as u8;
+        let double = (hw2 & 0x0100) != 0;
+        let first_reg = if double { (d << 4) | vd } else { (vd << 1) | d };
+        let words = (hw2 & 0xff) as u8;
+        return Some(InsnKind::Vldmia { rn, first_reg, words, double, wback });
+    }
+    if (hw1 & 0xff90) == 0xec80 && (hw2 & 0x0e00) == 0x0a00 {
+        let d = ((hw1 >> 6) & 1) as u8;
+        let wback = (hw1 & 0x20) != 0;
+        let rn = (hw1 & 0xf) as u8;
+        let vd = ((hw2 >> 12) & 0xf) as u8;
+        let double = (hw2 & 0x0100) != 0;
+        let first_reg = if double { (d << 4) | vd } else { (vd << 1) | d };
+        let words = (hw2 & 0xff) as u8;
+        return Some(InsnKind::Vstmia { rn, first_reg, words, double, wback });
+    }
+    // VFP VMSR FPSCR, rT (`0xeee1`, `hw2 & 0x0fff == 0x0a10`)
+    if hw1 == 0xeee1 && (hw2 & 0x0fff) == 0x0a10 {
+        let rt = ((hw2 >> 12) & 0xf) as u8;
+        return Some(InsnKind::VmsrFpscr { rt });
+    }
 
     None
 }
@@ -878,5 +909,27 @@ mod tests {
         let insn2 = decode(0x1016_9e00, &vpop_bytes).expect("decode vpop {d8}");
         assert_eq!(insn2.len, 4);
         assert_eq!(insn2.kind, InsnKind::Vpop { first_reg: 8, words: 2, double: true });
+    }
+
+    #[test]
+    fn decodes_vldmia_vstmia_and_vmsr_fpscr() {
+        // Real v1.0.6 z_arm_pendsv @ 0x1000_1200: vldmia r0, {s16..s31}
+        let vldm = decode(0x1000_1200, &[0x90, 0xec, 0x10, 0x8a]).expect("decode vldmia");
+        assert_eq!(vldm.len, 4);
+        assert_eq!(
+            vldm.kind,
+            InsnKind::Vldmia { rn: 0, first_reg: 16, words: 16, double: false, wback: false }
+        );
+        // Matching vstmia r0!, {s16..s31}
+        let vstm = decode(0x1000_1180, &[0xa0, 0xec, 0x10, 0x8a]).expect("decode vstmia");
+        assert_eq!(vstm.len, 4);
+        assert_eq!(
+            vstm.kind,
+            InsnKind::Vstmia { rn: 0, first_reg: 16, words: 16, double: false, wback: true }
+        );
+        // Real v1.0.6 z_arm_pendsv @ 0x1000_11f6: vmsr fpscr, r3
+        let vmsr = decode(0x1000_11f6, &[0xe1, 0xee, 0x10, 0x3a]).expect("decode vmsr fpscr");
+        assert_eq!(vmsr.len, 4);
+        assert_eq!(vmsr.kind, InsnKind::VmsrFpscr { rt: 3 });
     }
 }
