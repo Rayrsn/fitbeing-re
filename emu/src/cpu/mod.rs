@@ -1574,7 +1574,9 @@ impl EmulatorSession {
         } else if let Some(state_addr) = state_opt {
             let _ = self.uc.mem_write(state_addr, &data);
         } else {
-            return false;
+            // Custom OS / non-v1.0.6 firmware: deliver purely via real hardware GPIOB31 + I2C0 CST816T IRQ.
+            self.trigger_touch_irq(x, y, pressed);
+            return true;
         }
         self.pump_lvgl_task_handler()
     }
@@ -1586,7 +1588,9 @@ impl EmulatorSession {
     /// `enc_diff` unless `pressed == true` (`LV_INDEV_STATE_PRESSED = 1`).
     pub fn inject_crown_and_pump(&mut self, diff: i16, pressed: bool) -> bool {
         let Some(base) = self.hook_state.borrow().profile.lv_crown_rb_addr else {
-            return false;
+            // Custom OS / non-v1.0.6 firmware: deliver purely via real hardware encoder GPIO IRQ.
+            self.trigger_crown_irq();
+            return true;
         };
         let mut hdr = [0u8; 12];
         if self.uc.mem_read(base, &mut hdr).is_err() {
@@ -1614,13 +1618,16 @@ impl EmulatorSession {
         };
         if open_menu {
             let Some(app_fn) = app_opt else {
-                return false;
+                // Custom OS: deliver real crown button GPIO IRQ (GPIOA pin 10).
+                self.mmio.borrow_mut().trigger_gpio_irq(0, 10);
+                return true;
             };
             self.mmio.borrow_mut().view_surfaces.clear();
             self.call_thumb_fn(app_fn, 0, 0, 0).0
         } else {
             let Some(home_fn) = home_opt else {
-                return false;
+                self.mmio.borrow_mut().trigger_gpio_irq(0, 10);
+                return true;
             };
             self.mmio.borrow_mut().view_surfaces.clear();
             self.call_thumb_fn(home_fn, 0, 0, 0).0
@@ -1631,7 +1638,9 @@ impl EmulatorSession {
     /// `sport_list_view` (Workouts, view `0x58` / 88) via `0x100e_0f48`.
     pub fn press_side_button(&mut self) -> bool {
         let Some(workouts_fn) = self.hook_state.borrow().profile.open_workouts_addr else {
-            return false;
+            // Custom OS: deliver real side button GPIO IRQ (GPIOA pin 11).
+            self.mmio.borrow_mut().trigger_gpio_irq(0, 11);
+            return true;
         };
         self.mmio.borrow_mut().view_surfaces.clear();
         self.call_thumb_fn(workouts_fn, 0, 0, 0).0
