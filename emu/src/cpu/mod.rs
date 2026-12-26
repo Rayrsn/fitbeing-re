@@ -1065,6 +1065,24 @@ impl EmulatorSession {
         self.mmio.borrow_mut().battery_pct = pct.min(100);
     }
 
+    pub fn sensor_snapshot(&self) -> crate::mmio::SensorState {
+        self.mmio.borrow().sensors.clone()
+    }
+
+    pub fn set_sensors(&mut self, hr_bpm: u8, spo2_pct: u8, steps: u32, temp_c: f32, backlight_pct: u8, motor_on: bool) {
+        let mut mm = self.mmio.borrow_mut();
+        mm.sensors.hr_bpm = hr_bpm;
+        mm.sensors.spo2_pct = spo2_pct.min(100);
+        mm.sensors.steps = steps;
+        mm.sensors.temp_c = temp_c;
+        mm.sensors.backlight_pct = backlight_pct.min(100);
+        mm.sensors.motor_on = motor_on;
+    }
+
+    pub fn push_gps_gga(&mut self, lat_deg: f64, lon_deg: f64, sats: u8) {
+        self.mmio.borrow_mut().sensors.push_nmea_gga(lat_deg, lon_deg, sats);
+    }
+
     /// Updates the virtual `CST816T` touch state (`I2C_0` @ `0x15`) and raises real hardware
     /// `GPIOB` pin 31 IRQ (`IRQ 37`, `exc 53`), letting unmodified `gpio_acts_isr` -> `0x1008_4c00`
     /// -> async `I2C_0` read -> `0x1012_8899` -> `tp_queue` -> `lv_touch_rb` run natively.

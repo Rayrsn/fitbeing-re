@@ -173,6 +173,41 @@ impl KronoEmuApp {
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
+        ui.heading("Virtual Sensors & GNSS");
+        {
+            let mut s = self.worker.snap.sensors.clone();
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui.add(egui::Slider::new(&mut s.hr_bpm, 40..=200).text("HR bpm")).changed();
+                changed |= ui.add(egui::Slider::new(&mut s.spo2_pct, 80..=100).text("SpO2 %")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut s.steps).prefix("Steps: ")).changed();
+                changed |= ui.add(egui::Slider::new(&mut s.temp_c, 34.0..=41.0).text("Temp °C")).changed();
+                changed |= ui.add(egui::Slider::new(&mut s.backlight_pct, 0..=100).text("BL %")).changed();
+                changed |= ui.checkbox(&mut s.motor_on, "Motor").changed();
+                ui.weak(format!("WDT kicks: {}", s.wdt_kicks));
+                if ui.button("Inject GPS Fix").clicked() {
+                    self.worker.send(crate::ui::worker::EmuCmd::PushGps {
+                        lat_deg: 37.7749,
+                        lon_deg: -122.4194,
+                        sats: 9,
+                    });
+                }
+            });
+            if changed {
+                self.worker.send(crate::ui::worker::EmuCmd::SetSensors {
+                    hr_bpm: s.hr_bpm,
+                    spo2_pct: s.spo2_pct,
+                    steps: s.steps,
+                    temp_c: s.temp_c,
+                    backlight_pct: s.backlight_pct,
+                    motor_on: s.motor_on,
+                });
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
 
         ui.columns(2, |cols| {
             cols[0].heading("Top MMIO Reads");

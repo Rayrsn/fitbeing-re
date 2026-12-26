@@ -48,6 +48,7 @@ pub(super) struct UiSnapshot {
     pub bt_ready: bool,
     pub aot_active: bool,
     pub acpt_entries: Vec<AcptEntry>,
+    pub sensors: crate::mmio::SensorState,
 }
 
 #[derive(Debug)]
@@ -64,6 +65,19 @@ pub(super) enum EmuCmd {
     CrownButton,
     SideButton,
     SimulatePair,
+    SetSensors {
+        hr_bpm: u8,
+        spo2_pct: u8,
+        steps: u32,
+        temp_c: f32,
+        backlight_pct: u8,
+        motor_on: bool,
+    },
+    PushGps {
+        lat_deg: f64,
+        lon_deg: f64,
+        sats: u8,
+    },
     Shutdown,
 }
 
@@ -219,6 +233,7 @@ fn build_snapshot(
         bt_ready,
         aot_active: session.aot_active(),
         acpt_entries: acpt_entries.to_vec(),
+        sensors: session.sensor_snapshot(),
     }
 }
 
@@ -356,6 +371,14 @@ fn worker_loop(
                         pair_finish_at = Some(Instant::now() + Duration::from_secs(2));
                         force_snap = true;
                     }
+                }
+                EmuCmd::SetSensors { hr_bpm, spo2_pct, steps, temp_c, backlight_pct, motor_on } => {
+                    session.set_sensors(hr_bpm, spo2_pct, steps, temp_c, backlight_pct, motor_on);
+                    force_snap = true;
+                }
+                EmuCmd::PushGps { lat_deg, lon_deg, sats } => {
+                    session.push_gps_gga(lat_deg, lon_deg, sats);
+                    force_snap = true;
                 }
             }
         }
