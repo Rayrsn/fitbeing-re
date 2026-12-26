@@ -150,6 +150,18 @@ enum Commands {
         /// Output SDFS binary path
         output: PathBuf,
     },
+    /// List files inside an Actions `PTFS` (`udisk`) partition dump
+    PtfsLs {
+        /// Path to the `udisk` / PTFS partition binary
+        path: PathBuf,
+    },
+    /// Extract all files from an Actions `PTFS` (`udisk`) partition dump into a directory
+    PtfsExtract {
+        /// Path to the `udisk` / PTFS partition binary
+        path: PathBuf,
+        /// Output directory
+        out_dir: PathBuf,
+    },
     /// List all key-value records inside an Actions `NVSR` NVRAM dump (`nvram_fa1`/`fa2`/`us`)
     NvramLs {
         /// Path to the NVRAM partition binary
@@ -523,6 +535,34 @@ fn main() -> Result<()> {
                 packed.len(),
                 output.display()
             );
+        }
+        Commands::PtfsLs { path } => {
+            let data = std::fs::read(&path)?;
+            let entries = flash::parse_ptfs(&data)
+                .ok_or_else(|| anyhow::anyhow!("{} is not a valid Actions PTFS image", path.display()))?;
+            println!("=== {} ({} PTFS files) ===", path.display(), entries.len());
+            for (i, e) in entries.iter().enumerate() {
+                println!(
+                    "  {:>2}  {:<28} {:>8} B  blocks={:?}",
+                    i, e.name, e.size, e.blocks
+                );
+            }
+        }
+        Commands::PtfsExtract { path, out_dir } => {
+            let data = std::fs::read(&path)?;
+            let entries = flash::parse_ptfs(&data)
+                .ok_or_else(|| anyhow::anyhow!("{} is not a valid Actions PTFS image", path.display()))?;
+            std::fs::create_dir_all(&out_dir)?;
+            for e in &entries {
+                let bytes = flash::read_ptfs_file(&data, e);
+                let safe = e.name.trim_start_matches('/').replace("..", "_");
+                let dst = out_dir.join(&safe);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dst, &bytes)?;
+                println!("  Extracted {} ({} B) -> {}", e.name, bytes.len(), dst.display());
+            }
         }
         Commands::NvramLs { path } => {
             let data = std::fs::read(&path)?;

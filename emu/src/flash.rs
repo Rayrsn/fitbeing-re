@@ -194,6 +194,71 @@ impl NorFlashImage {
     }
 }
 
+pub const PTFS_BLOCK_SIZE: usize = 0x8000; // 32 KiB per cluster
+pub const PTFS_ENTRY_STRIDE: usize = 0xf0; // 240 bytes per directory slot
+
+#[derive(Debug, Clone)]
+pub struct PtfsEntry {
+    pub name: String,
+    pub size: u32,
+    pub blocks: Vec<u16>,
+}
+
+/// Parses an Actions `PTFS` (`udisk`) filesystem partition image (`part_40_udisk.bin`).
+pub fn parse_ptfs(data: &[u8]) -> Option<Vec<PtfsEntry>> {
+    if data.len() < 0x18 || &data[0..4] != b"PTFS" {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut off = 0x18usize;
+    while off + 0x28 <= data.len().min(PTFS_BLOCK_SIZE) {
+        let e = &data[off..off + PTFS_ENTRY_STRIDE.min(data.len() - off)];
+        if e[0] == 0 || e[0] == 0xff {
+            break;
+        }
+        let name_end = e[..32].iter().position(|&b| b == 0).unwrap_or(32);
+        let name = String::from_utf8_lossy(&e[..name_end]).into_owned();
+        let size = u32::from_le_bytes(e[32..36].try_into().ok()?);
+        let need_blocks = (size as usize + PTFS_BLOCK_SIZE - 1) / PTFS_BLOCK_SIZE;
+        let mut blocks = Vec::with_capacity(need_blocks);
+        for i in 0..need_blocks {
+            let bo = 40 + i * 2;
+            if bo + 2 > e.len() {
+                break;
+            }
+            let bid = u16::from_le_bytes([e[bo], e[bo + 1]]);
+            if bid == 0 {
+                break;
+            }
+            blocks.push(bid);
+        }
+        out.push(PtfsEntry { name, size, blocks });
+        off += PTFS_ENTRY_STRIDE;
+    }
+    Some(out)
+}
+
+/// Reads a `PtfsEntry`'s exact file bytes across its 1-based 32 KiB blocks (`(bid - 1) * 0x8000`).
+pub fn read_ptfs_file(data: &[u8], entry: &PtfsEntry) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entry.size as usize);
+    for &bid in &entry.blocks {
+        if bid == 0 {
+            break;
+        }
+        let start = (bid as usize - 1) * PTFS_BLOCK_SIZE;
+        if start >= data.len() {
+            break;
+        }
+        let remain = (entry.size as usize).saturating_sub(out.len());
+        let take = remain.min(PTFS_BLOCK_SIZE).min(data.len() - start);
+        out.extend_from_slice(&data[start..start + take]);
+        if out.len() >= entry.size as usize {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct NvsrEntry {
     pub sector_offset: u32,
@@ -588,6 +653,34 @@ mod tests {
             let b = fs::read(real_fa2).unwrap();
             let r = parse_nvsr(&b);
             assert!(r.iter().any(|e| e.key == "BT_LE_NAME" && e.value == b"Btalk 3 GPS"));
+        }
+    }
+
+    #[test]
+    fn parse_ptfs_reads_synthetic_and_real_udisk() {
+        let mut img = vec![0xffu8; PTFS_BLOCK_SIZE * 3];
+        img[0..4].copy_from_slice(b"PTFS");
+        img[0x18..0x20].copy_from_slice(b"test.bin");
+        img[0x20..0x38].fill(0);
+        img[0x38..0x3c].copy_from_slice(&5u32.to_le_bytes());
+        img[0x40..0x42].copy_from_slice(&2u16.to_le_bytes());
+        img[0x18 + PTFS_ENTRY_STRIDE] = 0;
+        img[PTFS_BLOCK_SIZE..PTFS_BLOCK_SIZE + 5].copy_from_slice(b"KRONO");
+        let ents = parse_ptfs(&img).expect("parse synthetic ptfs");
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].name, "test.bin");
+        assert_eq!(read_ptfs_file(&img, &ents[0]), b"KRONO");
+
+        let real_udisk = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_40_udisk.bin"));
+        if real_udisk.exists() {
+            let b = fs::read(real_udisk).unwrap();
+            let r = parse_ptfs(&b).expect("parse real udisk PTFS");
+            assert!(r.len() >= 2);
+            assert_eq!(r[0].name, "CW06G_187_04@LC.bin");
+            assert_eq!(r[1].name, "/creek/dial.bin");
+            let dial = read_ptfs_file(&b, &r[1]);
+            assert_eq!(dial.len(), r[1].size as usize);
+            assert!(dial.starts_with(b"Krono_PipBoy3000_01"));
         }
     }
 }
