@@ -521,8 +521,8 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             None
         }
         0x0000_70b0 => {
-            // cf = 21 (bpp = 24, `0x1013_e178` -> `0x1019_88ac` -> `0x70b0`): 3 B/px ARGB8565 twin
-            gfx::sw_blend_argb8565_over_rgb565(uc, r0, r1, r2, r3);
+            // cf = 21 (`0x70b0 -> 0x0000_7b41`): verified real silicon 24-bit ARGB6666
+            gfx::sw_blend_argb6666_over_rgb565(uc, r0, r1, r2, r3);
             None
         }
         0x0000_70b8 => {
@@ -560,8 +560,8 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             None
         }
         0x0000_70e4 => {
-            // cf = 21 (bpp = 24, `0x1013_de3c` -> `0x1019_8cbb` -> `0x70e4`): 3 B/px ARGB8565 transform twin
-            gfx::sw_blend_argb8565_transform_over_rgb565(uc, r0, r1, r2, r3);
+            // cf = 21 (`0x70e4 -> 0x0000_8fcd`): verified real silicon 24-bit ARGB6666 transform
+            gfx::sw_blend_argb6666_transform_over_rgb565(uc, r0, r1, r2, r3);
             None
         }
         0x0000_70cc => {
@@ -871,7 +871,15 @@ mod tests {
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0x0000);
         assert_eq!(u16::from_le_bytes([out[2], out[3]]), 0x07e0);
 
-        // 3. 0x70b0 (cf=21 direct) & 0x70e4 (cf=21 transform)
+        // 3. 0x70b0 (cf=21 direct) & 0x70e4 (cf=21 transform) — real silicon ARGB6666!
+        //    Pack (A=0, R=0x3f, G=0, B=0) and (A=0x3f, R=0, G=0x3f, B=0) into 24-bit LE:
+        let px_a0: u32 = 0x3f << 12;
+        let px_green: u32 = (0x3f << 18) | (0x3f << 6);
+        let src_6666 = [
+            px_a0.to_le_bytes()[0], px_a0.to_le_bytes()[1], px_a0.to_le_bytes()[2],
+            px_green.to_le_bytes()[0], px_green.to_le_bytes()[1], px_green.to_le_bytes()[2],
+        ];
+        uc.mem_write(src as u64, &src_6666).unwrap();
         uc.mem_write(dst as u64, &[0u8; 4]).unwrap();
         uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
         handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xe4);
