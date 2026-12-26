@@ -337,7 +337,8 @@ impl eframe::App for KronoEmuApp {
                         self.worker.snap.emu_fps
                     ));
                     ui.weak(format!(
-                        "Engines: M4F + GPU/DE ({} jobs) + BT ({}, {} acks){}",
+                        "Engines: M4F{} + GPU/DE ({} jobs) + BT ({}, {} acks){}",
+                        if self.worker.snap.aot_active { "/AOT" } else { "" },
                         self.worker.snap.gpu_jobs,
                         if self.worker.snap.bt_ready { "ready" } else { "idle" },
                         self.worker.snap.bt_acks,

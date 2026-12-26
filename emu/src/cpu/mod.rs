@@ -487,8 +487,39 @@ impl EmulatorSession {
         })
     }
 
+    /// Loads a prebuilt cached pure-Rust AOT module (`libkrono_aot_v106_full.so` or `KRONO_AOT_SO`)
+    /// if present on disk, with instant Unicorn fallback when absent.
+    pub fn enable_aot_cached(&mut self) -> bool {
+        if self.aot_engine.is_some() {
+            return true;
+        }
+        let custom = std::env::var_os("KRONO_AOT_SO").map(std::path::PathBuf::from);
+        let candidates = [
+            custom,
+            Some(std::path::PathBuf::from("/tmp/opencode/libkrono_aot_v106_full.so")),
+        ];
+        for path in candidates.into_iter().flatten() {
+            if path.exists() {
+                if let Some(engine) = crate::recomp::runtime::AotEngine::load_so(&path) {
+                    self.push_log(format!(
+                        "[AOT] Loaded native Rust AOT engine ({})",
+                        path.display()
+                    ));
+                    self.aot_engine = Some(engine);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn aot_active(&self) -> bool {
+        self.aot_engine.is_some()
+    }
+
     /// Builds (or loads cached) pure-Rust AOT module covering the signature-resolved UI runtime
     /// entry points, keeping all hooked PCs delegated to Unicorn for exact parity.
+    #[allow(dead_code)]
     pub(crate) fn enable_aot_for_profile(&mut self) -> Option<(usize, usize)> {
         let p = self.hook_state.borrow().profile;
         let mut entries = Vec::new();

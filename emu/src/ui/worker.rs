@@ -46,6 +46,7 @@ pub(super) struct UiSnapshot {
     pub gpu_jobs: u64,
     pub bt_acks: u64,
     pub bt_ready: bool,
+    pub aot_active: bool,
 }
 
 #[derive(Debug)]
@@ -203,6 +204,7 @@ fn build_snapshot(
         gpu_jobs,
         bt_acks,
         bt_ready,
+        aot_active: session.aot_active(),
     }
 }
 
@@ -213,6 +215,10 @@ fn worker_loop(
     mut skip_oobe: bool,
     mut prefer_real_fb: bool,
 ) {
+    // Load precompiled pure-Rust AOT engine if present (5ms dlopen; falls back to Unicorn if absent).
+    if std::env::var_os("KRONO_NO_AOT").is_none() {
+        let _ = session.enable_aot_cached();
+    }
     let mut pending_touches: VecDeque<(u16, u16, bool)> = VecDeque::new();
     let mut pending_crown: VecDeque<(i16, bool)> = VecDeque::new();
     let mut pending_keys: VecDeque<u8> = VecDeque::new();
@@ -572,8 +578,8 @@ mod tests {
             .expect("initial watchface");
         let _ = &home_initial;
         eprintln!(
-            "[WORKER-BENCH] boot={boot_s:.2}s watchface: top_vid={:?} mips={:.1} fb/s={:.1} steps={} wfi={}",
-            w.snap.topmost_view_id, w.snap.emu_mips, w.snap.emu_fps, w.snap.total_steps, w.snap.idle_wfi_hits
+            "[WORKER-BENCH] boot={boot_s:.2}s aot={} watchface: top_vid={:?} mips={:.1} fb/s={:.1} steps={} wfi={}",
+            w.snap.aot_active, w.snap.topmost_view_id, w.snap.emu_mips, w.snap.emu_fps, w.snap.total_steps, w.snap.idle_wfi_hits
         );
         assert_eq!(w.snap.topmost_view_id, Some(59));
 
