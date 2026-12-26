@@ -1,0 +1,17 @@
+[package]
+name = "krono-os"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal no_std Rust custom OS starter for Zeblaze Btalk 3 GPS (Actions ATS3085S)"
+
+[[bin]]
+name = "krono-os"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
