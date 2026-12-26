@@ -37,10 +37,41 @@ pub(super) struct VgCmdSummary {
     pub draws: usize,
     pub events: usize,
     pub stalls: usize,
+    pub pixels_written: usize,
     pub ended: bool,
     /// Shadowed 32-bit Vivante state registers written by `STATE` (`0x01`) commands.
     pub state_regs: BTreeMap<u16, u32>,
     pub parsed: Vec<VgCmd>,
+}
+
+// Logical register keys used by VGLite solid-fill / clear execution when shadowed via STATE.
+const VG_STATE_DST_ADDR: u16 = 0x0a10;
+const VG_STATE_DST_STRIDE: u16 = 0x0a11;
+const VG_STATE_DST_SIZE: u16 = 0x0a12; // packed: (height << 16) | width
+const VG_STATE_CLEAR_COLOR: u16 = 0x0a13;
+
+/// Parses and executes a VGLite command buffer directly over `SharedBus`, shadowing `STATE`
+/// registers and executing solid-color RGB565 fills on `DRAW` (`0x05`) commands.
+pub(super) fn execute_vglite_submission(bus: &SharedBus, cmd_addr: u32, qwords: u32) -> Option<VgCmdSummary> {
+    let n = (qwords as usize).min(4096);
+    if cmd_addr == 0 || n == 0 {
+        return None;
+    }
+    let raw = bus.mem_read_vec(cmd_addr as u64, n * 8)?;
+    let mut sum = parse_vglite_cmdbuf(&raw, n);
+    if sum.draws > 0 {
+        let dst = sum.state_regs.get(&VG_STATE_DST_ADDR).copied().unwrap_or(0);
+        let stride = sum.state_regs.get(&VG_STATE_DST_STRIDE).copied().unwrap_or(0);
+        let sz = sum.state_regs.get(&VG_STATE_DST_SIZE).copied().unwrap_or(0);
+        let color = sum.state_regs.get(&VG_STATE_CLEAR_COLOR).copied().unwrap_or(0);
+        let w = sz & 0xffff;
+        let h = sz >> 16;
+        // Only write into PSRAM/SRAM display buffers when destination/geometry are sane.
+        if (0x3800_0000..0x3880_0000).contains(&dst) && w > 0 && h > 0 && w <= 466 && h <= 466 {
+            sum.pixels_written = exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
+        }
+    }
+    Some(sum)
 }
 
 /// Parses up to `qwords` 64-bit Vivante VGLite command pairs from `buf`.
@@ -216,6 +247,37 @@ mod tests {
         assert!(bus.mem_read(fb as u64, &mut out));
         for chunk in out.chunks_exact(2) {
             assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), 0xf800);
+        }
+    }
+
+    #[test]
+    fn execute_vglite_submission_runs_state_and_draw_fill() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let cmd_addr = 0x3800_0400u32;
+        let fb = 0x3800_2000u32;
+        let mut buf = Vec::new();
+        let push_qw = |v: &mut Vec<u8>, w0: u32, w1: u32| {
+            v.extend_from_slice(&w0.to_le_bytes());
+            v.extend_from_slice(&w1.to_le_bytes());
+        };
+        // STATE 4 regs starting at 0x0a10: dst, stride, (h<<16)|w, argb_color (green)
+        push_qw(&mut buf, (0x01 << 27) | (4 << 16) | 0x0a10, fb);
+        push_qw(&mut buf, 8, (2 << 16) | 4);
+        push_qw(&mut buf, 0xff00_ff00, 0);
+        // DRAW
+        push_qw(&mut buf, (0x05 << 27) | 1, 0);
+        // END
+        push_qw(&mut buf, 0x00, 0);
+        assert!(bus.mem_write(cmd_addr as u64, &buf));
+
+        let sum = execute_vglite_submission(&bus, cmd_addr, (buf.len() / 8) as u32).expect("exec");
+        assert!(sum.ended);
+        assert_eq!(sum.draws, 1);
+        assert_eq!(sum.pixels_written, 8);
+        let mut out = [0u8; 16];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        for chunk in out.chunks_exact(2) {
+            assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), 0x07e0);
         }
     }
 }

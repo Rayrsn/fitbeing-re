@@ -281,11 +281,11 @@ fn dispatch_mmio_write(
         bt.borrow().send(BtCmd::ResetReleased);
     }
     if let Some((cmd_addr, qwords)) = mm.vglite_cmd_trigger.take() {
-        if let Some(sum) = vglite::inspect_vglite_submission(bus, cmd_addr, qwords) {
+        if let Some(sum) = vglite::execute_vglite_submission(bus, cmd_addr, qwords) {
             if mm.auto_events.len() < 64 {
                 mm.auto_events.push(format!(
-                    "[VGLITE] cmdbuf @ 0x{cmd_addr:08x} ({qwords} qw): cmds={} states={} draws={} events={} ended={}",
-                    sum.cmds, sum.states, sum.draws, sum.events, sum.ended
+                    "[VGLITE] cmdbuf @ 0x{cmd_addr:08x} ({qwords} qw): cmds={} states={} draws={} px={} ended={}",
+                    sum.cmds, sum.states, sum.draws, sum.pixels_written, sum.ended
                 ));
             }
         }
