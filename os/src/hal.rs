@@ -58,6 +58,18 @@ pub const PWM1_CTL: *mut u32 = 0x4006_0100 as *mut u32;
 pub const NVIC_ISER0: *mut u32 = 0xe000_e100 as *mut u32;
 pub const NVIC_ISER1: *mut u32 = 0xe000_e104 as *mut u32;
 
+/// Actions PMUADC battery voltage (`0x4000_4214`), I2C_1 (`0x4004_8000`), UART_1 (`0x4003_c000`).
+pub const PMUADC_BATADC: *const u32 = 0x4000_4214 as *const u32;
+pub const I2C1_TXDAT: *mut u32 = 0x4004_8010 as *mut u32;
+pub const I2C1_RXDAT: *const u32 = 0x4004_8014 as *const u32;
+pub const I2C1_CMD: *mut u32 = 0x4004_8018 as *mut u32;
+pub const I2C1_FIFOCTL: *mut u32 = 0x4004_801c as *mut u32;
+pub const I2C1_DATCNT: *mut u32 = 0x4004_8024 as *mut u32;
+pub const LIS2DH12_ADDR: u8 = 0x19;
+pub const HX3918_ADDR: u8 = 0x44;
+pub const UART1_RXDAT: *const u32 = 0x4003_c008 as *const u32;
+pub const UART1_STA: *const u32 = 0x4003_c00c as *const u32;
+
 /// Actions virtual BT HCI mailbox (`0x4000_3020..0x4000_3028`).
 pub const BTC_HCI_CMD_ADDR: *mut u32 = 0x4000_3020 as *mut u32;
 pub const BTC_HCI_CMD_LEN: *mut u32 = 0x4000_3024 as *mut u32;
@@ -146,6 +158,94 @@ pub unsafe fn read_buttons() -> (bool, bool) {
     let a = read_volatile(GPIOA_IDATA);
     // Active-low crown (bit 10) and side button (bit 11).
     ((a & (1 << 10)) == 0, (a & (1 << 11)) == 0)
+}
+
+#[inline(always)]
+pub unsafe fn read_timer0() -> u32 {
+    read_volatile(TIMER0_CNT)
+}
+
+#[inline(always)]
+pub unsafe fn read_battery_pct() -> u8 {
+    let raw = read_volatile(PMUADC_BATADC) & 0x3fff;
+    // Invert emulator scaling: mv = 3400 + pct * 8, raw = mv * 0x0c00 / 3800
+    let mv = (raw.saturating_mul(3800)) / 0x0c00;
+    if mv <= 3400 {
+        0
+    } else if mv >= 4200 {
+        100
+    } else {
+        ((mv - 3400) / 8) as u8
+    }
+}
+
+/// Reads `(heart_rate_bpm, spo2_pct)` from `HX3918` (`0x44`) over `I2C_1`.
+pub unsafe fn hx3918_read_hr_spo2() -> (u8, u8) {
+    write_volatile(I2C1_FIFOCTL, 0x06);
+    write_volatile(I2C1_DATCNT, 2);
+    write_volatile(I2C1_CMD, 0x01);
+    write_volatile(I2C1_TXDAT, (HX3918_ADDR as u32) << 1);
+    write_volatile(I2C1_TXDAT, 0x02);
+    let hr = (read_volatile(I2C1_RXDAT) & 0xff) as u8;
+    let spo2 = (read_volatile(I2C1_RXDAT) & 0xff) as u8;
+    (hr, spo2)
+}
+
+/// Reads `WHO_AM_I` (`0x0f`, expected `0x33`) from `LIS2DH12` over `I2C_1`.
+pub unsafe fn lis2dh12_whoami() -> u8 {
+    write_volatile(I2C1_FIFOCTL, 0x06);
+    write_volatile(I2C1_DATCNT, 2);
+    write_volatile(I2C1_CMD, 0x01);
+    write_volatile(I2C1_TXDAT, (LIS2DH12_ADDR as u32) << 1);
+    write_volatile(I2C1_TXDAT, 0x0f);
+    (read_volatile(I2C1_RXDAT) & 0xff) as u8
+}
+
+/// Non-blocking single-byte read from `UART_1` GNSS (`UC6228CI`) RX FIFO.
+#[inline(always)]
+pub unsafe fn uart1_read_byte() -> Option<u8> {
+    if (read_volatile(UART1_STA) & 0x10) != 0 {
+        None
+    } else {
+        Some((read_volatile(UART1_RXDAT) & 0xff) as u8)
+    }
+}
+
+/// Alpha-blends `fg` over RGB565 `bg` using `alpha` in `0..=255`.
+#[inline(always)]
+pub const fn blend_rgb565(bg: u16, fg: u16, alpha: u8) -> u16 {
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let sr = ((fg >> 11) & 0x1f) as u32;
+    let sg = ((fg >> 5) & 0x3f) as u32;
+    let sb = (fg & 0x1f) as u32;
+    let dr = ((bg >> 11) & 0x1f) as u32;
+    let dg = ((bg >> 5) & 0x3f) as u32;
+    let db = (bg & 0x1f) as u32;
+    let r = (sr * a + dr * inv + 127) / 255;
+    let g = (sg * a + dg * inv + 127) / 255;
+    let b = (sb * a + db * inv + 127) / 255;
+    ((r << 11) | (g << 5) | b) as u16
+}
+
+/// Draws a filled disk at `(cx, cy)` with radius `r`.
+pub unsafe fn fill_circle(fb: *mut u16, cx: i32, cy: i32, r: i32, color: u16) {
+    let r2 = r * r;
+    let y0 = (cy - r).max(0);
+    let y1 = (cy + r).min(FB_HEIGHT as i32 - 1);
+    let x0 = (cx - r).max(0);
+    let x1 = (cx + r).min(FB_WIDTH as i32 - 1);
+    for y in y0..=y1 {
+        let dy = y - cy;
+        let dy2 = dy * dy;
+        let row = fb.add((y as usize) * FB_WIDTH);
+        for x in x0..=x1 {
+            let dx = x - cx;
+            if dx * dx + dy2 <= r2 {
+                row.add(x as usize).write_volatile(color);
+            }
+        }
+    }
 }
 
 /// Reads 5-byte touch state (`0x02..=0x06`) from CST816T over `I2C_0`.
