@@ -1177,6 +1177,11 @@ impl EmulatorSession {
         mm.read_counts.values().sum::<usize>() + mm.write_counts.values().sum::<usize>()
     }
 
+    /// Total estimated instructions executed including synchronous `call_thumb_fn` calls.
+    pub fn hook_total_steps(&self) -> usize {
+        self.hook_state.borrow().total_steps
+    }
+
     pub fn fb_info(&self) -> (Option<u64>, usize) {
         let mm = self.mmio.borrow();
         if let Some(psram_fb) = mm.psram_fb_addr {

@@ -1,5 +1,5 @@
 /// Decompresses a raw LZ4 block into at most `dst_cap` bytes.
-pub(super) fn lz4_decompress_block(src: &[u8], dst_cap: usize) -> Option<Vec<u8>> {
+pub(crate) fn lz4_decompress_block(src: &[u8], dst_cap: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(dst_cap);
     let mut i = 0usize;
     while i < src.len() {

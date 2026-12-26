@@ -765,7 +765,9 @@ use super::*;
         assert_eq!(p.k_thread_priority_set_addr, Some(0x100f_05d4));
         assert_eq!(p.go_home_addr, Some(0x100f_4510));
         assert_eq!(p.open_app_list_addr, Some(0x100d_2100));
-        assert_eq!(p.open_workouts_addr, Some(0x100e_0f48));
+        assert_eq!(p.gui_thread_check_addr, Some(0x100a_4682));
+        assert_eq!(p.sw_lz4_addr, Some(0x1007_75c0));
+        assert_eq!(p.sw_memcpy_addr, Some(0x1009_1a64));
     }
 
     #[test]

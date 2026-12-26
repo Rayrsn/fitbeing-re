@@ -280,9 +280,16 @@ fn worker_loop(
                 }
                 EmuCmd::Touch { x, y, pressed } => {
                     if pressed {
-                        if let Some(last) = pending_touches.back_mut() {
-                            if last.2 {
-                                *last = (x, y, true);
+                        // Preserve the initial touch-down anchor and spaced intermediate points so
+                        // fast drags/swipes are never collapsed into a stationary tap!
+                        if pending_touches.len() >= 2 {
+                            let len = pending_touches.len();
+                            let prev = pending_touches[len - 2];
+                            let last = pending_touches[len - 1];
+                            let dist = (last.0 as i32 - prev.0 as i32).abs()
+                                + (last.1 as i32 - prev.1 as i32).abs();
+                            if prev.2 && last.2 && dist < 32 {
+                                pending_touches[len - 1] = (x, y, true);
                             } else {
                                 pending_touches.push_back((x, y, true));
                             }
@@ -456,12 +463,13 @@ fn worker_loop(
                 None
             };
             let perf_dt = perf_window_start.elapsed().as_secs_f32();
-            if perf_dt >= 0.5 {
+            if perf_dt >= 1.0 {
+                let cur_steps = session.total_steps.max(session.hook_total_steps());
                 emu_fps = perf_fb_frames as f32 / perf_dt;
-                let ds = session.total_steps.saturating_sub(perf_steps_start);
+                let ds = cur_steps.saturating_sub(perf_steps_start);
                 emu_mips = ds as f32 / perf_dt / 1_000_000.0;
                 perf_window_start = Instant::now();
-                perf_steps_start = session.total_steps;
+                perf_steps_start = cur_steps;
                 perf_fb_frames = 0;
             }
             if force_snap || cached_meta.is_none() || last_meta_at.elapsed() >= Duration::from_millis(250) {
@@ -493,5 +501,157 @@ fn worker_loop(
         } else if session.is_idle_wfi() && !has_input {
             thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_end_to_end_crown_notif_and_fps() {
+        let ota_path = PathBuf::from(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let mut w = EmuWorker::spawn(ota_path, true, 78, true).expect("spawn EmuWorker");
+        let wait_for = |w: &mut EmuWorker, ms: u64| -> Option<Arc<Vec<u8>>> {
+            let t0 = Instant::now();
+            let mut last_fb = None;
+            while t0.elapsed() < Duration::from_millis(ms) {
+                if let Some(fb) = w.poll_snapshot() {
+                    last_fb = Some(fb);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            last_fb
+        };
+        // Wait for DisplayReady + fb_seq >= 8 (real boot through worker thread).
+        let t_boot = Instant::now();
+        while t_boot.elapsed() < Duration::from_secs(25) {
+            let _ = w.poll_snapshot();
+            if w.snap.boot_stage == BootStage::DisplayReady && w.snap.fb_seq >= 8 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(w.snap.boot_stage, BootStage::DisplayReady);
+        let boot_s = t_boot.elapsed().as_secs_f32();
+        // Wait for watchface to actually settle at idle (wfi > 245), capturing latest fb.
+        let mut last_settled_fb: Option<Arc<Vec<u8>>> = None;
+        let t_settle = Instant::now();
+        while t_settle.elapsed() < Duration::from_secs(20) {
+            if let Some(fb) = w.poll_snapshot() {
+                last_settled_fb = Some(fb);
+            }
+            if w.snap.idle_wfi_hits > 245 && last_settled_fb.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let home_initial = wait_for(&mut w, 1_500)
+            .or(last_settled_fb)
+            .expect("initial watchface");
+        eprintln!(
+            "[WORKER-BENCH] boot={boot_s:.2}s watchface: mips={:.1} fb/s={:.1} steps={} wfi={}",
+            w.snap.emu_mips, w.snap.emu_fps, w.snap.total_steps, w.snap.idle_wfi_hits
+        );
+
+        // 1. Notifications (view 67) swipe down straight from watchface (gui_notif.script coords).
+        let mut notif_open = home_initial.clone();
+        w.send(EmuCmd::Touch { x: 233, y: 35, pressed: true });
+        for i in 1..=12u16 {
+            if let Some(fb) = wait_for(&mut w, 30) {
+                notif_open = fb;
+            }
+            w.send(EmuCmd::Touch { x: 233, y: 35 + (410 - 35) * i / 12, pressed: true });
+        }
+        w.send(EmuCmd::Touch { x: 233, y: 410, pressed: false });
+        if let Some(fb) = wait_for(&mut w, 2_000) {
+            notif_open = fb;
+        }
+        let notif_diff = home_initial
+            .chunks_exact(4)
+            .zip(notif_open.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 30
+            })
+            .count();
+        eprintln!(
+            "[WORKER-BENCH] notif_open: diff={notif_diff} mips={:.1} fb/s={:.1}",
+            w.snap.emu_mips, w.snap.emu_fps
+        );
+        assert!(notif_diff > 20_000, "worker swipe should open notifications, got {notif_diff}");
+
+        // 2. Crown button -> apps_view, then crown scroll 3x (pressed: true, diff: 12).
+        w.send(EmuCmd::CrownButton);
+        let app_before = wait_for(&mut w, 2_500).expect("apps_view frame");
+        let app_seq_before = w.snap.fb_seq;
+        let mut app_after = app_before.clone();
+        for _ in 0..3 {
+            w.send(EmuCmd::Crown { diff: 12, pressed: true });
+            if let Some(fb) = wait_for(&mut w, 500) {
+                app_after = fb;
+            }
+        }
+        if let Some(fb) = wait_for(&mut w, 600) {
+            app_after = fb;
+        }
+        let app_diff = app_before
+            .chunks_exact(4)
+            .zip(app_after.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 30
+            })
+            .count();
+        let app_green = app_after
+            .chunks_exact(4)
+            .filter(|p| p[1] > 140 && p[0] < 120 && p[2] < 120)
+            .count();
+        eprintln!(
+            "[WORKER-BENCH] apps_view: diff={app_diff} green_px={app_green} fb_seq={}->{} mips={:.1} fb/s={:.1}",
+            app_seq_before, w.snap.fb_seq, w.snap.emu_mips, w.snap.emu_fps
+        );
+        assert!(app_diff > 10_000, "worker crown scroll should move apps_view, got {app_diff}");
+        assert!(app_green > 8_000, "worker apps_view icons should survive scroll, got {app_green}");
+
+        // 3. Side button -> sport_list_view, then crown scroll 3x.
+        w.send(EmuCmd::SideButton);
+        let sport_before = wait_for(&mut w, 2_500).expect("sport_list frame");
+        let mut sport_after = sport_before.clone();
+        for _ in 0..3 {
+            w.send(EmuCmd::Crown { diff: 12, pressed: true });
+            if let Some(fb) = wait_for(&mut w, 500) {
+                sport_after = fb;
+            }
+        }
+        if let Some(fb) = wait_for(&mut w, 600) {
+            sport_after = fb;
+        }
+        let sport_diff = sport_before
+            .chunks_exact(4)
+            .zip(sport_after.chunks_exact(4))
+            .filter(|(a, b)| {
+                (a[0] as i32 - b[0] as i32).abs()
+                    + (a[1] as i32 - b[1] as i32).abs()
+                    + (a[2] as i32 - b[2] as i32).abs()
+                    > 30
+            })
+            .count();
+        eprintln!(
+            "[WORKER-BENCH] sport_list_view: diff={sport_diff} mips={:.1} fb/s={:.1}",
+            w.snap.emu_mips, w.snap.emu_fps
+        );
+        assert!(sport_diff > 10_000, "worker crown scroll should move sport_list_view, got {sport_diff}");
+        assert!(w.snap.stop_reason.is_none());
     }
 }

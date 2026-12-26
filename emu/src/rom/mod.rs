@@ -1,7 +1,7 @@
 mod gfx;
 mod lz4;
 
-use lz4::lz4_decompress_block;
+pub(crate) use lz4::lz4_decompress_block;
 use crate::flash::NorFlashImage;
 use anyhow::{anyhow, Result};
 use unicorn_engine::unicorn_const::Prot;

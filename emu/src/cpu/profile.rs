@@ -65,6 +65,12 @@ pub(crate) struct FirmwareProfile {
     /// `gui_thread_check` `cmp r1, r5; beq +0x10` (`0x100a_4682` on v1.0.6): skips the
     /// false-positive `"%s called in thread 0x%x"` warning during synchronous `call_thumb_fn`.
     pub gui_thread_check_addr: Option<u64>,
+    /// Firmware software `LZ4_decompress_safe(src, dst, src_len, dst_cap)` (`0x1007_75c0` on v1.0.6):
+    /// accelerated by our native Rust `lz4_decompress_block` (hot path during watchface/UI rendering).
+    pub sw_lz4_addr: Option<u64>,
+    /// Firmware unaligned `memcpy` hot loop (`0x1009_1a64` on v1.0.6, returns `dst + len` in `r0`):
+    /// accelerated by native `mem_read`/`mem_write` (non-overlapping ranges).
+    pub sw_memcpy_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -457,6 +463,26 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64 + 4);
 
+        let sw_lz4_addr = find_unique(
+            xip,
+            &[
+                0x2d, 0xe9, 0xf0, 0x4f, 0x89, 0xb0, 0x00, 0x28, 0x00, 0xf0, 0x30, 0x81, 0x00,
+                0x2b, 0x00, 0xf0, 0x25, 0x81, 0x00, 0x2a, 0x00, 0xf0, 0x2a, 0x81, 0x0b, 0x44,
+                0x02, 0x44,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let sw_memcpy_addr = find_unique(
+            xip,
+            &[
+                0x03, 0x2a, 0x40, 0xf2, 0x30, 0x80, 0x10, 0xf0, 0x03, 0x0c, 0x00, 0xf0, 0x15,
+                0x80, 0x11, 0xf8, 0x01, 0x3b, 0xbc, 0xf1, 0x02, 0x0f, 0x62, 0x44, 0x98, 0xbf,
+                0x11, 0xf8,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -484,6 +510,8 @@ impl FirmwareProfile {
             open_app_list_addr,
             open_workouts_addr,
             gui_thread_check_addr,
+            sw_lz4_addr,
+            sw_memcpy_addr,
         }
     }
 }

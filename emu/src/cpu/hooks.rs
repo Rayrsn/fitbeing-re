@@ -66,6 +66,49 @@ pub(super) fn attach_code_hook(
         })
         .map_err(|e| anyhow!("add_code_hook(gui_thread_check) failed: {e:?}"))?;
     }
+    if let Some(addr) = profile.sw_lz4_addr {
+        uc.add_code_hook(addr, addr, move |uc, _addr, _size| {
+            let src = uc.reg_read(RegisterARM::R0).unwrap_or(0);
+            let dst = uc.reg_read(RegisterARM::R1).unwrap_or(0);
+            let src_len = uc.reg_read(RegisterARM::R2).unwrap_or(0) as usize;
+            let dst_cap = uc.reg_read(RegisterARM::R3).unwrap_or(0) as usize;
+            if src != 0
+                && dst != 0
+                && src_len > 0
+                && dst_cap > 0
+                && src_len <= 2 * 1024 * 1024
+                && dst_cap <= 2 * 1024 * 1024
+            {
+                if let Ok(in_buf) = uc.mem_read_as_vec(src, src_len) {
+                    if let Some(dec) = crate::rom::lz4_decompress_block(&in_buf, dst_cap) {
+                        let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+                        let _ = uc.mem_write(dst, &dec);
+                        let _ = uc.reg_write(RegisterARM::R0, dec.len() as u64);
+                        let _ = uc.reg_write(RegisterARM::PC, lr);
+                    }
+                }
+            }
+        })
+        .map_err(|e| anyhow!("add_code_hook(sw_lz4) failed: {e:?}"))?;
+    }
+    if let Some(addr) = profile.sw_memcpy_addr {
+        uc.add_code_hook(addr, addr, move |uc, _addr, _size| {
+            let dst = uc.reg_read(RegisterARM::R0).unwrap_or(0);
+            let src = uc.reg_read(RegisterARM::R1).unwrap_or(0);
+            let len = uc.reg_read(RegisterARM::R2).unwrap_or(0) as usize;
+            let overlap = dst < src.saturating_add(len as u64) && src < dst.saturating_add(len as u64);
+            if !overlap && len > 0 && len <= 4 * 1024 * 1024 && dst != 0 && src != 0 {
+                if let Ok(buf) = uc.mem_read_as_vec(src, len) {
+                    let lr = uc.reg_read(RegisterARM::LR).unwrap_or(0);
+                    let _ = uc.mem_write(dst, &buf);
+                    // This routine returns `dst + len` in r0 (post-incremented ptr at 0x1009_1aec).
+                    let _ = uc.reg_write(RegisterARM::R0, dst.wrapping_add(len as u64));
+                    let _ = uc.reg_write(RegisterARM::PC, lr);
+                }
+            }
+        })
+        .map_err(|e| anyhow!("add_code_hook(sw_memcpy) failed: {e:?}"))?;
+    }
     if let Some(addr) = profile.bt_ipc_sem_wait {
         let st_ref = Rc::clone(&state);
         uc.add_code_hook(addr, addr, move |uc, addr, _size| {
