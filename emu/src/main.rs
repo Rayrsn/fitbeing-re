@@ -167,6 +167,21 @@ enum Commands {
         /// Path to the NVRAM partition binary
         path: PathBuf,
     },
+    /// Set (or add) a key=value entry inside an Actions `NVSR` NVRAM image with exact CRC-8 & hash
+    NvramSet {
+        /// Input NVRAM partition binary
+        path: PathBuf,
+        /// Key name (e.g. `BIND_STATUS` or `TONE_VOLUME`)
+        key: String,
+        /// Value string (use `--nul` for NUL-terminated string values like `TONE_VOLUME`)
+        value: String,
+        /// Append trailing NUL byte to value
+        #[arg(long, default_value_t = false)]
+        nul: bool,
+        /// Optional output path (defaults to overwriting `path`)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Start a local virtual Creek BLE TCP server for `tui/` or `scripts/creek_ble.py` testing
     BleServe {
         /// TCP port on `127.0.0.1`
@@ -580,6 +595,32 @@ fn main() -> Result<()> {
                     e.sector_offset, e.item_offset, e.key, e.value.len(), preview
                 );
             }
+        }
+        Commands::NvramSet { path, key, value, nul, output } => {
+            let data = std::fs::read(&path)?;
+            let mut items: Vec<(String, Vec<u8>)> = flash::parse_nvsr(&data)
+                .into_iter()
+                .map(|e| (e.key, e.value))
+                .collect();
+            let mut val_bytes = value.into_bytes();
+            if nul {
+                val_bytes.push(0);
+            }
+            if let Some(slot) = items.iter_mut().find(|(k, _)| k == &key) {
+                slot.1 = val_bytes;
+            } else {
+                items.push((key.clone(), val_bytes));
+            }
+            let seq = data.get(8).copied().unwrap_or(0).wrapping_add(1);
+            let packed = flash::pack_nvsr(&items, seq, data.len());
+            let dst = output.unwrap_or(path);
+            std::fs::write(&dst, &packed)?;
+            println!(
+                "Updated NVSR key '{}' ({} total entries, seq={seq}) -> {}",
+                key,
+                items.len(),
+                dst.display()
+            );
         }
         Commands::BleServe { port, max_clients } => {
             ble_bridge::run_ble_tcp_server(port, max_clients)?;

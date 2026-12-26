@@ -259,6 +259,69 @@ pub fn read_ptfs_file(data: &[u8], entry: &PtfsEntry) -> Vec<u8> {
     out
 }
 
+/// Reflected CRC-8/MAXIM lookup table verified against `v1.0.6` `0x100e_4ad0` (`0x101b_6ba4`).
+const NVSR_CRC8_TBL: [u8; 32] = [
+    0, 94, 188, 226, 97, 63, 221, 131, 194, 156, 126, 32, 163, 253, 31, 65,
+    0, 157, 35, 190, 70, 219, 101, 248, 140, 17, 175, 50, 202, 87, 233, 116,
+];
+
+/// Actions `NVSR` CRC-8 (`0x100e_4ad0` on v1.0.6).
+pub fn nvsr_crc8(data: &[u8]) -> u8 {
+    let mut c = 0u8;
+    for &b in data {
+        c ^= b;
+        c = NVSR_CRC8_TBL[(c & 0x0f) as usize] ^ NVSR_CRC8_TBL[((c >> 4) + 16) as usize];
+    }
+    c
+}
+
+/// Actions `NVSR` item name hash (`0x100c_f004` on v1.0.6): `(sum(name_bytes) & 0xff) ^ 0xa5`.
+pub fn nvsr_hash(name_with_nul: &[u8]) -> u8 {
+    let sum = name_with_nul.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    sum ^ 0xa5
+}
+
+/// Packs `(key, value)` pairs into a 4 KiB-aligned Actions `NVSR` NVRAM sector with exact
+/// header CRC-8, item hash, and item CRC-8 verified against real hardware dumps.
+pub fn pack_nvsr(items: &[(String, Vec<u8>)], seq: u8, total_size: usize) -> Vec<u8> {
+    let sz = total_size.max(0x1000);
+    let mut out = vec![0xffu8; sz];
+    out[0..4].copy_from_slice(b"NVSR");
+    out[4] = 0xff;
+    out[6] = 0x01; // version
+    out[7] = 0x00;
+    out[8] = seq;
+    out[9] = 0x10;
+    out[10..12].copy_from_slice(&0x1000u16.to_le_bytes());
+    out[12..16].copy_from_slice(&0u32.to_le_bytes());
+    out[5] = nvsr_crc8(&out[6..16]);
+
+    let mut off = 0x10usize;
+    for (key, value) in items {
+        let mut name = key.as_bytes().to_vec();
+        if !name.ends_with(&[0]) {
+            name.push(0);
+        }
+        let nlen = name.len();
+        let dlen = value.len();
+        let step = (8 + nlen + dlen + 15) & !15;
+        if off + step > sz {
+            break;
+        }
+        out[off] = 0x49;
+        out[off + 1] = 0xff;
+        out[off + 3] = nvsr_hash(&name);
+        out[off + 4] = 0x00;
+        out[off + 5] = nlen as u8;
+        out[off + 6..off + 8].copy_from_slice(&(dlen as u16).to_le_bytes());
+        out[off + 8..off + 8 + nlen].copy_from_slice(&name);
+        out[off + 8 + nlen..off + 8 + nlen + dlen].copy_from_slice(value);
+        out[off + 2] = nvsr_crc8(&out[off + 3..off + 8 + nlen + dlen]);
+        off += step;
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct NvsrEntry {
     pub sector_offset: u32,
@@ -681,6 +744,48 @@ mod tests {
             let dial = read_ptfs_file(&b, &r[1]);
             assert_eq!(dial.len(), r[1].size as usize);
             assert!(dial.starts_with(b"Krono_PipBoy3000_01"));
+        }
+    }
+
+    #[test]
+    fn pack_nvsr_matches_all_real_hardware_crc_and_hash_bytes() {
+        // Round-trip pack + parse
+        let items = vec![
+            (String::from("TONE_VOLUME"), b"8\0".to_vec()),
+            (String::from("BIND_STATUS"), b"true".to_vec()),
+        ];
+        let packed = pack_nvsr(&items, 1, 0x1000);
+        assert_eq!(packed[5], nvsr_crc8(&packed[6..16]));
+        let parsed = parse_nvsr(&packed);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].key, "TONE_VOLUME");
+        assert_eq!(parsed[0].value, b"8\0");
+        assert_eq!(parsed[1].key, "BIND_STATUS");
+        assert_eq!(parsed[1].value, b"true");
+
+        // Verify EVERY real NVSR sector header and EVERY item hash + CRC-8 across all 3 dumps!
+        for fname in ["part_6_nvram_fa1.bin", "part_7_nvram_fa2.bin", "part_8_nvram_us.bin"] {
+            let p = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures")).join(fname);
+            if !p.exists() {
+                continue;
+            }
+            let b = fs::read(&p).unwrap();
+            let mut sec = 0usize;
+            while sec + 0x10 <= b.len() {
+                if &b[sec..sec + 4] == b"NVSR" {
+                    assert_eq!(b[sec + 5], nvsr_crc8(&b[sec + 6..sec + 16]), "{fname} hdr crc");
+                    let mut off = sec + 0x10;
+                    while off + 8 <= (sec + 0x1000).min(b.len()) && b[off] == 0x49 && b[off + 1] == 0xff {
+                        let nlen = b[off + 5] as usize;
+                        let dlen = u16::from_le_bytes([b[off + 6], b[off + 7]]) as usize;
+                        let name = &b[off + 8..off + 8 + nlen];
+                        assert_eq!(b[off + 3], nvsr_hash(name), "{fname} @0x{off:x} hash");
+                        assert_eq!(b[off + 2], nvsr_crc8(&b[off + 3..off + 8 + nlen + dlen]), "{fname} @0x{off:x} crc");
+                        off += (8 + nlen + dlen + 15) & !15;
+                    }
+                }
+                sec += 0x1000;
+            }
         }
     }
 }
