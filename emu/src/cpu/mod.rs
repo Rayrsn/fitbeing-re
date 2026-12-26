@@ -101,6 +101,7 @@ pub(super) struct HookState {
     pub(super) bt_msg_injected: bool,
     pub(super) skip_oobe: bool,
     pub(super) simulated_pair: bool,
+    pub(super) in_thumb_call: bool,
     pub(super) profile: FirmwareProfile,
     pub(super) pending_exception: Option<u32>,
 }
@@ -667,18 +668,20 @@ impl EmulatorSession {
             .iter()
             .map(|&r| (r, self.uc.reg_read(r).unwrap_or(0)))
             .collect();
-        let (old_steps, old_limit, old_in_handler, old_pending, old_stop) = {
+        let (old_steps, old_limit, old_in_handler, old_in_thumb_call, old_pending, old_stop) = {
             let mut st = self.hook_state.borrow_mut();
             let prev = (
                 st.burst_steps,
                 st.burst_limit,
                 st.in_handler,
+                st.in_thumb_call,
                 st.pending_exception.take(),
                 st.stop_reason.take(),
             );
             st.burst_steps = 0;
             st.burst_limit = 120_000_000;
             st.in_handler = false;
+            st.in_thumb_call = true;
             prev
         };
         let (old_timer0, old_lcdc) = {
@@ -775,6 +778,7 @@ impl EmulatorSession {
             st.burst_steps = old_steps;
             st.burst_limit = old_limit;
             st.in_handler = old_in_handler;
+            st.in_thumb_call = old_in_thumb_call;
             st.pending_exception = old_pending;
             st.stop_reason = old_stop;
         }
@@ -829,6 +833,20 @@ impl EmulatorSession {
         }
         self.mmio.borrow_mut().view_surfaces.clear();
         self.call_thumb_fn(cb_addr, 1, 0, 0).0
+    }
+
+    /// Completes the `bind_result_view` ("Well Done") transition into `launcher` (`dial_ui`,
+    /// view 59) by calling the firmware's `bind_result_done()` (`0x1009_8d28` on v1.0.6).
+    pub fn finish_pair(&mut self) -> bool {
+        let Some(done_addr) = self.hook_state.borrow().profile.bind_result_done_addr else {
+            return false;
+        };
+        self.mmio.borrow_mut().view_surfaces.clear();
+        let ok = self.call_thumb_fn(done_addr, 0, 0, 0).0;
+        if ok {
+            self.hook_state.borrow_mut().skip_oobe = true;
+        }
+        ok
     }
 
     /// Routes a touch sample through the firmware's native `tp_queue` -> `ui_vsync_cb`

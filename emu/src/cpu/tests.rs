@@ -761,6 +761,8 @@ use super::*;
         assert_eq!(p.ui_vsync_cb_addr, Some(0x1007_da10));
         assert_eq!(p.bind_event_cb_addr, Some(0x1008_e9f8));
         assert_eq!(p.ble_is_connected_addr, Some(0x100f_4fbc));
+        assert_eq!(p.bind_result_done_addr, Some(0x1009_8d28));
+        assert_eq!(p.k_thread_priority_set_addr, Some(0x100f_05d4));
     }
 
     #[test]
@@ -1145,6 +1147,7 @@ use super::*;
         }
 
         assert!(session.simulate_pair(), "simulate_pair should succeed");
+        let log_mark = session.logs.len();
         run_ms(&mut session, 1_500);
         let after = session
             .read_framebuffer_rgba(466, 466)
@@ -1174,6 +1177,28 @@ use super::*;
             well_done_white > 800,
             "expected 'Well Done' text on bind_result_view, got {well_done_white}"
         );
+        // Transition from "Well Done" into the real launcher (view 55/51/59) without Zephyr assert!
+        assert!(session.finish_pair(), "finish_pair should succeed");
+        run_ms(&mut session, 1_500);
+        let assert_hits = session.logs[log_mark..]
+            .iter()
+            .filter(|l| l.contains("invalid priority (15)"))
+            .count();
+        assert_eq!(assert_hits, 0, "expected zero idle-thread priority 15 asserts");
+        let launched = session
+            .mmio
+            .borrow()
+            .view_surfaces
+            .iter()
+            .any(|&(surf, _)| {
+                let mut e = [0u8; 0x20];
+                if surf < 0x40 || session.uc.mem_read(surf - 0x40, &mut e).is_err() {
+                    return false;
+                }
+                let ep = u32::from_le_bytes([e[0x14], e[0x15], e[0x16], e[0x17]]);
+                (0x1000_0000..0x1020_0000).contains(&ep)
+            });
+        assert!(launched, "expected launcher view_cache surfaces after finish_pair");
     }
 
     #[test]

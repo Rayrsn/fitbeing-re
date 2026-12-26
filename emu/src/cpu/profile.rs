@@ -49,6 +49,12 @@ pub(crate) struct FirmwareProfile {
     pub bind_event_cb_addr: Option<u64>,
     /// `ble_is_connected()` (`0x100f_4fbc` on v1.0.6), overridden to `1` after `simulate_pair()`.
     pub ble_is_connected_addr: Option<u64>,
+    /// `bind_result_done()` (`0x1009_8d28` on v1.0.6): exits `bind_result_view` ("Well Done")
+    /// and launches `launcher` (`dial_ui`, view 59).
+    pub bind_result_done_addr: Option<u64>,
+    /// `z_impl_k_thread_priority_set()` (`0x100f_05d4` on v1.0.6): guarded during
+    /// `call_thumb_fn` on the idle thread so restoring prio 15 doesn't trigger Zephyr assert.
+    pub k_thread_priority_set_addr: Option<u64>,
 }
 
 fn find_unique(xip: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -386,6 +392,24 @@ impl FirmwareProfile {
         )
         .map(|off| FLASH_BASE + off as u64);
 
+        let bind_result_done_addr = find_unique(
+            xip,
+            &[
+                0x80, 0xb5, 0x57, 0xf0, 0x4b, 0xff, 0x31, 0xf0, 0x96, 0xff, 0x10, 0xb1, 0x59,
+                0xf0, 0x40, 0xff, 0x01, 0xe0, 0x5b, 0xf0, 0xe9, 0xfb, 0x00, 0x20,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
+        let k_thread_priority_set_addr = find_unique(
+            xip,
+            &[
+                0xb0, 0xb5, 0x05, 0x46, 0x01, 0xf1, 0x10, 0x00, 0x0c, 0x46, 0x1f, 0x28, 0x0c,
+                0xd3, 0x0f, 0x48, 0x0f, 0x49, 0x07, 0xf0, 0xc8, 0xff, 0x0f, 0xa0,
+            ],
+        )
+        .map(|off| FLASH_BASE + off as u64);
+
         Self {
             bt_ipc_sem_wait,
             main_recv_msg,
@@ -407,6 +431,8 @@ impl FirmwareProfile {
             ui_vsync_cb_addr,
             bind_event_cb_addr,
             ble_is_connected_addr,
+            bind_result_done_addr,
+            k_thread_priority_set_addr,
         }
     }
 }

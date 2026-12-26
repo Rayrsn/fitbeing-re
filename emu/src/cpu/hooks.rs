@@ -35,6 +35,15 @@ pub(super) fn attach_code_hook(
             let _ = uc.reg_write(RegisterARM::PC, lr);
             return;
         }
+        if profile.k_thread_priority_set_addr == Some(addr) && state.borrow().in_thumb_call {
+            let prio = uc.reg_read(RegisterARM::R1).unwrap_or(0) as i32;
+            if prio == 15 {
+                // Skip Zephyr's `ASSERT(prio <= 14)` and tail-call the real priority setter
+                // (`+0x48`: `b.w z_impl_k_thread_priority_set`) so idle_thread returns cleanly to 15.
+                let _ = uc.reg_write(RegisterARM::PC, (addr + 0x48) | 1);
+                return;
+            }
+        }
         if profile.bt_ipc_sem_wait == Some(addr) {
             let _ = uc.reg_write(RegisterARM::PC, (addr + 4) | 1);
             let mut st = state.borrow_mut();

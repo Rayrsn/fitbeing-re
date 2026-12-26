@@ -39,6 +39,7 @@ struct KronoEmuApp {
     display_ready_at: Option<Instant>,
     last_rtc_tick: Option<Instant>,
     vsync_until: Option<Instant>,
+    pair_finish_at: Option<Instant>,
     last_vsync_tick: Option<Instant>,
     last_touch_xy: Option<(u16, u16)>,
     watch_os: WatchOsState,
@@ -80,6 +81,7 @@ impl KronoEmuApp {
             display_ready_at: None,
             last_rtc_tick: None,
             vsync_until: None,
+            pair_finish_at: None,
             last_vsync_tick: None,
             last_touch_xy: None,
             watch_os: WatchOsState::new(),
@@ -128,6 +130,7 @@ impl KronoEmuApp {
                 self.display_ready_at = None;
                 self.last_rtc_tick = None;
                 self.vsync_until = None;
+                self.pair_finish_at = None;
                 self.last_vsync_tick = None;
                 self.last_touch_xy = None;
                 self.watch_os.reset();
@@ -169,6 +172,18 @@ impl eframe::App for KronoEmuApp {
                 ctx.request_repaint();
             } else {
                 let _ = self.session.step_n(60_000);
+                // After displaying the real "Well Done" bind_result_view for ~2s, finish the
+                // transition into launcher (dial_ui, view 59) via the firmware's bind_result_done().
+                if let Some(deadline) = self.pair_finish_at {
+                    if Instant::now() >= deadline && self.session.is_idle_wfi() {
+                        self.pair_finish_at = None;
+                        if self.session.finish_pair() {
+                            self.vsync_until = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                }
                 // Pump the firmware's ui_service display vsync callback (0x1007_da10) and LVGL
                 // task_handler after touch/drag interactions so view_cache slide animations (OOBE
                 // Page 1 -> QR Page 2, watchface carousel) finish smoothly on both OOBE and main UI.
@@ -309,7 +324,7 @@ impl eframe::App for KronoEmuApp {
                             && self.session.boot_stage == BootStage::DisplayReady
                         {
                             let pair_btn = egui::Button::new(
-                                egui::RichText::new("✓ Pair (FitBeing)")
+                                egui::RichText::new("Pair (FitBeing)")
                                     .color(Color32::from_rgb(10, 12, 16))
                                     .strong(),
                             )
@@ -317,7 +332,8 @@ impl eframe::App for KronoEmuApp {
                             if ui.add_sized([156.0, 30.0], pair_btn).clicked()
                                 && self.session.simulate_pair()
                             {
-                                self.vsync_until = Some(Instant::now() + Duration::from_secs(12));
+                                self.vsync_until = Some(Instant::now() + Duration::from_secs(5));
+                                self.pair_finish_at = Some(Instant::now() + Duration::from_secs(2));
                             }
                         }
                     });
