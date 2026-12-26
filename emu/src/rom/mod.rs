@@ -87,77 +87,137 @@ pub(super) fn read_u32_le(uc: &Unicorn<()>, addr: u64) -> u32 {
     }
 }
 
-/// Minimal `cbvprintf(out, ctx, fmt, va_list)` formatter for Zephyr `printk`.
-fn format_cbvprintf(uc: &Unicorn<()>, fmt_addr: u64, va_ptr: u64) -> String {
-    let fmt = read_c_string(uc, fmt_addr, 256);
-    let mut out = String::new();
-    let mut chars = fmt.chars().peekable();
+/// Minimal `cbvprintf(out, ctx, fmt, va_list)` formatter for Zephyr `printk` / `snprintf`.
+fn format_cbvprintf(uc: &Unicorn<()>, fmt_addr: u64, va_ptr: u64, trim_newline: bool) -> Vec<u8> {
+    let fmt_bytes = read_c_bytes(uc, fmt_addr, 256);
+    let mut out: Vec<u8> = Vec::with_capacity(fmt_bytes.len());
+    let mut i = 0usize;
     let mut arg_idx = 0u64;
 
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
+    while i < fmt_bytes.len() {
+        let ch = fmt_bytes[i];
+        i += 1;
+        if ch != b'%' {
             out.push(ch);
             continue;
         }
-        if let Some(&'%') = chars.peek() {
-            chars.next();
-            out.push('%');
+        if i < fmt_bytes.len() && fmt_bytes[i] == b'%' {
+            i += 1;
+            out.push(b'%');
             continue;
         }
 
-        // Skip optional flags, width, precision, and length modifiers (e.g. %08x, %lu, %.4s)
-        while let Some(&c) = chars.peek() {
-            if matches!(c, '-' | '+' | ' ' | '#' | '.' | 'l' | 'h' | 'z') || c.is_ascii_digit() {
-                chars.next();
+        let mut zero_pad = false;
+        let mut width: usize = 0;
+        let mut in_prec = false;
+        while i < fmt_bytes.len() {
+            let c = fmt_bytes[i];
+            if c == b'0' && !in_prec && width == 0 {
+                zero_pad = true;
+                i += 1;
+            } else if c.is_ascii_digit() {
+                if !in_prec {
+                    width = width * 10 + (c - b'0') as usize;
+                }
+                i += 1;
+            } else if c == b'.' {
+                in_prec = true;
+                i += 1;
+            } else if matches!(c, b'-' | b'+' | b' ' | b'#' | b'l' | b'h' | b'z') {
+                i += 1;
             } else {
                 break;
             }
         }
+        let width = width.min(32);
 
-        let spec = chars.next().unwrap_or('\0');
+        let spec = if i < fmt_bytes.len() {
+            let s = fmt_bytes[i];
+            i += 1;
+            s
+        } else {
+            0
+        };
         let arg = read_u32_le(uc, va_ptr.wrapping_add(arg_idx * 4));
         match spec {
-            'd' | 'i' => {
+            b'd' | b'i' => {
                 arg_idx += 1;
-                out.push_str(&format!("{}", arg as i32));
+                let s = if zero_pad && width > 0 {
+                    format!("{:0w$}", arg as i32, w = width)
+                } else {
+                    format!("{}", arg as i32)
+                };
+                out.extend_from_slice(s.as_bytes());
             }
-            'u' => {
+            b'u' => {
                 arg_idx += 1;
-                out.push_str(&format!("{arg}"));
+                let s = if zero_pad && width > 0 {
+                    format!("{arg:0w$}", w = width)
+                } else {
+                    format!("{arg}")
+                };
+                out.extend_from_slice(s.as_bytes());
             }
-            'x' => {
+            b'x' => {
                 arg_idx += 1;
-                out.push_str(&format!("{arg:x}"));
+                let s = if zero_pad && width > 0 {
+                    format!("{arg:0w$x}", w = width)
+                } else {
+                    format!("{arg:x}")
+                };
+                out.extend_from_slice(s.as_bytes());
             }
-            'X' => {
+            b'X' => {
                 arg_idx += 1;
-                out.push_str(&format!("{arg:X}"));
+                let s = if zero_pad && width > 0 {
+                    format!("{arg:0w$X}", w = width)
+                } else {
+                    format!("{arg:X}")
+                };
+                out.extend_from_slice(s.as_bytes());
             }
-            'p' => {
+            b'p' => {
                 arg_idx += 1;
-                out.push_str(&format!("0x{arg:08x}"));
+                out.extend_from_slice(format!("0x{arg:08x}").as_bytes());
             }
-            's' => {
+            b's' => {
                 arg_idx += 1;
-                out.push_str(&read_c_string(uc, arg as u64, 128));
+                out.extend_from_slice(&read_c_bytes(uc, arg as u64, 128));
             }
-            'c' => {
+            b'c' => {
                 arg_idx += 1;
-                let c = (arg & 0xff) as u8;
-                if c.is_ascii_graphic() || c == b' ' {
-                    out.push(c as char);
-                }
+                out.push((arg & 0xff) as u8);
             }
             other => {
-                out.push('%');
-                if other != '\0' {
+                out.push(b'%');
+                if other != 0 {
                     out.push(other);
                 }
             }
         }
     }
 
-    out.trim_end_matches(['\r', '\n']).to_string()
+    if trim_newline {
+        while matches!(out.last(), Some(b'\r' | b'\n')) {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn read_c_bytes(uc: &Unicorn<()>, addr: u64, max_len: usize) -> Vec<u8> {
+    if addr == 0 {
+        return b"(null)".to_vec();
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 1];
+    for i in 0..max_len {
+        if uc.mem_read(addr + i as u64, &mut buf).is_err() || buf[0] == 0 {
+            break;
+        }
+        bytes.push(buf[0]);
+    }
+    bytes
 }
 
 /// Raw LZ4 block decompressor matching Actions Mask ROM slot `0x0000_7090`
@@ -327,9 +387,34 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             ))
         }
         0x0000_707c => {
-            let msg = format_cbvprintf(uc, r2 as u64, r3 as u64);
-            let _ = uc.reg_write(RegisterARM::R0, msg.len() as u64);
-            Some(format!("[ZEPHYR] {msg}"))
+            // Detect Zephyr `snprintf_out(c, ctx)` (`ldr r2, [r1, #4]; cmp r2, #2; ...`)
+            // so `snprintf` / `vsnprintf` write formatted bytes directly into `ctx->cur`!
+            let mut op = [0u8; 4];
+            let is_snprintf = r0 != 0
+                && r1 != 0
+                && uc.mem_read((r0 & !1) as u64, &mut op).is_ok()
+                && op == [0x4a, 0x68, 0x02, 0x2a];
+            if is_snprintf {
+                let bytes = format_cbvprintf(uc, r2 as u64, r3 as u64, false);
+                let cur = read_u32_le(uc, r1 as u64) as u64;
+                let rem = read_u32_le(uc, r1 as u64 + 4) as i32;
+                if cur != 0 && rem > 1 {
+                    let max_write = (rem - 1) as usize;
+                    let n = bytes.len().min(max_write);
+                    let _ = uc.mem_write(cur, &bytes[..n]);
+                    let new_cur = (cur as u32).wrapping_add(n as u32);
+                    let new_rem = rem - n as i32;
+                    let _ = uc.mem_write(r1 as u64, &new_cur.to_le_bytes());
+                    let _ = uc.mem_write(r1 as u64 + 4, &new_rem.to_le_bytes());
+                }
+                let _ = uc.reg_write(RegisterARM::R0, bytes.len() as u64);
+                None
+            } else {
+                let bytes = format_cbvprintf(uc, r2 as u64, r3 as u64, true);
+                let msg = String::from_utf8_lossy(&bytes).into_owned();
+                let _ = uc.reg_write(RegisterARM::R0, bytes.len() as u64);
+                Some(format!("[ZEPHYR] {msg}"))
+            }
         }
         0x0000_7090 => {
             // Actions Mask ROM LZ4_decompress_safe(src, dst, src_len, dst_cap)

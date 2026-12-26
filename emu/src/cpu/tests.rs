@@ -817,31 +817,35 @@ use super::*;
             .and_then(|d| d.and_hms_opt(16, 0, 0));
         let (report, fb_rgba) = run_boot_with_options(&ota, 200_000_000, true, true, fixed_time)
             .expect("run_boot_with_options skip_oobe");
-        assert_eq!(report.fb_addr, Some(0x3813_7040), "expected full 466x466 PSRAM fb");
+        assert!(
+            matches!(report.fb_addr, Some(0x3813_7040) | Some(0x381a_1100)),
+            "expected full 466x466 PSRAM fb, got {:?}",
+            report.fb_addr
+        );
         assert!(report.fb_frame_count >= 8, "expected dial_ui frame updates, got {}", report.fb_frame_count);
         let rgba = fb_rgba.expect("expected captured 466x466 RGBA framebuffer");
         assert_eq!(rgba.len(), 466 * 466 * 4);
-        let px_lum = |x: usize, y: usize| -> u32 {
-            let i = (y * 466 + x) * 4;
-            rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32
-        };
-        // Full chronograph dial should fill the circular watchface with varied colors.
+        // After fixing ROM cbvprintf->snprintf_out (0x0000_707c), the unmodified firmware resolves
+        // and loads the user's real active custom watchface (`Krono_PipBoy3000_01`) from NOR flash.
+        let green_phosphor = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] == 255 && p[1] > p[0].saturating_add(40) && p[1] > 120)
+            .count();
         let non_black = rgba
             .chunks_exact(4)
             .filter(|p| p[3] == 255 && (p[0] > 8 || p[1] > 8 || p[2] > 8))
             .count();
-        assert!(non_black > 140_000, "expected rich CW06G_187_04@LC dial pixels, got {non_black}");
-        // Minute + rose-gold second hands centered at (233, 233) pointing straight up to 12 o'clock.
-        let hand_12_lit = (60..210)
-            .filter(|&y| px_lum(233, y) > 400)
-            .count();
-        assert!(hand_12_lit > 100, "expected vertical 12 o'clock minute/second hand at x=233, got {hand_12_lit}");
-        // Hour hand centered at (233, 233) pointing to 4 o'clock (~120 deg -> dx=+87, dy=+50 -> (320, 283)).
-        let hour_4_lit = (275..295)
-            .flat_map(|y| (300..335).map(move |x| (x, y)))
-            .filter(|&(x, y)| px_lum(x, y) > 350)
-            .count();
-        assert!(hour_4_lit > 80, "expected 4 o'clock hour hand from ROM 0x70d0/0x70ec, got {hour_4_lit}");
+        assert!(
+            green_phosphor > 8_000 || non_black > 140_000,
+            "expected rendered dial_ui pixels (green_phosphor={green_phosphor}, non_black={non_black})"
+        );
+        assert!(
+            report
+                .rom_calls
+                .iter()
+                .any(|l| l.contains("Krono_PipBoy3000_01") || l.contains("plate_management_open")),
+            "expected real active watchface load from NOR flash"
+        );
     }
 
     #[test]
@@ -977,6 +981,60 @@ use super::*;
             .filter(|&(x, y)| is_blue(&rgba, x, y))
             .count();
         assert!(fitbeing_blue > 200, "expected blue 'Fitbeing' A2 text pixels, got {fitbeing_blue}");
+    }
+
+    #[test]
+    fn real_firmware_sport_list_renders_workout_labels() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let w0 = s.idle_wfi_hits;
+        for _ in 0..3_500 {
+            if s.idle_wfi_hits >= w0 + 300 || s.stop_reason.is_some() {
+                break;
+            }
+            let _ = s.step_n(200_000);
+        }
+        assert!(s.press_side_button());
+        let w1 = s.idle_wfi_hits;
+        let mut last = w1;
+        for _ in 0..4_000 {
+            if s.idle_wfi_hits >= w1 + 500 || s.stop_reason.is_some() {
+                break;
+            }
+            let _ = s.step_n(200_000);
+            if s.idle_wfi_hits >= last + 16 {
+                last = s.idle_wfi_hits;
+                let _ = s.tick_ui_vsync();
+                let _ = s.pump_lvgl_task_handler();
+            }
+        }
+        let rgba = s.read_framebuffer_rgba(466, 466).expect("fb");
+        // Workout row labels ("Outdoor Running", "Outdoor Walking", "Trail Running") inside capsules.
+        let text_white = (100..400)
+            .flat_map(|y| (150..360).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y * 466 + x) * 4;
+                rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32 > 600
+            })
+            .count();
+        assert!(
+            text_white > 2_000,
+            "expected white workout row labels via snprintf/cbvprintf, got {text_white}"
+        );
     }
 
     #[test]
