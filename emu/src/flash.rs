@@ -195,6 +195,56 @@ impl NorFlashImage {
 }
 
 #[derive(Debug, Clone)]
+pub struct NvsrEntry {
+    pub sector_offset: u32,
+    pub item_offset: u32,
+    pub key: String,
+    pub value: Vec<u8>,
+}
+
+/// Parses all valid Actions `NVSR` key-value records across every 4 KiB sector in a partition
+/// (`nvram_fa1`, `nvram_fa2`, `nvram_us`).
+pub fn parse_nvsr(data: &[u8]) -> Vec<NvsrEntry> {
+    let mut out = Vec::new();
+    let mut sec = 0usize;
+    while sec + 0x10 <= data.len() {
+        let sec_end = (sec + 0x1000).min(data.len());
+        if &data[sec..sec + 4] == b"NVSR" {
+            let mut off = sec + 0x10;
+            while off + 8 <= sec_end {
+                if data[off] != 0x49 || data[off + 1] != 0xff {
+                    break;
+                }
+                let nlen = data[off + 5] as usize;
+                let dlen = u16::from_le_bytes([data[off + 6], data[off + 7]]) as usize;
+                let name_end = off + 8 + nlen;
+                let val_end = name_end + dlen;
+                if val_end > sec_end {
+                    break;
+                }
+                let key_bytes = &data[off + 8..name_end];
+                let k_trim = key_bytes.iter().position(|&b| b == 0).unwrap_or(key_bytes.len());
+                let key = String::from_utf8_lossy(&key_bytes[..k_trim]).into_owned();
+                let value = data[name_end..val_end].to_vec();
+                out.push(NvsrEntry {
+                    sector_offset: sec as u32,
+                    item_offset: off as u32,
+                    key,
+                    value,
+                });
+                let step = (8 + nlen + dlen + 15) & !15;
+                if step == 0 {
+                    break;
+                }
+                off += step;
+            }
+        }
+        sec += 0x1000;
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
 pub struct SdfsEntry {
     pub name: String,
     pub offset: u32,
@@ -504,6 +554,40 @@ mod tests {
             let end = s + parsed[i].size as usize;
             assert_eq!(&packed[s..end], bytes.as_slice());
             assert_eq!(parsed[i].checksum, sdfs_word_sum(bytes));
+        }
+    }
+
+    #[test]
+    fn parse_nvsr_reads_synthetic_and_real_dumps() {
+        let mut buf = vec![0xffu8; 0x2000];
+        // Valid NVSR in sector 1 (0x1000), just like real nvram_us.
+        buf[0x1000..0x1004].copy_from_slice(b"NVSR");
+        let key = b"BIND_STATUS\0";
+        let val = b"true";
+        buf[0x1010] = 0x49;
+        buf[0x1011] = 0xff;
+        buf[0x1015] = key.len() as u8;
+        buf[0x1016..0x1018].copy_from_slice(&(val.len() as u16).to_le_bytes());
+        buf[0x1018..0x1018 + key.len()].copy_from_slice(key);
+        buf[0x1018 + key.len()..0x1018 + key.len() + val.len()].copy_from_slice(val);
+        let ents = parse_nvsr(&buf);
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].sector_offset, 0x1000);
+        assert_eq!(ents[0].key, "BIND_STATUS");
+        assert_eq!(ents[0].value, b"true");
+
+        let real_us = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_8_nvram_us.bin"));
+        if real_us.exists() {
+            let b = fs::read(real_us).unwrap();
+            let r = parse_nvsr(&b);
+            assert!(r.iter().any(|e| e.key == "BIND_STATUS" && e.value == b"true"));
+            assert!(r.iter().any(|e| e.key == "SN_STATUS" && e.value == b"true"));
+        }
+        let real_fa2 = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_7_nvram_fa2.bin"));
+        if real_fa2.exists() {
+            let b = fs::read(real_fa2).unwrap();
+            let r = parse_nvsr(&b);
+            assert!(r.iter().any(|e| e.key == "BT_LE_NAME" && e.value == b"Btalk 3 GPS"));
         }
     }
 }

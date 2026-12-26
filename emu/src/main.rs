@@ -150,6 +150,11 @@ enum Commands {
         /// Output SDFS binary path
         output: PathBuf,
     },
+    /// List all key-value records inside an Actions `NVSR` NVRAM dump (`nvram_fa1`/`fa2`/`us`)
+    NvramLs {
+        /// Path to the NVRAM partition binary
+        path: PathBuf,
+    },
     /// Start a local virtual Creek BLE TCP server for `tui/` or `scripts/creek_ble.py` testing
     BleServe {
         /// TCP port on `127.0.0.1`
@@ -518,6 +523,23 @@ fn main() -> Result<()> {
                 packed.len(),
                 output.display()
             );
+        }
+        Commands::NvramLs { path } => {
+            let data = std::fs::read(&path)?;
+            let entries = flash::parse_nvsr(&data);
+            println!("=== {} ({} NVSR entries) ===", path.display(), entries.len());
+            for e in &entries {
+                let preview = if e.value.iter().all(|&b| b == 0 || (0x20..=0x7e).contains(&b)) {
+                    let trimmed = e.value.iter().position(|&b| b == 0).unwrap_or(e.value.len());
+                    format!("\"{}\"", String::from_utf8_lossy(&e.value[..trimmed]))
+                } else {
+                    format!("hex({})", e.value.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""))
+                };
+                println!(
+                    "  [sec=0x{:04x} @0x{:04x}] {:<20} ({:>3} B) = {}",
+                    e.sector_offset, e.item_offset, e.key, e.value.len(), preview
+                );
+            }
         }
         Commands::BleServe { port, max_clients } => {
             ble_bridge::run_ble_tcp_server(port, max_clients)?;
