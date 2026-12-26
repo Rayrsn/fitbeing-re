@@ -1,5 +1,57 @@
 use chrono::{Datelike, Local, NaiveDateTime, Timelike};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Simulated watch sensors & actuator state for custom OS / GPS / health playground testing.
+#[derive(Debug, Clone)]
+pub struct SensorState {
+    pub hr_bpm: u8,
+    pub spo2_pct: u8,
+    pub steps: u32,
+    pub temp_c: f32,
+    pub backlight_pct: u8,
+    pub motor_on: bool,
+    pub wdt_kicks: u64,
+    pub nmea_rx: VecDeque<u8>,
+}
+
+impl Default for SensorState {
+    fn default() -> Self {
+        Self {
+            hr_bpm: 72,
+            spo2_pct: 98,
+            steps: 0,
+            temp_c: 36.6,
+            backlight_pct: 80,
+            motor_on: false,
+            wdt_kicks: 0,
+            nmea_rx: VecDeque::new(),
+        }
+    }
+}
+
+impl SensorState {
+    /// Queues a checksummed `$GPGGA` NMEA sentence into the virtual GNSS UART RX buffer.
+    pub fn push_nmea_gga(&mut self, lat_deg: f64, lon_deg: f64, sats: u8) {
+        let ns = if lat_deg >= 0.0 { 'N' } else { 'S' };
+        let ew = if lon_deg >= 0.0 { 'E' } else { 'W' };
+        let la = lat_deg.abs();
+        let lo = lon_deg.abs();
+        let la_d = la.floor() as u32;
+        let la_m = (la - la_d as f64) * 60.0;
+        let lo_d = lo.floor() as u32;
+        let lo_m = (lo - lo_d as f64) * 60.0;
+        let body = format!(
+            "GPGGA,120000.00,{la_d:02}{la_m:07.4},{ns},{lo_d:03}{lo_m:07.4},{ew},1,{sats:02},0.9,10.0,M,0.0,M,,"
+        );
+        let cs = body.bytes().fold(0u8, |a, b| a ^ b);
+        let line = format!("${body}*{cs:02X}\r\n");
+        self.nmea_rx.extend(line.bytes());
+    }
+
+    pub fn pop_nmea_byte(&mut self) -> Option<u8> {
+        self.nmea_rx.pop_front()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MmioAccess {
@@ -58,6 +110,7 @@ pub struct MmioState {
     pub plate_dial_ctx: Option<u64>,
     pub rtc_override: Option<NaiveDateTime>,
     pub battery_pct: u8,
+    pub sensors: SensorState,
     poll_counts: HashMap<(u64, u64), usize>,
     timer_ticks: u64,
     pub auto_events: Vec<String>,
@@ -693,6 +746,26 @@ mod tests {
         // W1C clears DMA_IP bit 5
         mm.write(0, 0x4001_c000, 4, 1 << 5);
         assert_eq!(mm.read(0, 0x4001_c000, 4) & (1 << 5), 0);
+    }
+
+    #[test]
+    fn sensor_state_emits_valid_checksummed_gpgga_nmea() {
+        let mut s = SensorState::default();
+        assert_eq!(s.hr_bpm, 72);
+        assert_eq!(s.spo2_pct, 98);
+        s.push_nmea_gga(37.7749, -122.4194, 8);
+        let mut bytes = Vec::new();
+        while let Some(b) = s.pop_nmea_byte() {
+            bytes.push(b);
+        }
+        let line = String::from_utf8(bytes).expect("ascii nmea");
+        assert!(line.starts_with("$GPGGA,"));
+        assert!(line.ends_with("\r\n"));
+        let trimmed = line.trim();
+        let (body, cs_hex) = trimmed[1..].split_once('*').expect("checksum");
+        let computed = body.bytes().fold(0u8, |a, b| a ^ b);
+        assert_eq!(u8::from_str_radix(cs_hex, 16).unwrap(), computed);
+        assert!(body.contains(",N,") && body.contains(",W,"));
     }
 
     #[test]
