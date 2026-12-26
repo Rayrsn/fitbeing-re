@@ -1,6 +1,6 @@
 [package]
 name = "krono-emu"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Virtual ATS3085S (leopard) bootloader, OTA verifier, and ARM Cortex-M4F firmware harness for Zeblaze Btalk 3 GPS"
 
