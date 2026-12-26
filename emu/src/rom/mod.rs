@@ -520,6 +520,11 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             gfx::sw_blend_argb8565_over_rgb565(uc, r0, r1, r2, r3);
             None
         }
+        0x0000_70b0 => {
+            // cf = 21 (bpp = 24, `0x1013_e178` -> `0x1019_88ac` -> `0x70b0`): 3 B/px ARGB8565 twin
+            gfx::sw_blend_argb8565_over_rgb565(uc, r0, r1, r2, r3);
+            None
+        }
         0x0000_70b8 => {
             gfx::sw_blend_argb8888_over_rgb565(uc, r0, r1, r2, r3);
             None
@@ -551,6 +556,11 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             None
         }
         0x0000_70dc => {
+            gfx::sw_blend_argb8565_transform_over_rgb565(uc, r0, r1, r2, r3);
+            None
+        }
+        0x0000_70e4 => {
+            // cf = 21 (bpp = 24, `0x1013_de3c` -> `0x1019_8cbb` -> `0x70e4`): 3 B/px ARGB8565 transform twin
             gfx::sw_blend_argb8565_transform_over_rgb565(uc, r0, r1, r2, r3);
             None
         }
@@ -860,5 +870,22 @@ mod tests {
         let out = uc.mem_read_as_vec(dst as u64, 4).unwrap();
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0x0000);
         assert_eq!(u16::from_le_bytes([out[2], out[3]]), 0x07e0);
+
+        // 3. 0x70b0 (cf=21 direct) & 0x70e4 (cf=21 transform)
+        uc.mem_write(dst as u64, &[0u8; 4]).unwrap();
+        uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xe4);
+        let out_e4 = uc.mem_read_as_vec(dst as u64, 4).unwrap();
+        assert_eq!(u16::from_le_bytes([out_e4[0], out_e4[1]]), 0x0000);
+        assert_eq!(u16::from_le_bytes([out_e4[2], out_e4[3]]), 0x07e0);
+
+        uc.mem_write(dst as u64, &[0u8; 4]).unwrap();
+        uc.reg_write(RegisterARM::R0, dst as u64).unwrap();
+        uc.mem_write(sp as u64, &2u32.to_le_bytes()).unwrap(); // w
+        uc.mem_write((sp + 4) as u64, &1u32.to_le_bytes()).unwrap(); // h
+        handle_rom_stub(&mut uc, ROM_STUB_BASE + 0xb0);
+        let out_b0 = uc.mem_read_as_vec(dst as u64, 4).unwrap();
+        assert_eq!(u16::from_le_bytes([out_b0[0], out_b0[1]]), 0x0000);
+        assert_eq!(u16::from_le_bytes([out_b0[2], out_b0[3]]), 0x07e0);
     }
 }
