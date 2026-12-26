@@ -464,7 +464,9 @@ fn worker_loop(
             } else {
                 // Drain queued input BEFORE calling step_n(60_000) so idle_wfi doesn't get woken
                 // by a background timer right before handling the user's button/touch/crown event!
-                if prefer_real_fb && session.is_idle_wfi() {
+                // Custom OS binaries use pure hardware GPIO/I2C IRQs (safe at any PC, no need to
+                // wait for is_idle_wfi() which fast TIMER0 loops can immediately re-enter).
+                if prefer_real_fb && (session.is_custom_os() || session.is_idle_wfi()) {
                     if let Some((tx, ty, pressed)) = pending_touches.pop_front() {
                         let _ = session.inject_touch_and_pump(tx, ty, pressed);
                         vsync_until = Some(Instant::now() + Duration::from_millis(1500));
@@ -521,6 +523,7 @@ fn worker_loop(
                 }
 
                 let vsync_active = prefer_real_fb
+                    && !session.is_custom_os()
                     && vsync_until
                         .map(|deadline| Instant::now() < deadline)
                         .unwrap_or(false);
@@ -541,6 +544,7 @@ fn worker_loop(
                     || !pending_crown.is_empty()
                     || !pending_keys.is_empty();
                 if prefer_real_fb
+                    && !session.is_custom_os()
                     && skip_oobe
                     && !crown_app_list_open
                     && !vsync_active
@@ -832,6 +836,75 @@ mod tests {
         );
         assert_eq!(w.snap.topmost_view_id, Some(59), "expected swipe-up to close notifications back to view 59");
         assert!(w.snap.gpu_jobs > 100, "expected krono-gpu-de to execute async jobs, got {}", w.snap.gpu_jobs);
+        assert!(w.snap.stop_reason.is_none());
+    }
+
+    #[test]
+    fn worker_custom_os_touch_buttons_and_crown() {
+        let ota_path = PathBuf::from("/tmp/opencode/krono_os.ota");
+        if !ota_path.is_file() {
+            assert!(
+                std::env::var_os("KRONO_REQUIRE_CUSTOM_OS").is_none(),
+                "KRONO_REQUIRE_CUSTOM_OS=1 but {} is missing — run ./scripts/run_os.sh --test",
+                ota_path.display()
+            );
+            return;
+        }
+        let mut w = EmuWorker::spawn(ota_path, false, 80, true).expect("spawn custom OS worker");
+        let wait_fb_after = |w: &mut EmuWorker, min_seq: usize, ms: u64| -> Option<Arc<Vec<u8>>> {
+            let t0 = Instant::now();
+            let mut last = None;
+            while t0.elapsed() < Duration::from_millis(ms) {
+                if let Some(fb) = w.poll_snapshot() {
+                    last = Some(fb);
+                }
+                if w.snap.fb_seq > min_seq && last.is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            last
+        };
+        let watch_fb = wait_fb_after(&mut w, 0, 10_000).expect("initial custom OS watchface");
+        assert_eq!(w.snap.boot_stage, BootStage::DisplayReady);
+        assert!(w.snap.stop_reason.is_none(), "halted at boot: {:?}", w.snap.stop_reason);
+
+        // 1. Exact watch_bezel.rs click sequence on SETTINGS (233, 362): false -> true -> false.
+        let s0 = w.snap.fb_seq;
+        w.send(EmuCmd::Touch { x: 233, y: 362, pressed: false });
+        w.send(EmuCmd::Touch { x: 233, y: 362, pressed: true });
+        thread::sleep(Duration::from_millis(80));
+        w.send(EmuCmd::Touch { x: 233, y: 362, pressed: false });
+        let settings_fb = wait_fb_after(&mut w, s0, 10_000).expect("SETTINGS tap redraw");
+        let diff_settings = watch_fb
+            .chunks_exact(4)
+            .zip(settings_fb.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff_settings > 5_000, "EmuWorker tap on SETTINGS failed (diff={diff_settings})");
+        assert!(w.snap.stop_reason.is_none());
+
+        // 2. CrownButton returns Home from Settings.
+        let s1 = w.snap.fb_seq;
+        w.send(EmuCmd::CrownButton);
+        let _ = wait_fb_after(&mut w, s1, 10_000).expect("CrownButton home redraw");
+        assert!(w.snap.stop_reason.is_none());
+
+        // 3. SideButton jumps directly to Stopwatch.
+        let s2 = w.snap.fb_seq;
+        w.send(EmuCmd::SideButton);
+        let sw_fb = wait_fb_after(&mut w, s2, 10_000).expect("SideButton stopwatch redraw");
+        let diff_sw = watch_fb
+            .chunks_exact(4)
+            .zip(sw_fb.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff_sw > 5_000, "EmuWorker SideButton failed (diff={diff_sw})");
+
+        // 4. Crown scroll wheel cycles to next screen (Settings).
+        let s3 = w.snap.fb_seq;
+        w.send(EmuCmd::Crown { diff: 12, pressed: true });
+        let _ = wait_fb_after(&mut w, s3, 10_000).expect("Crown scroll redraw");
         assert!(w.snap.stop_reason.is_none());
     }
 }

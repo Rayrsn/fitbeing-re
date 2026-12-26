@@ -1010,7 +1010,11 @@ impl EmulatorSession {
                             mm.vtor
                         };
                         if primask == 0 && basepri == 0 {
-                            let exc = if fire_te {
+                            let gpio_enabled = (self.mmio.borrow().nvic_iser1 & (1 << (37 - 32))) != 0;
+                            let exc = if gpio_irq_pending && gpio_enabled {
+                                self.mmio.borrow_mut().gpio_irq_pending = false;
+                                53 // IRQ 37 (GPIOA/GPIOB touch, buttons, crown)
+                            } else if fire_te {
                                 self.mmio.borrow_mut().lcdc_irq_pending = false;
                                 59 // IRQ 43 (LCDC TE VSync, ~60 Hz)
                             } else {
