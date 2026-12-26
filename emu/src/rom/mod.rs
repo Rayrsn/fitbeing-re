@@ -516,6 +516,20 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             gfx::sw_blend_argb8888_over_rgb565(uc, r0, r1, r2, r3);
             None
         }
+        0x0000_70c0 => {
+            // sw_cos30(uint16_t angle_d10): angle in tenths of a degree (0..=3600) -> Q30 fixed-point
+            let rad = ((r0 % 3600) as f64) * std::f64::consts::PI / 1800.0;
+            let q30 = (rad.cos() * (1u64 << 30) as f64).round() as i32;
+            let _ = uc.reg_write(RegisterARM::R0, q30 as u32 as u64);
+            None
+        }
+        0x0000_70c4 => {
+            // sw_sin30(uint16_t angle_d10): angle in tenths of a degree (0..=3600) -> Q30 fixed-point
+            let rad = ((r0 % 3600) as f64) * std::f64::consts::PI / 1800.0;
+            let q30 = (rad.sin() * (1u64 << 30) as f64).round() as i32;
+            let _ = uc.reg_write(RegisterARM::R0, q30 as u32 as u64);
+            None
+        }
         0x0000_70d0 => {
             gfx::sw_rotate_matrix_init(uc, r2, r3);
             None
@@ -668,5 +682,26 @@ mod tests {
         uc.reg_write(RegisterARM::R0, 0).unwrap();
         handle_rom_stub(&mut uc, ROM_STUB_BASE + 0x50);
         assert_eq!(uc.reg_read(RegisterARM::R0).unwrap(), 0);
+    }
+
+    #[test]
+    fn rom_sw_cos30_and_sin30_return_q30_values() {
+        let mut uc = Unicorn::new(Arch::ARM, Mode::THUMB | Mode::MCLASS).unwrap();
+        install_virtual_rom(&mut uc).unwrap();
+        let q30 = 1i32 << 30;
+        let call = |uc: &mut Unicorn<()>, slot: u64, angle: u64| -> i32 {
+            uc.reg_write(RegisterARM::R0, angle).unwrap();
+            handle_rom_stub(uc, ROM_STUB_BASE + slot);
+            uc.reg_read(RegisterARM::R0).unwrap() as u32 as i32
+        };
+        assert_eq!(call(&mut uc, 0xc0, 0), q30);
+        assert_eq!(call(&mut uc, 0xc4, 0), 0);
+        assert_eq!(call(&mut uc, 0xc0, 900), 0);
+        assert_eq!(call(&mut uc, 0xc4, 900), q30);
+        assert_eq!(call(&mut uc, 0xc0, 1800), -q30);
+        assert_eq!(call(&mut uc, 0xc4, 1800), 0);
+        assert_eq!(call(&mut uc, 0xc0, 2700), 0);
+        assert_eq!(call(&mut uc, 0xc4, 2700), -q30);
+        assert_eq!(call(&mut uc, 0xc0, 3600), q30);
     }
 }
