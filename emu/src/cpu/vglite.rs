@@ -44,11 +44,19 @@ pub(super) struct VgCmdSummary {
     pub parsed: Vec<VgCmd>,
 }
 
-// Logical register keys used by VGLite solid-fill / clear execution when shadowed via STATE.
+// Logical register keys used by VGLite solid-fill / path-fill execution when shadowed via STATE.
 const VG_STATE_DST_ADDR: u16 = 0x0a10;
 const VG_STATE_DST_STRIDE: u16 = 0x0a11;
 const VG_STATE_DST_SIZE: u16 = 0x0a12; // packed: (height << 16) | width
 const VG_STATE_CLEAR_COLOR: u16 = 0x0a13;
+const VG_STATE_PATH_ADDR: u16 = 0x0a14;
+const VG_STATE_PATH_BYTES: u16 = 0x0a15;
+
+// Vivante VGLite path opcodes (`vg_lite_path_t`, FP32 coordinate variant).
+const VLC_OP_END: u8 = 0x00;
+const VLC_OP_CLOSE: u8 = 0x01;
+const VLC_OP_MOVE: u8 = 0x02;
+const VLC_OP_LINE: u8 = 0x04;
 
 /// Parses and executes a VGLite command buffer directly over `SharedBus`, shadowing `STATE`
 /// registers, following nested `CALL`/`RETURN` sub-buffers (max depth 4), and executing
@@ -136,7 +144,16 @@ fn exec_cmdbuf_recursive(
                 let w = sz & 0xffff;
                 let h = sz >> 16;
                 if (0x3800_0000..0x3880_0000).contains(&dst) && w > 0 && h > 0 && w <= 466 && h <= 466 {
-                    sum.pixels_written += exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
+                    let path_addr = sum.state_regs.get(&VG_STATE_PATH_ADDR).copied().unwrap_or(0);
+                    let path_bytes = sum.state_regs.get(&VG_STATE_PATH_BYTES).copied().unwrap_or(0);
+                    if path_addr != 0 && path_bytes > 0 {
+                        let plen = (path_bytes as usize).min(64 * 1024);
+                        if let Some(praw) = bus.mem_read_vec(path_addr as u64, plen) {
+                            sum.pixels_written += exec_path_fill_rgb565(bus, dst, stride, w, h, color, &praw);
+                        }
+                    } else {
+                        sum.pixels_written += exec_solid_fill_rgb565(bus, dst, stride, w, h, color);
+                    }
                 }
                 VgCmd::Draw { count: w0 & 0x07ff_ffff }
             }
@@ -291,6 +308,121 @@ pub(super) fn exec_solid_fill_rgb565(
     written
 }
 
+/// Decodes FP32 Vivante `VGLite` path commands (`MOVE_TO`, `LINE_TO`, `CLOSE_PATH`, `END`)
+/// into closed subpaths of `(x, y)` vertices.
+pub(super) fn decode_vglite_path_fp32(raw: &[u8]) -> Vec<Vec<(f32, f32)>> {
+    let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= raw.len() {
+        let op = (u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) & 0xff) as u8;
+        off += 4;
+        match op {
+            VLC_OP_END => break,
+            VLC_OP_CLOSE => {
+                if cur.len() >= 3 {
+                    subpaths.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            VLC_OP_MOVE => {
+                if off + 8 > raw.len() {
+                    break;
+                }
+                if cur.len() >= 3 {
+                    subpaths.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                let x = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                let y = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                off += 8;
+                cur.push((x, y));
+            }
+            VLC_OP_LINE => {
+                if off + 8 > raw.len() {
+                    break;
+                }
+                let x = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                let y = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                off += 8;
+                cur.push((x, y));
+            }
+            _ => break,
+        }
+    }
+    if cur.len() >= 3 {
+        subpaths.push(cur);
+    }
+    subpaths
+}
+
+/// Even-odd scanline polygon rasterizer for decoded FP32 `VGLite` paths into an RGB565
+/// destination buffer over `SharedBus`. Note: curves (`QUAD`/`CUBIC`) and AA are not yet implemented.
+pub(super) fn exec_path_fill_rgb565(
+    bus: &SharedBus,
+    dst_addr: u32,
+    dst_stride: u32,
+    w: u32,
+    h: u32,
+    color_argb: u32,
+    path_raw: &[u8],
+) -> usize {
+    let width = (w as usize).min(466);
+    let height = (h as usize).min(466);
+    let stride = dst_stride as usize;
+    if dst_addr == 0 || width == 0 || height == 0 || stride < width * 2 {
+        return 0;
+    }
+    let subpaths = decode_vglite_path_fp32(path_raw);
+    if subpaths.is_empty() {
+        return 0;
+    }
+    let r = ((color_argb >> 16) & 0xff) >> 3;
+    let g = ((color_argb >> 8) & 0xff) >> 2;
+    let b = (color_argb & 0xff) >> 3;
+    let px_le = (((r << 11) | (g << 5) | b) as u16).to_le_bytes();
+    let mut xs: Vec<f32> = Vec::new();
+    let mut written = 0usize;
+    for y in 0..height {
+        let py = y as f32 + 0.5;
+        xs.clear();
+        for poly in &subpaths {
+            let n = poly.len();
+            for i in 0..n {
+                let (x0, y0) = poly[i];
+                let (x1, y1) = poly[(i + 1) % n];
+                if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
+                    let t = (py - y0) / (y1 - y0);
+                    xs.push(x0 + t * (x1 - x0));
+                }
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in xs.chunks_exact(2) {
+            let x_start = (pair[0] - 0.5).ceil().max(0.0) as usize;
+            let x_end = (pair[1] - 0.5).floor().min((width - 1) as f32) as usize;
+            if x_start > x_end || x_start >= width {
+                continue;
+            }
+            let span_len = x_end - x_start + 1;
+            let mut span = vec![0u8; span_len * 2];
+            for c in span.chunks_exact_mut(2) {
+                c.copy_from_slice(&px_le);
+            }
+            let addr = dst_addr as u64 + (y * stride + x_start * 2) as u64;
+            if bus.mem_write(addr, &span) {
+                written += span_len;
+            }
+        }
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +549,58 @@ mod tests {
         for c in out_b.chunks_exact(2) {
             assert_eq!(u16::from_le_bytes([c[0], c[1]]), 0xf800);
         }
+    }
+
+    #[test]
+    fn execute_vglite_rasterizes_fp32_triangle_path() {
+        let bus = SharedBus::new(vec![0u8; 4096], None).expect("shared bus");
+        let cmd_addr = 0x3800_0400u32;
+        let path_addr = 0x3800_0800u32;
+        let fb = 0x3800_2000u32; // 8x8 RGB565 (stride 16, 128 bytes)
+
+        // Triangle covering top-left/bottom-left/top-right corners: (0,0)-(7,0)-(0,7).
+        let mut path = Vec::new();
+        let push_pt = |v: &mut Vec<u8>, op: u8, x: f32, y: f32| {
+            v.extend_from_slice(&(op as u32).to_le_bytes());
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+        };
+        push_pt(&mut path, VLC_OP_MOVE, 0.0, 0.0);
+        push_pt(&mut path, VLC_OP_LINE, 8.0, 0.0);
+        push_pt(&mut path, VLC_OP_LINE, 0.0, 8.0);
+        path.extend_from_slice(&(VLC_OP_CLOSE as u32).to_le_bytes());
+        path.extend_from_slice(&(VLC_OP_END as u32).to_le_bytes());
+        assert!(bus.mem_write(path_addr as u64, &path));
+
+        let mut cmd = Vec::new();
+        let push_qw = |v: &mut Vec<u8>, w0: u32, w1: u32| {
+            v.extend_from_slice(&w0.to_le_bytes());
+            v.extend_from_slice(&w1.to_le_bytes());
+        };
+        // STATE 6 regs @ 0x0a10: dst, stride, (h<<16)|w, argb_color (red), path_addr, path_bytes
+        push_qw(&mut cmd, (0x01 << 27) | (6 << 16) | 0x0a10, fb);
+        push_qw(&mut cmd, 16, (8 << 16) | 8);
+        push_qw(&mut cmd, 0xffff_0000, path_addr);
+        push_qw(&mut cmd, path.len() as u32, 0);
+        // DRAW + END
+        push_qw(&mut cmd, (0x05 << 27) | 1, 0);
+        push_qw(&mut cmd, 0x00, 0);
+        assert!(bus.mem_write(cmd_addr as u64, &cmd));
+
+        let sum = execute_vglite_submission(&bus, cmd_addr, (cmd.len() / 8) as u32).expect("exec");
+        assert!(sum.ended);
+        assert_eq!(sum.draws, 1);
+        assert!(sum.pixels_written >= 28 && sum.pixels_written <= 36, "px={}", sum.pixels_written);
+
+        let mut out = [0u8; 128];
+        assert!(bus.mem_read(fb as u64, &mut out));
+        let px = |x: usize, y: usize| -> u16 {
+            let o = y * 16 + x * 2;
+            u16::from_le_bytes([out[o], out[o + 1]])
+        };
+        assert_eq!(px(0, 0), 0xf800); // inside corner
+        assert_eq!(px(2, 2), 0xf800); // inside body
+        assert_eq!(px(7, 7), 0x0000); // outside triangle
+        assert_eq!(px(6, 5), 0x0000); // outside triangle
     }
 }
