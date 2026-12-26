@@ -1545,11 +1545,15 @@ use super::*;
             .lines()
             .filter_map(|l| u32::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok())
             .collect();
-        // Explicit hot indirect targets & IRQ trampolines seen in Phase 2 profiling.
+        // Explicit hot indirect targets & IRQ trampolines seen in Phase 2/3 profiling.
         entries.extend([
             0x1005_9f4c, 0x1016_a6e0, 0x100a_91c4, 0x1014_10a6, 0x1013_fce8,
             0x1019_a7a4, 0x2ff6_15d6, 0x2ff6_0906, 0x1008_1030, 0x1007_da10,
             0x100f_4510, 0x100d_2100, 0x100e_0f48, 0x100f_3174, 0x1001_1d64,
+            0x100f_4b6e, 0x2ff6_049c, 0x1011_1f06, 0x100f_7dae, 0x100f_77e0,
+            0x1017_fea0, 0x100d_3a2c, 0x1002_9e00, 0x100b_2bb8, 0x1008_471a,
+            0x1019_83f8, 0x100e_ddcc, 0x1006_863c, 0x100c_dd04, 0x100c_9fd2,
+            0x1013_b920, 0x100b_0ccc,
         ]);
         let mut hooks = std::collections::BTreeSet::new();
         for opt in [

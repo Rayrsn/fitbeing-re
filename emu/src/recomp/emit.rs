@@ -902,11 +902,15 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
         }
         InsnKind::Mrs { rd, spec } => {
             match spec {
-                0x10 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.primask;"); }
-                0x11 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.basepri;"); }
-                0x14 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.control;"); }
+                0x00 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = (cpu.n << 31) | (cpu.z << 30) | (cpu.c << 29) | (cpu.v << 28);"); }
+                0x03 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = (cpu.n << 31) | (cpu.z << 30) | (cpu.c << 29) | (cpu.v << 28) | (1 << 24);"); }
+                0x05 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = 0;"); } // IPSR = 0 in thread mode (AotEngine never runs inside an IRQ handler)
                 0x08 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.msp;"); }
                 0x09 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.psp;"); }
+                0x10 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.primask;"); }
+                0x11 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.basepri;"); }
+                0x13 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = 0;"); } // FAULTMASK
+                0x14 => { let _ = writeln!(out, "{pfx}cpu.r[{rd}] = cpu.control;"); }
                 _ => { let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;"); }
             }
         }
@@ -914,6 +918,7 @@ fn emit_insn(out: &mut String, insn: &Insn, next: u32, steps_so_far: u64, in_it:
             match spec {
                 0x10 => { let _ = writeln!(out, "{pfx}cpu.primask = cpu.r[{rn}] & 1;"); }
                 0x11 => { let _ = writeln!(out, "{pfx}cpu.basepri = cpu.r[{rn}] & 0xff;"); }
+                0x12 => { let _ = writeln!(out, "{pfx}let _bv = cpu.r[{rn}] & 0xff; if _bv != 0 && (cpu.basepri == 0 || _bv < cpu.basepri) {{ cpu.basepri = _bv; }}"); } // BASEPRI_MAX
                 0x14 => { let _ = writeln!(out, "{pfx}cpu.control = cpu.r[{rn}] & 7;"); }
                 _ => { let _ = writeln!(out, "{pfx}cpu.steps += {steps_so_far}; cpu.r[15] = 0x{pc:08x}; cpu.exit_reason = EXIT_UNLIFTED_PC; return EXIT_UNLIFTED_PC;"); }
             }
