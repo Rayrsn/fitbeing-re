@@ -4,7 +4,7 @@ screenshot 01_watchface.png
 swipe 233 35 233 410 12
 wait_ms 1500
 screenshot 02_notif_open.png
-swipe 233 340 233 120 12
+swipe 233 180 233 340 10
 wait_ms 1000
 screenshot 03_notif_scroll.png
 quit

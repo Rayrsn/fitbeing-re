@@ -1,6 +1,67 @@
 use super::read_u32_le;
 use unicorn_engine::{RegisterARM, Unicorn};
 
+/// `0x0000_70cc`: `sw_transform_area_get_bound(out_x1, out_y1, out_x2, out_y2, x1, y1, x2, y2, pivot_x, pivot_y, angle_decideg, zoom_x, zoom_y, shift)`
+///
+/// Computes the axis-aligned bounding box of a rectangle scaled by `(zoom_x, zoom_y) / (1 << shift)`
+/// and rotated by `angle_decideg / 10` degrees around `(pivot_x, pivot_y)`.
+pub(super) fn sw_transform_area_get_bound(
+    uc: &mut Unicorn<()>,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    r3: u32,
+) {
+    let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+    let x1 = read_u32_le(uc, sp) as i32;
+    let y1 = read_u32_le(uc, sp + 4) as i32;
+    let x2 = read_u32_le(uc, sp + 8) as i32;
+    let y2 = read_u32_le(uc, sp + 12) as i32;
+    let pivot_x = read_u32_le(uc, sp + 16) as i32;
+    let pivot_y = read_u32_le(uc, sp + 20) as i32;
+    let angle_decideg = read_u32_le(uc, sp + 24) as i32;
+    let zoom_x = read_u32_le(uc, sp + 28) as i32;
+    let zoom_y = read_u32_le(uc, sp + 32) as i32;
+    let shift = read_u32_le(uc, sp + 36).min(16);
+
+    let scale = (1u32 << shift) as f64;
+    let zx = (zoom_x as f64) / scale;
+    let zy = (zoom_y as f64) / scale;
+    let rad = (angle_decideg as f64) * std::f64::consts::PI / 1800.0;
+    let (sin_a, cos_a) = rad.sin_cos();
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(cx, cy) in &[(x1, y1), (x2, y1), (x1, y2), (x2, y2)] {
+        let dx = (cx - pivot_x) as f64 * zx;
+        let dy = (cy - pivot_y) as f64 * zy;
+        let tx = dx * cos_a - dy * sin_a + pivot_x as f64;
+        let ty = dx * sin_a + dy * cos_a + pivot_y as f64;
+        min_x = min_x.min(tx);
+        max_x = max_x.max(tx);
+        min_y = min_y.min(ty);
+        max_y = max_y.max(ty);
+    }
+    let ox1 = (min_x.floor() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let oy1 = (min_y.floor() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let ox2 = (max_x.ceil() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let oy2 = (max_y.ceil() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    if r0 != 0 {
+        let _ = uc.mem_write(r0 as u64, &ox1.to_le_bytes());
+    }
+    if r1 != 0 {
+        let _ = uc.mem_write(r1 as u64, &oy1.to_le_bytes());
+    }
+    if r2 != 0 {
+        let _ = uc.mem_write(r2 as u64, &ox2.to_le_bytes());
+    }
+    if r3 != 0 {
+        let _ = uc.mem_write(r3 as u64, &oy2.to_le_bytes());
+    }
+}
+
 /// `0x0000_70b8`: `sw_blend_argb8888_over_rgb565(dst, src, dst_stride, src_stride, w, h)`
 pub(super) fn sw_blend_argb8888_over_rgb565(
     uc: &mut Unicorn<()>,

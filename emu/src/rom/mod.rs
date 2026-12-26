@@ -447,6 +447,10 @@ pub fn handle_rom_stub(uc: &mut Unicorn<()>, stub_addr: u64) -> Option<String> {
             gfx::sw_rotate_matrix_init(uc, r2, r3);
             None
         }
+        0x0000_70cc => {
+            gfx::sw_transform_area_get_bound(uc, r0, r1, r2, r3);
+            None
+        }
         0x0000_70ec => {
             gfx::sw_blend_argb8888_transform_over_rgb565(uc, r0, r1, r2, r3);
             None

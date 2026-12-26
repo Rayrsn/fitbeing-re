@@ -1026,6 +1026,8 @@ use super::*;
         }
         s.inject_touch_and_pump(233, 400, false);
         run_ms(&mut s, 500);
+        assert_eq!(s.topmost_view_id(), Some(67), "expected view 67 notifications topmost");
+        assert!(!s.tick_watchface(1000), "tick_watchface must skip on notifications view 67");
 
         // Drag notification list down and back up (triggers 429px/439px DE PATH_FILL 0x4006_c400).
         s.inject_touch_and_pump(233, 180, false);
@@ -1147,9 +1149,23 @@ use super::*;
             app_diff > 10_000,
             "expected crown scroll to move apps_waterfall_view, got {app_diff} changed px"
         );
+        // Verify ROM 0x0000_70cc (sw_transform_area_get_bound) preserves scaled squircle icons.
+        let app_green = app_after
+            .chunks_exact(4)
+            .filter(|p| p[1] > 140 && p[0] < 120 && p[2] < 120)
+            .count();
+        assert!(
+            app_green > 8_000,
+            "expected scaled squircle icons to remain rendered after scrolling apps_view, got {app_green} green px"
+        );
+        // Verify tick_watchface() skips cleanly when a non-59 view is topmost.
+        assert_eq!(s.topmost_view_id(), Some(134));
+        assert!(!s.tick_watchface(1000), "tick_watchface must skip on apps_view");
         // 2. Crown scroll inside sport_list_view (0x58).
         assert!(s.press_side_button(), "open sport_list_view");
         run_ms(&mut s, 800);
+        assert_eq!(s.topmost_view_id(), Some(88));
+        assert!(!s.tick_watchface(1000), "tick_watchface must skip on sport_list_view");
         let sport_before = s.read_framebuffer_rgba(466, 466).expect("sport list before");
         for _ in 0..3 {
             assert!(s.inject_crown_and_pump(12, true));

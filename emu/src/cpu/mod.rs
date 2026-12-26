@@ -1012,6 +1012,37 @@ impl EmulatorSession {
 
     /// Invokes unmodified `plate_dial_tick(ctx, delta_ms)` (`0x100d_9188` on v1.0.6) and pumps
     /// LVGL so the watchface hands, weekday needle, and sub-dials tick live against the host RTC.
+    /// Returns the `view_id` (from `ui_view_entry_t + 0x10` in flash) of the topmost focused
+    /// full-screen view covering `(0, 0)-(465, 465)`, e.g. `59` (watchface), `67` (notifications),
+    /// `134` (`apps_view`), `55` (activity), `51` (suggestions).
+    pub fn topmost_view_id(&self) -> Option<u16> {
+        let mut best: Option<(u8, u16)> = None;
+        let mut entry = [0u8; 0x24];
+        let mut id_b = [0u8; 2];
+        for &(surf, _) in &self.mmio.borrow().view_surfaces {
+            if surf >= 0x40 && self.uc.mem_read(surf - 0x40, &mut entry).is_ok() {
+                let ep = u32::from_le_bytes([entry[0x14], entry[0x15], entry[0x16], entry[0x17]]);
+                if !(0x1000_0000..0x1020_0000).contains(&ep) {
+                    continue;
+                }
+                let x1 = i16::from_le_bytes([entry[0x18], entry[0x19]]);
+                let y1 = i16::from_le_bytes([entry[0x1a], entry[0x1b]]);
+                let x2 = i16::from_le_bytes([entry[0x1c], entry[0x1d]]);
+                let y2 = i16::from_le_bytes([entry[0x1e], entry[0x1f]]);
+                if x1 == 0 && y1 == 0 && x2 == 465 && y2 == 465 {
+                    let focus = entry[0x22];
+                    if self.uc.mem_read(ep as u64 + 0x10, &mut id_b).is_ok() {
+                        let vid = u16::from_le_bytes(id_b);
+                        if best.map(|(bf, _)| focus >= bf).unwrap_or(true) {
+                            best = Some((focus, vid));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, vid)| vid)
+    }
+
     pub fn tick_watchface(&mut self, delta_ms: u32) -> bool {
         let Some(tick_fn) = self.hook_state.borrow().profile.plate_dial_tick_addr else {
             return false;
@@ -1019,8 +1050,13 @@ impl EmulatorSession {
         let Some(ctx) = self.mmio.borrow().plate_dial_ctx else {
             return false;
         };
-        // Only tick when watchface view 59 is active in view_cache (if carousel is initialized).
-        if let Some((idx, ids)) = self.carousel_state() {
+        // Only tick when watchface view 59 is actually topmost (skips off-screen notifications,
+        // menus, and non-59 carousel neighbors — preventing 250-780ms stalls!).
+        if let Some(top_vid) = self.topmost_view_id() {
+            if top_vid != 59 {
+                return false;
+            }
+        } else if let Some((idx, ids)) = self.carousel_state() {
             if ids.get(idx).copied() != Some(59) {
                 return false;
             }
