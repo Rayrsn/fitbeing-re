@@ -365,6 +365,8 @@ pub struct EmulatorSession {
     bt_engine: Rc<RefCell<BtEngine>>,
     /// Host-backed SRAM/PSRAM kept alive strictly longer than `uc` (dropped after `uc`).
     _shared_bus: SharedBus,
+    aot_engine: Option<crate::recomp::runtime::AotEngine>,
+    aot_cpu: crate::recomp::cpu::CpuState,
     last_logged_mmio: usize,
 }
 
@@ -439,6 +441,26 @@ impl EmulatorSession {
             reset, ota.vectors.initial_sp
         ));
 
+        let (nor_ptr, nor_len) = shared_bus
+            .nor_ro
+            .as_ref()
+            .map(|n| (n.as_ptr(), n.len()))
+            .unwrap_or((std::ptr::null(), 0));
+        let aot_cpu = crate::recomp::cpu::CpuState {
+            r: [0; 16],
+            n: 0, z: 0, c: 0, v: 0,
+            primask: 0, basepri: 0, control: 0,
+            msp: 0, psp: 0,
+            it_state: 0,
+            steps: 0, budget: 0,
+            exit_reason: 0, fault_addr: 0,
+            sram: shared_bus.sram.as_mut_ptr(),
+            psram: shared_bus.psram.as_mut_ptr(),
+            flash: shared_bus.flash_ro.as_ptr(),
+            flash_len: shared_bus.flash_ro.len(),
+            nor: nor_ptr,
+            nor_len,
+        };
         Ok(Self {
             ota,
             flash,
@@ -459,8 +481,60 @@ impl EmulatorSession {
             gpu_engine,
             bt_engine,
             _shared_bus: shared_bus,
+            aot_engine: None,
+            aot_cpu,
             last_logged_mmio: 0,
         })
+    }
+
+    /// Builds (or loads cached) pure-Rust AOT module covering the signature-resolved UI runtime
+    /// entry points, keeping all hooked PCs delegated to Unicorn for exact parity.
+    pub(crate) fn enable_aot_for_profile(&mut self) -> Option<(usize, usize)> {
+        let p = self.hook_state.borrow().profile;
+        let mut entries = Vec::new();
+        for opt in [
+            p.lvgl_task_handler_addr,
+            p.ui_vsync_cb_addr,
+            p.go_home_addr,
+            p.open_app_list_addr,
+            p.open_workouts_addr,
+            p.lv_obj_get_style_prop_addr,
+        ] {
+            if let Some(a) = opt {
+                entries.push(a as u32);
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let mut hooks = std::collections::BTreeSet::new();
+        for opt in [
+            p.sw_lz4_addr,
+            p.sw_memcpy_addr,
+            p.k_thread_priority_set_addr,
+            p.gui_thread_check_addr,
+            p.ble_is_connected_addr,
+            p.bind_is_bound_call,
+            p.surface_get_draw_buf_hook,
+            p.plate_dial_ctx_hook,
+            p.res_file_check_ret,
+        ] {
+            if let Some(a) = opt {
+                hooks.insert((a & !1) as u32);
+            }
+        }
+        let engine = crate::recomp::runtime::AotEngine::build_cached(
+            &self._shared_bus.flash_ro,
+            FLASH_BASE as u32,
+            (FLASH_BASE + 0x001c_0000) as u32,
+            &entries,
+            &hooks,
+            RETURN_SENTINEL as u32,
+            "v106_ui",
+        )?;
+        let stats = (engine.lifted_funcs, engine.lifted_insns);
+        self.aot_engine = Some(engine);
+        Some(stats)
     }
 
     fn update_boot_stage(&mut self, line: &str) {
@@ -860,12 +934,115 @@ impl EmulatorSession {
         let mut total_budget = 120_000_000usize;
         let mut exc_iters = 0usize;
         let mut ok = false;
+        let aot_hooks: [Option<u64>; 9] = {
+            let p = self.hook_state.borrow().profile;
+            [
+                p.sw_lz4_addr,
+                p.sw_memcpy_addr,
+                p.k_thread_priority_set_addr,
+                p.gui_thread_check_addr,
+                p.ble_is_connected_addr,
+                p.bind_is_bound_call,
+                p.surface_get_draw_buf_hook,
+                p.plate_dial_ctx_hook,
+                p.res_file_check_ret,
+            ]
+        };
+        let is_hook_pc = |addr: u64| -> bool {
+            let a = addr & !1;
+            aot_hooks.iter().any(|h| *h == Some(a))
+        };
+        let prof_aot = std::env::var_os("KRONO_AOT_PROF").is_some();
+        let mut aot_steps = 0usize;
+        let mut uni_steps = 0usize;
+        let mut aot_us = 0u128;
+        let mut uni_us = 0u128;
+        let mut aot_calls = 0usize;
+        let mut uni_calls = 0usize;
+        let mut exit_pcs: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let s_before = self.hook_state.borrow().total_steps;
         while total_budget > 0 && exc_iters < 40_000 {
+            if let Some(ref aot) = self.aot_engine {
+                if !self.hook_state.borrow().in_handler
+                    && !self.mmio.borrow().any_irq_pending()
+                    && !self
+                        .bt_engine
+                        .borrow()
+                        .irq_pending
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let slice = total_budget.min(100_000) as u64;
+                    let _ta = std::time::Instant::now();
+                    let (rc, ran) = aot.run_from_uc(&mut self.uc, &mut self.aot_cpu, cur_pc, slice);
+                    aot_us += _ta.elapsed().as_micros();
+                    aot_calls += 1;
+                    if ran > 0 {
+                        let ran_u = ran as usize;
+                        aot_steps += ran_u;
+                        total_budget = total_budget.saturating_sub(ran_u);
+                        {
+                            let mut st = self.hook_state.borrow_mut();
+                            st.burst_steps += ran_u;
+                            st.total_steps += ran_u;
+                        }
+                        cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(RETURN_SENTINEL);
+                        if rc == crate::recomp::cpu::EXIT_RETURN
+                            || (cur_pc & !1) == (RETURN_SENTINEL & !1)
+                        {
+                            ok = true;
+                            break;
+                        }
+                        if rc == crate::recomp::cpu::EXIT_BUDGET {
+                            continue;
+                        }
+                        if prof_aot && rc == crate::recomp::cpu::EXIT_UNLIFTED_PC && !is_hook_pc(cur_pc) {
+                            *exit_pcs.entry(cur_pc & !1).or_insert(0) += 1;
+                        }
+                        if rc == crate::recomp::cpu::EXIT_MMIO
+                            || (rc == crate::recomp::cpu::EXIT_UNLIFTED_PC && is_hook_pc(cur_pc))
+                        {
+                            let res = self.uc.emu_start(cur_pc | 1, RETURN_SENTINEL, 0, 1);
+                            if res.is_err() {
+                                self.hook_state.borrow_mut().stop_reason = Some(format!(
+                                    "AOT MMIO/fault @ pc=0x{cur_pc:08x} addr=0x{:08x}: {res:?}",
+                                    self.aot_cpu.fault_addr
+                                ));
+                                break;
+                            }
+                            cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(RETURN_SENTINEL);
+                            if (cur_pc & !1) == (RETURN_SENTINEL & !1) {
+                                ok = true;
+                                break;
+                            }
+                            continue;
+                        }
+                    } else if prof_aot && rc == crate::recomp::cpu::EXIT_UNLIFTED_PC && !is_hook_pc(cur_pc) {
+                        *exit_pcs.entry(cur_pc & !1).or_insert(0) += 1;
+                    }
+                }
+            }
+            let u0 = self.hook_state.borrow().total_steps;
+            let _tu = std::time::Instant::now();
+            // On hybrid AOT runs, bound Unicorn fallback bursts to 4_000 insns when executing
+            // outside lifted code so execution bounces back into native Rust AOT at the next
+            // lifted branch/return without paying per-64-insn emu_start restart overhead.
+            let uni_limit = if self.aot_engine.is_some() {
+                total_budget.min(4_000)
+            } else {
+                total_budget
+            };
             // timeout=0 avoids Unicorn's per-call pthread_create/join watchdog thread;
             // bounded instead by `total_budget` (instruction count) and `exc_iters`.
             let _ = self
                 .uc
-                .emu_start(cur_pc | 1, RETURN_SENTINEL, 0, total_budget);
+                .emu_start(cur_pc | 1, RETURN_SENTINEL, 0, uni_limit);
+            uni_us += _tu.elapsed().as_micros();
+            uni_calls += 1;
+            let uni_ran = self.hook_state.borrow().total_steps.saturating_sub(u0);
+            uni_steps += uni_ran;
+            if self.aot_engine.is_some() {
+                total_budget = total_budget.saturating_sub(uni_ran.max(1));
+            }
             cur_pc = self.uc.reg_read(RegisterARM::PC).unwrap_or(RETURN_SENTINEL);
             if (cur_pc & !1) == (RETURN_SENTINEL & !1) {
                 ok = true;
@@ -922,12 +1099,28 @@ impl EmulatorSession {
                     continue;
                 }
             }
-            total_budget = total_budget.saturating_sub(50_000);
+            if self.aot_engine.is_none() {
+                total_budget = total_budget.saturating_sub(50_000);
+            }
             if self.hook_state.borrow().burst_steps >= 119_500_000 {
                 break;
             }
         }
         let ret = self.uc.reg_read(RegisterARM::R0).unwrap_or(0) as u32;
+        if prof_aot && (aot_steps > 0 || uni_steps > 50_000) {
+            let mut top: Vec<_> = exit_pcs.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            top.truncate(12);
+            let _ = s_before;
+            eprintln!(
+                "[AOT-PROF] fn=0x{fn_addr:08x} ok={ok} aot={aot_steps} ({:.1}ms/{aot_calls}c) uni={uni_steps} ({:.1}ms/{uni_calls}c) ({:.1}% native) stop={:?} top_exits={:?}",
+                aot_us as f64 / 1000.0,
+                uni_us as f64 / 1000.0,
+                if aot_steps + uni_steps > 0 { aot_steps as f64 / (aot_steps + uni_steps) as f64 * 100.0 } else { 0.0 },
+                self.hook_state.borrow().stop_reason,
+                top.iter().map(|(k, v)| format!("0x{k:08x}:{v}")).collect::<Vec<_>>()
+            );
+        }
         {
             let mut st = self.hook_state.borrow_mut();
             st.burst_steps = old_steps;

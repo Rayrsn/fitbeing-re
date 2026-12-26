@@ -2,6 +2,7 @@ mod cpu;
 mod flash;
 mod mmio;
 mod ota;
+mod recomp;
 mod rom;
 mod ui;
 mod watch_os;

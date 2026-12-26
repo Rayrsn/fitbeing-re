@@ -1294,6 +1294,145 @@ use super::*;
     }
 
     #[test]
+    fn aot_hybrid_runs_real_watch_apps_and_go_home() {
+        let ota_path = Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
+        );
+        let nor_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../captures/part_10_res_a.bin"));
+        if !ota_path.exists() || !nor_path.exists() {
+            return;
+        }
+        let ota = OtaImage::from_file(ota_path).expect("load stock v1.0.6 ota");
+        let mut s = EmulatorSession::new(ota).expect("create EmulatorSession");
+        s.set_skip_oobe(true);
+        for _ in 0..2_000 {
+            if s.fb_info().1 >= 8 || s.total_steps >= 200_000_000 {
+                break;
+            }
+            s.step_n(250_000).expect("step");
+        }
+        let run_ms = |s: &mut EmulatorSession, ms: usize| {
+            let start = s.idle_wfi_hits;
+            let mut last = start;
+            for _ in 0..(ms * 10 + 500) {
+                if s.idle_wfi_hits >= start + ms || s.stop_reason.is_some() {
+                    break;
+                }
+                let _ = s.step_n(200_000);
+                if s.idle_wfi_hits >= last + 16 {
+                    last = s.idle_wfi_hits;
+                    let _ = s.tick_ui_vsync();
+                    let _ = s.pump_lvgl_task_handler();
+                }
+            }
+        };
+        run_ms(&mut s, 600);
+        assert!(s.press_crown_button(true), "open apps_view");
+        run_ms(&mut s, 800);
+
+        let t_off = std::time::Instant::now();
+        s.hook_state.borrow_mut().pc_hits.clear();
+        assert!(s.inject_crown_and_pump(12, true));
+        let dt_off = t_off.elapsed().as_secs_f64() * 1000.0;
+        let fb_off = s.read_framebuffer_rgba(466, 466).expect("fb_off");
+        let mut apps_pcs: Vec<(u32, usize)> = s
+            .hook_state
+            .borrow()
+            .pc_hits
+            .iter()
+            .filter(|(&pc, _)| (0x1000_0200..0x101c_0000).contains(&pc))
+            .map(|(&pc, tr)| (pc as u32, tr.streak))
+            .collect();
+        apps_pcs.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!(
+            "[AOT-TRACE] apps_scroll unique_flash_pcs={} top={:?}",
+            apps_pcs.len(),
+            apps_pcs.iter().take(10).map(|(p, c)| format!("0x{p:08x}:{c}")).collect::<Vec<_>>()
+        );
+
+        // 2. Trace real Flash basic-block PCs executed during apps_view scroll + go_home.
+        let mut entries: Vec<u32> = apps_pcs.iter().map(|(p, _)| *p).collect();
+        entries.extend([
+            0x1008_1030, // lvgl_task_handler
+            0x1007_da10, // ui_vsync_cb
+            0x100f_4510, // go_home
+            0x100d_2100, // open_app_list
+            0x100e_0f48, // open_workouts
+            0x1001_1d64, // lvgl_encoder_read_cb
+            0x1011_7908, // go_home indirect target
+            0x1005_9f4c, // common callback
+        ]);
+        let mut hooks = std::collections::BTreeSet::new();
+        {
+            let p = s.hook_state.borrow().profile;
+            for opt in [
+                p.sw_lz4_addr,
+                p.sw_memcpy_addr,
+                p.k_thread_priority_set_addr,
+                p.gui_thread_check_addr,
+                p.ble_is_connected_addr,
+                p.bind_is_bound_call,
+                p.surface_get_draw_buf_hook,
+                p.plate_dial_ctx_hook,
+                p.res_file_check_ret,
+            ] {
+                if let Some(a) = opt {
+                    hooks.insert((a & !1) as u32);
+                }
+            }
+        }
+        // Use the already-compiled `libkrono_aot_v106_traced_v2_242aaf9b.so` if present for instant runs.
+        // Set `KRONO_BUILD_AOT=1` on a fresh machine to compile the 2,575-function module.
+        let t_build = std::time::Instant::now();
+        let cached_so = Path::new("/tmp/opencode/libkrono_aot_v106_traced_v2_242aaf9b.so");
+        let aot = if cached_so.exists() {
+            crate::recomp::runtime::AotEngine::load_so(cached_so)
+                .expect("load cached v2 AOT engine")
+        } else if std::env::var_os("KRONO_BUILD_AOT").is_some() {
+            crate::recomp::runtime::AotEngine::build_cached(
+                &s._shared_bus.flash_ro,
+                FLASH_BASE as u32,
+                (FLASH_BASE + 0x001c_0000) as u32,
+                &entries,
+                &hooks,
+                super::RETURN_SENTINEL as u32,
+                "v106_traced_v2",
+            )
+            .expect("build traced AOT engine")
+        } else {
+            return;
+        };
+        let (funcs, insns) = (aot.lifted_funcs, aot.lifted_insns);
+        s.aot_engine = Some(aot);
+        let dt_build = t_build.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[AOT-LIVE] loaded TRACED {funcs} funcs / {insns} insns in {dt_build:.0}ms");
+
+        let t_on = std::time::Instant::now();
+        assert!(s.inject_crown_and_pump(12, true));
+        let dt_on = t_on.elapsed().as_secs_f64() * 1000.0;
+        let fb_on = s.read_framebuffer_rgba(466, 466).expect("fb_on");
+        let green_on = fb_on
+            .chunks_exact(4)
+            .filter(|p| p[1] > 140 && p[0] < 120 && p[2] < 120)
+            .count();
+        let diff = fb_off
+            .chunks_exact(4)
+            .zip(fb_on.chunks_exact(4))
+            .filter(|(p, q)| (p[0] as i32 - q[0] as i32).abs() + (p[1] as i32 - q[1] as i32).abs() + (p[2] as i32 - q[2] as i32).abs() > 30)
+            .count();
+        eprintln!("[AOT-LIVE] apps_scroll OFF={dt_off:.1}ms | ON={dt_on:.1}ms | diff={diff} green_on={green_on}");
+        assert!(green_on > 5_000, "AOT corrupted apps_view icons (green_on={green_on})");
+        assert!(diff > 5_000, "AOT scroll didn't advance apps_view (diff={diff})");
+
+        let t_home = std::time::Instant::now();
+        assert!(s.press_crown_button(false), "go_home via AOT");
+        let dt_home = t_home.elapsed().as_secs_f64() * 1000.0;
+        let top_vid = s.topmost_view_id();
+        eprintln!("[AOT-LIVE] go_home ON={dt_home:.1}ms top_vid={top_vid:?}");
+        assert_eq!(top_vid, Some(59), "expected view 59 after AOT go_home");
+    }
+
+    #[test]
     fn real_firmware_crown_opens_apps_waterfall_view() {
         let ota_path = Path::new(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../input/firmware/v1.0.6/cps02_bymm01_v1.0.6_2025102410.ota"),
