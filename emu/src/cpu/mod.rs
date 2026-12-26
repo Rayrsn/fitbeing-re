@@ -6,6 +6,7 @@ mod hooks;
 mod profile;
 mod recomp;
 mod runner;
+mod vglite;
 
 pub use runner::{print_report, run_boot_with_nor_and_gdb, run_function};
 #[cfg(test)]
@@ -121,6 +122,7 @@ struct AotHostCtx {
     mmio: *const Rc<RefCell<MmioState>>,
     gpu: *const Rc<RefCell<GpuEngine>>,
     bt: *const Rc<RefCell<BtEngine>>,
+    bus: *const SharedBus,
 }
 
 extern "C" fn aot_mmio_read(
@@ -158,7 +160,7 @@ extern "C" fn aot_mmio_write(
     }
     let host = unsafe { &*(ctx as *const AotHostCtx) };
     unsafe {
-        dispatch_mmio_write(&*host.mmio, &*host.gpu, &*host.bt, pc as u64, a, size, val as u64);
+        dispatch_mmio_write(&*host.mmio, &*host.gpu, &*host.bt, &*host.bus, pc as u64, a, size, val as u64);
         1
     }
 }
@@ -169,6 +171,7 @@ fn dispatch_mmio_write(
     mmio: &Rc<RefCell<MmioState>>,
     gpu: &Rc<RefCell<GpuEngine>>,
     bt: &Rc<RefCell<BtEngine>>,
+    bus: &SharedBus,
     pc: u64,
     addr: u64,
     size: usize,
@@ -277,6 +280,16 @@ fn dispatch_mmio_write(
         mm.btc_irq_pending = false;
         bt.borrow().send(BtCmd::ResetReleased);
     }
+    if let Some((cmd_addr, qwords)) = mm.vglite_cmd_trigger.take() {
+        if let Some(sum) = vglite::inspect_vglite_submission(bus, cmd_addr, qwords) {
+            if mm.auto_events.len() < 64 {
+                mm.auto_events.push(format!(
+                    "[VGLITE] cmdbuf @ 0x{cmd_addr:08x} ({qwords} qw): cmds={} states={} draws={} events={} ended={}",
+                    sum.cmds, sum.states, sum.draws, sum.events, sum.ended
+                ));
+            }
+        }
+    }
 }
 
 /// Executes a single MMIO load/store directly against `MmioState` from pure-Rust AOT state
@@ -342,7 +355,7 @@ fn try_emulate_mmio_insn(
                 return false;
             }
             let val = cpu.r[rt as usize] as u64;
-            dispatch_mmio_write(mmio, gpu, bt, pc as u64, addr, size_bytes(size), val);
+            dispatch_mmio_write(mmio, gpu, bt, bus, pc as u64, addr, size_bytes(size), val);
             if wback {
                 cpu.r[rn as usize] = off;
             }
@@ -367,7 +380,7 @@ fn try_emulate_mmio_insn(
                 return false;
             }
             let val = cpu.r[rt as usize] as u64;
-            dispatch_mmio_write(mmio, gpu, bt, pc as u64, addr, size_bytes(size), val);
+            dispatch_mmio_write(mmio, gpu, bt, bus, pc as u64, addr, size_bytes(size), val);
             cpu.r[15] = pc.wrapping_add(insn.len as u32);
             cpu.steps += 1;
             true
@@ -478,6 +491,7 @@ pub(in crate::cpu) fn setup_unicorn_with_nor(
     let m_w = Rc::clone(&mmio);
     let g_w = Rc::clone(&gpu_engine);
     let b_w = Rc::clone(&bt_engine);
+    let bus_w = shared_bus.clone();
     uc.mmio_map(
         MMIO_BASE,
         MMIO_SIZE,
@@ -487,7 +501,7 @@ pub(in crate::cpu) fn setup_unicorn_with_nor(
         }),
         Some(move |uc: &mut Unicorn<()>, offset: u64, size: usize, value: u64| {
             let pc = uc.reg_read(RegisterARM::PC).unwrap_or(0);
-            dispatch_mmio_write(&m_w, &g_w, &b_w, pc, MMIO_BASE + offset, size, value);
+            dispatch_mmio_write(&m_w, &g_w, &b_w, &bus_w, pc, MMIO_BASE + offset, size, value);
         }),
     )
     .map_err(|e| anyhow!("mmio_map Actions MMIO failed: {e:?}"))?;
@@ -1256,6 +1270,7 @@ impl EmulatorSession {
                         mmio: &self.mmio,
                         gpu: &self.gpu_engine,
                         bt: &self.bt_engine,
+                        bus: &self._shared_bus,
                     };
                     self.aot_cpu.host_ctx = &mut host_ctx as *mut AotHostCtx as *mut std::ffi::c_void;
                     aot.sync_from_uc(&self.uc, &mut self.aot_cpu, cur_pc);

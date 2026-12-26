@@ -1,0 +1,143 @@
+//! Minimal Vivante VGLite 64-bit command-buffer parser & telemetry tracker.
+//!
+//! Consumes `(cmd_addr, qword_count)` submissions captured from `VG_CMD_BUFFER_ADDR`
+//! (`0x4007_0500`) and `VG_CMD_BUFFER_CTRL` (`0x4007_0504`) over `SharedBus`.
+
+#![allow(dead_code)]
+
+use super::bus::SharedBus;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum VgCmd {
+    /// `0x00` — end of command buffer (stops GPU)
+    End,
+    /// `0x01` — load `count` consecutive 32-bit state registers starting at `addr`
+    State { addr: u16, count: u16 },
+    /// `0x02` — stall / sync
+    Stall { from: u8, to: u8 },
+    /// `0x03` — return from nested command buffer call
+    Return,
+    /// `0x05` — draw / blit primitive
+    Draw { count: u32 },
+    /// `0x06` — call nested command buffer
+    Call { target: u32, qwords: u16 },
+    /// `0x07` — wait / semaphore
+    Wait { raw_hi: u32 },
+    /// `0x08` — event / interrupt trigger
+    Event { event_id: u8 },
+    /// Unrecognized opcode word pair
+    Unknown { opcode: u8, w0: u32, w1: u32 },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct VgCmdSummary {
+    pub cmds: usize,
+    pub states: usize,
+    pub draws: usize,
+    pub events: usize,
+    pub ended: bool,
+    pub parsed: Vec<VgCmd>,
+}
+
+/// Parses up to `qwords` 64-bit Vivante VGLite command pairs from `buf`.
+pub(super) fn parse_vglite_cmdbuf(buf: &[u8], qwords: usize) -> VgCmdSummary {
+    let mut sum = VgCmdSummary::default();
+    let max_qw = qwords.min(buf.len() / 8).min(4096);
+    let mut i = 0usize;
+    while i < max_qw {
+        let off = i * 8;
+        let w0 = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
+        // Vivante VG_LITE top nibble encodes command type in bits [31:27] (5-bit op) or [31:28].
+        let op = ((w0 >> 27) & 0x1f) as u8;
+        sum.cmds += 1;
+        let cmd = match op {
+            0x00 => {
+                sum.ended = true;
+                VgCmd::End
+            }
+            0x01 => {
+                let count = ((w0 >> 16) & 0x03ff).max(1) as u16;
+                let addr = (w0 & 0xffff) as u16;
+                sum.states += count as usize;
+                // Skip extra payload qwords belonging to LOAD_STATE.
+                let skip = (count as usize).saturating_sub(1) / 2;
+                i += skip;
+                VgCmd::State { addr, count }
+            }
+            0x02 => VgCmd::Stall {
+                from: (w1 & 0x1f) as u8,
+                to: ((w1 >> 8) & 0x1f) as u8,
+            },
+            0x03 => VgCmd::Return,
+            0x05 => {
+                sum.draws += 1;
+                VgCmd::Draw { count: w0 & 0x07ff_ffff }
+            }
+            0x06 => VgCmd::Call {
+                target: w1,
+                qwords: (w0 & 0xffff) as u16,
+            },
+            0x07 => VgCmd::Wait { raw_hi: w1 },
+            0x08 => {
+                sum.events += 1;
+                VgCmd::Event { event_id: (w1 & 0x1f) as u8 }
+            }
+            _ => VgCmd::Unknown { opcode: op, w0, w1 },
+        };
+        if sum.parsed.len() < 32 {
+            sum.parsed.push(cmd);
+        }
+        if sum.ended {
+            break;
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// Reads and parses a VGLite command buffer directly from `SharedBus`.
+pub(super) fn inspect_vglite_submission(bus: &SharedBus, cmd_addr: u32, qwords: u32) -> Option<VgCmdSummary> {
+    let n = (qwords as usize).min(4096);
+    if cmd_addr == 0 || n == 0 {
+        return None;
+    }
+    let raw = bus.mem_read_vec(cmd_addr as u64, n * 8)?;
+    Some(parse_vglite_cmdbuf(&raw, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_state_draw_event_and_end_qwords() {
+        let mut buf = Vec::new();
+        let push_qw = |v: &mut Vec<u8>, w0: u32, w1: u32| {
+            v.extend_from_slice(&w0.to_le_bytes());
+            v.extend_from_slice(&w1.to_le_bytes());
+        };
+        // STATE addr=0x0a10, count=3 (1 inline word + 1 extra qword skipped)
+        push_qw(&mut buf, (0x01 << 27) | (3 << 16) | 0x0a10, 0x1111_1111);
+        push_qw(&mut buf, 0x2222_2222, 0x3333_3333);
+        // DRAW count=4
+        push_qw(&mut buf, (0x05 << 27) | 4, 0);
+        // EVENT id=2
+        push_qw(&mut buf, 0x08 << 27, 2);
+        // END
+        push_qw(&mut buf, 0x00, 0);
+        // Trailing garbage after END must not be parsed
+        push_qw(&mut buf, 0x05 << 27, 0);
+
+        let sum = parse_vglite_cmdbuf(&buf, 6);
+        assert!(sum.ended);
+        assert_eq!(sum.states, 3);
+        assert_eq!(sum.draws, 1);
+        assert_eq!(sum.events, 1);
+        assert_eq!(sum.cmds, 4);
+        assert_eq!(sum.parsed[0], VgCmd::State { addr: 0x0a10, count: 3 });
+        assert_eq!(sum.parsed[1], VgCmd::Draw { count: 4 });
+        assert_eq!(sum.parsed[2], VgCmd::Event { event_id: 2 });
+        assert_eq!(sum.parsed[3], VgCmd::End);
+    }
+}
