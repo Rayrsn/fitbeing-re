@@ -7,6 +7,14 @@ use super::anim::{cos_deg_q12, sin_deg_q12};
 use super::prim::{blend_rgb565, fill_circle_aa, isqrt_u32, rgb565};
 use crate::hal::{FB_HEIGHT, FB_WIDTH};
 
+/// 4×4 ordered Bayer threshold matrix (`0..=15`) for silky RGB565 dithering.
+const BAYER_4X4: [u8; 16] = [
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5,
+];
+
 /// Linearly interpolates between two RGB565 colors (`t` in `0..=255`).
 #[inline(always)]
 pub const fn lerp_rgb565(a: u16, b: u16, t: u8) -> u16 {
@@ -22,6 +30,30 @@ pub const fn lerp_rgb565(a: u16, b: u16, t: u8) -> u16 {
     let g = (ag * inv + bg * tt + 127) / 255;
     let bl = (ab * inv + bb * tt + 127) / 255;
     ((r << 11) | (g << 5) | bl) as u16
+}
+
+/// Ordered 4×4 Bayer-dithered RGB565 interpolation (`t` in `0..=255`) — eliminates
+/// horizontal banding & subtle green/blue tint steps on dark frosted glass gradients.
+#[inline(always)]
+pub fn lerp_rgb565_dither(a: u16, b: u16, t: u8, x: usize, y: usize) -> u16 {
+    let d = BAYER_4X4[((y & 3) << 2) | (x & 3)] as i32; // 0..=15
+    let tt = t as i32;
+    let inv = 255 - tt;
+    // Scale to 8-bit channels first so rounding preserves neutral grays accurately.
+    let ar = (((a >> 11) & 0x1f) as i32) * 255 / 31;
+    let ag = (((a >> 5) & 0x3f) as i32) * 255 / 63;
+    let ab = ((a & 0x1f) as i32) * 255 / 31;
+    let br = (((b >> 11) & 0x1f) as i32) * 255 / 31;
+    let bg = (((b >> 5) & 0x3f) as i32) * 255 / 63;
+    let bb = ((b & 0x1f) as i32) * 255 / 31;
+    let r8 = (ar * inv + br * tt + 127) / 255;
+    let g8 = (ag * inv + bg * tt + 127) / 255;
+    let b8 = (ab * inv + bb * tt + 127) / 255;
+    // Quantize to 5-6-5 with Bayer offset centered around 0 (-0.5..+0.5 LSB)
+    let r = ((r8 * 31 + (d - 7) * 16).clamp(0, 31 * 255)) / 255;
+    let g = ((g8 * 63 + (d - 7) * 16).clamp(0, 63 * 255)) / 255;
+    let bl = ((b8 * 31 + (d - 7) * 16).clamp(0, 31 * 255)) / 255;
+    ((r as u16) << 11) | ((g as u16) << 5) | (bl as u16)
 }
 
 /// Dims an RGB565 pixel (`factor` in `0..=255`, `255` = unchanged, `0` = black).
@@ -45,8 +77,8 @@ pub unsafe fn copy_fb_fast(dst: *mut u16, src: *const u16) {
     }
 }
 
-/// Draws a silky OLED radial ambient glow centered at `(cx, cy)` fading smoothly to `edge_col`.
-/// Pre-rendered once per screen into `PSRAM_BG_CACHE_ADDR` so animated frames stay fast.
+/// Draws a silky Bayer-dithered OLED radial ambient glow centered at `(cx, cy)` fading
+/// smoothly to `edge_col` with zero concentric banding (2×2 dithered bake for fast startup).
 pub unsafe fn draw_radial_bg(
     fb: *mut u16,
     cx: i32,
@@ -57,30 +89,33 @@ pub unsafe fn draw_radial_bg(
 ) {
     let mr = max_r.max(1) as u32;
     let mr2 = mr * mr;
-    let cr = ((center_col >> 11) & 0x1f) as i32;
-    let cg = ((center_col >> 5) & 0x3f) as i32;
-    let cb = (center_col & 0x1f) as i32;
-    let er = ((edge_col >> 11) & 0x1f) as i32;
-    let eg = ((edge_col >> 5) & 0x3f) as i32;
-    let eb = (edge_col & 0x1f) as i32;
-    // Use 2×2 coarse stepping for smooth gradient with 4× faster initial bake (~0.5 ms on silicon!)
+    let cr = (((center_col >> 11) & 0x1f) as i32) * 255 / 31;
+    let cg = (((center_col >> 5) & 0x3f) as i32) * 255 / 63;
+    let cb = ((center_col & 0x1f) as i32) * 255 / 31;
+    let er = (((edge_col >> 11) & 0x1f) as i32) * 255 / 31;
+    let eg = (((edge_col >> 5) & 0x3f) as i32) * 255 / 63;
+    let eb = ((edge_col & 0x1f) as i32) * 255 / 31;
     for y in (0..FB_HEIGHT).step_by(2) {
         let dy = y as i32 - cy;
         let dy2 = (dy * dy) as u32;
         let row0 = fb.add(y * FB_WIDTH);
         let row1 = if y + 1 < FB_HEIGHT { fb.add((y + 1) * FB_WIDTH) } else { row0 };
+        let b_row = ((y >> 1) & 3) << 2;
         for x in (0..FB_WIDTH).step_by(2) {
             let dx = x as i32 - cx;
             let d2 = (dx * dx) as u32 + dy2;
             let px = if d2 >= mr2 {
                 edge_col
             } else {
-                // Smooth quadratic falloff: t = (1 - d2/mr2)^2
                 let lin = 255u32 - (d2 * 255) / mr2;
                 let w = ((lin * lin) / 255) as i32;
-                let r = er + (((cr - er) * w) >> 8);
-                let g = eg + (((cg - eg) * w) >> 8);
-                let b = eb + (((cb - eb) * w) >> 8);
+                let d = BAYER_4X4[b_row | ((x >> 1) & 3)] as i32 - 7;
+                let r8 = er + (((cr - er) * w) >> 8);
+                let g8 = eg + (((cg - eg) * w) >> 8);
+                let b8 = eb + (((cb - eb) * w) >> 8);
+                let r = ((r8 * 31 + d * 16).clamp(0, 31 * 255)) / 255;
+                let g = ((g8 * 63 + d * 16).clamp(0, 63 * 255)) / 255;
+                let b = ((b8 * 31 + d * 16).clamp(0, 31 * 255)) / 255;
                 ((r as u16) << 11) | ((g as u16) << 5) | (b as u16)
             };
             let pair = (px as u32) | ((px as u32) << 16);
@@ -124,16 +159,16 @@ pub unsafe fn fill_glass_card(
     for yy in y..y_end {
         let row = fb.add(yy * FB_WIDTH);
         let grad_t = (((yy - y) as u32 * 255) / hm1) as u8;
-        let fill_col = lerp_rgb565(top_col, bot_col, grad_t);
         let is_top_edge = yy == y;
         let is_bot_edge = yy == y + h - 1;
-        // Brighter rim along top edge like light catching curved glass
+        // Smooth vertical specular rim falloff (no abrupt mid-card step!)
+        let rim_y = ((rim_alpha as u32 * (255 - grad_t as u32) * 2) / 3 + (rim_alpha as u32 * 255) / 3) / 255;
         let edge_a = if is_top_edge {
             rim_alpha.saturating_add(24)
         } else if is_bot_edge {
             rim_alpha / 3
         } else {
-            rim_alpha / 2
+            rim_y as u8
         };
 
         let dy = if (yy as i32) < y as i32 + rr {
@@ -147,8 +182,9 @@ pub unsafe fn fill_glass_card(
         if dy == 0 {
             for xx in x..x_end {
                 let p = row.add(xx);
+                let fill_col = lerp_rgb565_dither(top_col, bot_col, grad_t, xx, yy);
                 let col = if xx == x || xx == x + w - 1 {
-                    blend_rgb565(fill_col, white, rim_alpha / 2)
+                    blend_rgb565(fill_col, white, edge_a)
                 } else {
                     fill_col
                 };
@@ -165,6 +201,7 @@ pub unsafe fn fill_glass_card(
             } else {
                 0
             };
+            let fill_col = lerp_rgb565_dither(top_col, bot_col, grad_t, xx, yy);
             if dx == 0 {
                 let col = if is_top_edge || is_bot_edge {
                     blend_rgb565(fill_col, white, edge_a)
@@ -179,8 +216,7 @@ pub unsafe fn fill_glass_card(
                 let d_q8 = isqrt_u32((d2 as u32).saturating_mul(65536));
                 let mut col = fill_col;
                 if rim_alpha > 0 && d_q8 >= rim_in_q8 && d_q8 <= inner_q8 + 96 {
-                    let top_bias = if (yy as i32) < y as i32 + rr { rim_alpha } else { rim_alpha / 3 };
-                    col = blend_rgb565(col, white, top_bias);
+                    col = blend_rgb565(col, white, rim_y as u8);
                 }
                 if d2 <= inner2 {
                     row.add(xx).write_volatile(col);
@@ -228,8 +264,10 @@ pub unsafe fn fill_glass_circle(
         let dy = y - cy;
         let dy2 = (dy * dy) as u64;
         let grad_t = (((dy + r).max(0) as u32 * 255) / span).min(255) as u8;
-        let base_col = lerp_rgb565(top_col, bot_col, grad_t);
-        let top_bias = if dy < 0 { rim_alpha } else { rim_alpha / 3 };
+        // Smooth top-to-bottom specular rim fade (eliminates mid-circle step!)
+        let rim_y = (((rim_alpha as u32 * (255 - grad_t as u32) * 2) / 3)
+            + (rim_alpha as u32 * 255) / 3)
+            / 255;
         let row = fb.add((y as usize) * FB_WIDTH);
         for x in x0..=x1 {
             let dx = x - cx;
@@ -237,9 +275,10 @@ pub unsafe fn fill_glass_circle(
             if d2 > outer2 {
                 continue;
             }
+            let base_col = lerp_rgb565_dither(top_col, bot_col, grad_t, x as usize, y as usize);
             let d_q8 = isqrt_u32((d2 as u32).saturating_mul(65536));
             let col = if rim_alpha > 0 && d_q8 >= rim_in_q8 {
-                blend_rgb565(base_col, white, top_bias)
+                blend_rgb565(base_col, white, rim_y as u8)
             } else {
                 base_col
             };
@@ -477,10 +516,10 @@ pub unsafe fn blit_slide_parallax(
         return;
     }
     let sx_aligned = sx & !1;
-    // Outgoing screen drifts subtly (~45% speed) & dims to ~60% brightness as next covers it
+    // Outgoing screen drifts subtly opposite to incoming (~45% speed) & dims as next covers it
     let progress = ((w - sx.abs()).clamp(0, w) * 255) / w;
     let prev_dim = (255 - ((progress * 120) / 255)).clamp(120, 255) as u8;
-    let prev_shift = (if sx > 0 { (w - sx) * 45 / 100 } else { -(w + sx) * 45 / 100 }) & !1;
+    let prev_shift = (if sx > 0 { -((w - sx) * 45 / 100) } else { (w + sx) * 45 / 100 }) & !1;
 
     for y in 0..FB_HEIGHT {
         let off = y * FB_WIDTH;
