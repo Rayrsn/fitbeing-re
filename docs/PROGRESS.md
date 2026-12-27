@@ -1,6 +1,6 @@
 # `krono-emu` Progress & Remaining Work Report
 
-> **Snapshot:** commit `420fe4f` · **Date:** 2026-12-27 · **Rust codebase:** `~23,360` lines across `37` files in `emu/src/` + `os/` (`#![no_std]` Rust OS **compiled, verified, booted & AOT-recompiled!**) · **CLI:** `19` subcommands · **Tests:** **`93 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings** · **Hardware dumps:** **16/16 NOR (100%) + 64 KiB ATS3085S silicon Mask ROM (bit-exact verified!)**
+> **Snapshot:** `krono-emu v1.0.0` + **`krono-os v0.8.0`** · **Date:** 2026-12-27 · **Tests:** **`95 passed, 0 failed, 4 ignored`** (`cargo test --release`) · **Release build:** **0 warnings** · **Custom OS binary:** `91,668 B` (`~4.2%` of 2.06 MiB XIP flash) · **Hardware dumps:** **16/16 NOR (100%) + 64 KiB ATS3085S silicon Mask ROM (bit-exact verified!)**
 
 This document quantifies **how much of the full `krono-emu` + custom-OS playground is complete vs. what remains**, using **verified repository facts, live CLI output, and explicit weighting** rather than guesswork.
 
@@ -44,8 +44,8 @@ pie showData
 | 4 | **Pure-Rust AOT Recompiler (`emu/src/recomp/`)** | 16% | 100% | 0% | 16.00% | 0.00% | `15,920` funcs / `164,820` insns; VFP + `CpuState.ipsr` + native `PendSV`/`DE`/`SDMA2`/`LCDC` IRQs + `0x1012_add6`. **`apps_scroll` `17.1 ms` (`96.5%` native, 59 calls)**, **`go_home` `492.2 ms` (`98.2%` native, `15.0×` faster)**. |
 | 5 | **Display & GPU (`DE`/`PATH_FILL`/`SDMA2`/`VGLite`)** | 14% | 100% | 0% | 14.00% | 0.00% | Async `krono-gpu-de` (`DE`/`PATH_FILL`/`SDMA2`) + full `VGLite` (`0x4007_0000`) cmdbuf parser, nested `CALL`/`RETURN`, Beziers, 2D affine, 4× AA, alpha-over, linear + radial gradients, RGB565/ARGB8888 blits (`13/13` tests). |
 | 6 | **Peripherals, Sensors, BLE & Audio (`DAC_0`/`I2STX`)** | 12% | 96% | 4% | 11.52% | 0.48% | Touch, Accel, PPG, GPS, WDT, PWM, PMUADC, RTC, SPI2, DMA0, `DAC_0` WAV/live-play/continuous `Live Audio` toggle, **`krono-bt-cpu` dual-mode controller with 22 HCI v5.2 commands + H4 ACL L2CAP/ATT → Creek BLE loopback** (`420fe4f`) + UI telemetry. Honest caveat: physical 2.4 GHz RF modulation & Classic A2DP/HFP DSP are not emulated. |
-| 7 | **Debugging, Verification & Tooling** | 8% | 100% | 0% | 8.00% | 0.00% | Live `GDB RSP` TCP server, `CFSR`/`HFSR`/`MMFAR`/`BFAR` fault decoder, hardware-only IRQ fallback, `EmuWorker` telemetry, `19` CLI subcommands, **`93/93` tests, `0` warnings**. |
-| 8 | **Custom-OS Development Playground (`os/`)** | 8% | 100% | 0% | 8.00% | 0.00% | **100% LIVE END-TO-END!** `os/` compiles with `thumbv7em-none-eabihf` + `llvm-objcopy`, packs/verifies (13/13), boots via real `SDMA2` (`466` updates, `(16, 219, 148, 255)`), AOT-recompiles in `0.37s`, real `fw0_boot` (`/mbrec`) dumped & parsed! |
+| 7 | **Debugging, Verification & Tooling** | 8% | 100% | 0% | 8.00% | 0.00% | Live `GDB RSP` TCP server, `CFSR`/`HFSR`/`MMFAR`/`BFAR` fault decoder, hardware-only IRQ fallback, `EmuWorker` telemetry, `19` CLI subcommands, modular `*_tests.rs` & `cpu/tests/*` submodules, `./scripts/run_os.sh --test` + GitHub CI, **`95/95` tests, `0` warnings**. |
+| 8 | **Custom-OS Development Playground (`os/`)** | 8% | 100% | 0% | 8.00% | 0.00% | **`krono-os v0.8.0` clean-room `#![no_std]` Rust OS (`91,668 B`, zero firmware assets):** Inter v4.1 A4 AA font atlases (`62.6 KiB`), 16 A4 vector icons, Bayer-dithered OLED glass surfaces, parallax transitions, 3 faces (`Solar`/`Chrono`/`Rings`), `Health`, `Stopwatch`, `Control Center`, unified GPIO touch/buttons/crown + `DAC_0` clicks, `EmuWorker` E2E verified! |
 | | **TOTAL** | **100%** | | | **99.52%** | **0.48%** | **~99.5% Complete · Physical 2.4 GHz RF Caveat** |
 
 ### Visual Progress Bars per Subsystem
